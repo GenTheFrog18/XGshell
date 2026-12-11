@@ -104,16 +104,17 @@ bool wm_round_trip_ready(Display* display, Window probe) {
            count == 4 && remainder == 0;
 }
 
-std::optional<std::string> read_display_number(int fd) {
+std::optional<std::string> read_display_number(int fd, const std::function<bool()>& canceled) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     std::string number;
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (canceled ? !canceled() : std::chrono::steady_clock::now() < deadline) {
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
-        if (remaining.count() <= 0) break;
+        if (!canceled && remaining.count() <= 0) break;
         pollfd descriptor{fd, POLLIN, 0};
-        const int ready = ::poll(&descriptor, 1, static_cast<int>(remaining.count()));
+        const int ready = ::poll(&descriptor, 1, canceled ? 20 : static_cast<int>(remaining.count()));
         if (ready < 0 && errno == EINTR) continue;
+        if (ready == 0 && canceled) continue;
         if (ready <= 0) break;
 
         char byte = 0;
@@ -127,7 +128,37 @@ std::optional<std::string> read_display_number(int fd) {
     return std::nullopt;
 }
 
+bool authenticated_display(Display* display) {
+    int hosts = 0;
+    Bool enabled = False;
+    XHostAddress* list = XListHosts(display, &hosts, &enabled);
+    if (list) XFree(list);
+    return enabled && hosts == 0;
+}
+
 }  // namespace
+
+int run_readiness_probe(const char* mode) {
+    if (std::strcmp(mode, "x") != 0 && std::strcmp(mode, "wm") != 0) return 2;
+    const bool wm = std::strcmp(mode, "wm") == 0;
+    std::unique_ptr<Display, decltype(&XCloseDisplay)> display(nullptr, XCloseDisplay);
+    Window probe = None;
+    for (;;) {
+        if (!display) display.reset(XOpenDisplay(nullptr));
+        if (display) {
+            if (!wm) return authenticated_display(display.get()) ? 0 : 1;
+            const Window root = DefaultRootWindow(display.get());
+            if (probe == None && wm_properties_ready(display.get(), root)) {
+                probe = XCreateSimpleWindow(display.get(), root, 0, 0, 1, 1, 0, 0, 0);
+            }
+            if (probe != None) {
+                if (wm_round_trip_ready(display.get(), probe)) return 0;
+                request_wm_round_trip(display.get(), root, probe);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
 
 SessionSupervisor::SessionSupervisor(SessionResources resources)
     : resources_(std::move(resources)) {
@@ -152,6 +183,11 @@ bool SessionSupervisor::application_exit(std::optional<int>& status, std::string
     return child_exit(*app, status, error);
 }
 
+bool SessionSupervisor::application_outcome(std::optional<ApplicationExit>& status, std::string* error) const {
+    const auto* app = find_process(ProcessKind::ApplicationGroup);
+    return app && child_outcome(*app, status, error);
+}
+
 OwnedProcess* SessionSupervisor::find_process(ProcessKind kind) {
     for (auto& process : processes_) {
         if (process.kind == kind) return &process;
@@ -168,6 +204,11 @@ const OwnedProcess* SessionSupervisor::find_process(ProcessKind kind) const {
 
 bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
                                    unsigned depth, std::string* error) {
+    return start_xvfb(width, height, depth, error, {});
+}
+
+bool SessionSupervisor::start_xvfb(unsigned width, unsigned height, unsigned depth,
+                                   std::string* error, const std::function<bool()>& canceled) {
     if (runtime_) {
         if (error) *error = "session runtime has already been prepared";
         return false;
@@ -212,7 +253,7 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
     }
     processes_.push_back(std::move(child));
 
-    const auto display_number = read_display_number(display_pipe[0]);
+    const auto display_number = read_display_number(display_pipe[0], canceled);
     ::close(display_pipe[0]);
     if (!display_number) {
         if (error) *error = "Xvfb did not return a valid display number";
@@ -240,12 +281,9 @@ bool SessionSupervisor::wait_for_x_ready(unsigned timeout_ms,
             ScopedEnvironment auth("XAUTHORITY", resources_.xauthority);
             Display* display = XOpenDisplay(resources_.display.c_str());
             if (display) {
-                int hosts = 0;
-                Bool enabled = False;
-                XHostAddress* list = XListHosts(display, &hosts, &enabled);
-                if (list) XFree(list);
+                const bool authenticated = authenticated_display(display);
                 XCloseDisplay(display);
-                if (!enabled || hosts != 0) {
+                if (!authenticated) {
                     if (error) *error = "Xvfb access controls permit a host-based bypass";
                     return false;
                 }
@@ -257,6 +295,33 @@ bool SessionSupervisor::wait_for_x_ready(unsigned timeout_ms,
     }
     if (error) *error = "Xvfb readiness timeout";
     return false;
+}
+
+bool SessionSupervisor::check_readiness(bool wm, const std::function<bool()>& canceled) {
+    const auto* required = find_process(wm ? ProcessKind::WindowManager : ProcessKind::Xvfb);
+    const auto* xvfb = find_process(ProcessKind::Xvfb);
+    if (!required || !xvfb || resources_.display.empty() || readiness_probe_) return false;
+
+    // Xlib can block in a round trip. Run its probe in an owned process so
+    // cancellation can reap it without relying on the X server to respond.
+    auto& probe = readiness_probe_.emplace(OwnedProcess{-1, -1, 0, ProcessKind::Xvfb, "display readiness probe"});
+    if (!spawn_child(probe, {"/proc/self/exe", "--readiness-probe-v1", wm ? "wm" : "x"},
+                     {{"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority}},
+                     -1, -1, nullptr)) {
+        readiness_probe_.reset();
+        return false;
+    }
+    std::optional<int> status;
+    while (!canceled() && still_owned(*required) && still_owned(*xvfb)) {
+        if (!child_exit(probe, status, nullptr) || status) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const bool ready = status == 0 && !canceled() && still_owned(*required) && still_owned(*xvfb);
+    if (stop_child(probe, 100, 500)) return false;
+    readiness_probe_.reset();
+    if (wm) wm_ready_ = ready;
+    else x_ready_ = ready;
+    return ready;
 }
 
 bool SessionSupervisor::start_openbox(std::string* error) {
@@ -349,6 +414,14 @@ bool SessionSupervisor::wait_for_wm_ready(unsigned timeout_ms,
 StopReport SessionSupervisor::stop_ordered(unsigned term_grace_ms,
                                             unsigned kill_grace_ms) {
     StopReport report;
+    if (readiness_probe_) {
+        if (auto issue = stop_child(*readiness_probe_, 100, 500)) {
+            report.complete = false;
+            report.errors.push_back(std::move(*issue));
+        } else {
+            readiness_probe_.reset();
+        }
+    }
     for (const auto kind : {ProcessKind::ApplicationGroup, ProcessKind::WindowManager, ProcessKind::Xvfb}) {
         auto* process = find_process(kind);
         if (!process) continue;

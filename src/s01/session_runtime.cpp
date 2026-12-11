@@ -122,14 +122,21 @@ bool SessionRuntime::remember(const std::string& name, int fd, bool directory, s
     return true;
 }
 
-bool SessionRuntime::create_file(const std::string& name, bool authority, std::string* error) {
+bool SessionRuntime::create_file(const std::string& name, bool authority, std::string* error,
+                                 std::string_view contents) {
     if (name.empty()) return true;
     const int fd = ::openat(directory_, name.c_str(),
                            O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return system_error(error, authority ? "create private Xauthority" : "create private log");
-    const bool ok = remember(name, fd, false, error) &&
+    bool ok = remember(name, fd, false, error) &&
                     (::fchmod(fd, 0600) == 0 || system_error(error, "set private file permissions")) &&
                     (!authority || write_authority(fd, error));
+    while (ok && !contents.empty()) {
+        const auto count = ::write(fd, contents.data(), contents.size());
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) ok = system_error(error, "write private Openbox configuration");
+        else contents.remove_prefix(static_cast<std::size_t>(count));
+    }
     if (::close(fd) != 0 && ok) return system_error(error, "close session file");
     return ok;
 }
@@ -154,7 +161,7 @@ bool SessionRuntime::prepare(const SessionResources& resources, std::string* err
     directory_name_ = runtime.filename().string();
     if (::mkdirat(parent_, directory_name_.c_str(), 0700) == 0) {
         created_directory_ = true;
-    } else if (errno != EEXIST) {
+    } else if (errno != EEXIST || resources.private_wm_config) {
         return system_error(error, "create private runtime directory");
     }
     const int directory = ::openat(parent_, directory_name_.c_str(), directory_flags);
@@ -166,7 +173,11 @@ bool SessionRuntime::prepare(const SessionResources& resources, std::string* err
         return fail(error, "runtime directory must be owned by this user with mode 0700");
     }
     directory_ = directory;
-    if (!valid_wm_config(resources.wm_config)) {
+    if (resources.private_wm_config) {
+        if (fs::path(resources.wm_config) != runtime / "openbox.xml" ||
+            !create_file("openbox.xml", false, error,
+                         "<openbox_config xmlns=\"http://openbox.org/3.4/rc\"/>\n")) return false;
+    } else if (!valid_wm_config(resources.wm_config)) {
         return fail(error, "Openbox config must be an absolute, non-symlinked regular file with safe ownership and permissions");
     }
 

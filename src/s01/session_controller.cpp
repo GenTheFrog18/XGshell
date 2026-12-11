@@ -1,0 +1,395 @@
+#include "xgshell/s01/session_controller.hpp"
+
+#include "protocol/bytes.hpp"
+
+#include <cerrno>
+#include <limits>
+#include <sys/random.h>
+#include <utility>
+
+namespace xgshell::s01 {
+namespace {
+
+using namespace protocol;
+constexpr std::size_t control_bytes = 256 * 1024;
+constexpr std::size_t control_frames = 64;
+
+bool needs_publication(Opcode pending, Opcode received) {
+    return (pending == Opcode::Hello && received == Opcode::Select) ||
+           (pending == Opcode::Select && received == Opcode::HelloAck) ||
+           (pending == Opcode::HelloAck && received == Opcode::Launch) ||
+           (pending == Opcode::Launch && received == Opcode::Stage);
+}
+
+bool start_valid(const SessionTiming& t) {
+    return t.bootstrap.count() > 0 && t.ssh_start.count() > 0 && t.display_start.count() > 0 &&
+           t.first_content.count() > 0 && t.ping_interval.count() > 0 && t.pong_deadline.count() > 0 &&
+           t.grace.count() > 0 && t.shutdown.count() > 0;
+}
+
+std::uint16_t protocol_code(WireError error) {
+    switch (error) {
+    case WireError::VersionMismatch: return 2;
+    case WireError::IncompatibleCapabilities:
+    case WireError::InvalidProfile: return 3;
+    case WireError::InvalidState: return 4;
+    default: return 1;
+    }
+}
+
+}  // namespace
+
+SessionController::SessionController(Role role, Deadline now, SessionTiming timing,
+                                     std::optional<LaunchRequest> launch)
+    : role_(role), timing_(timing), codec_(role, {}), launch_(std::move(launch)),
+      bootstrap_due_(now + timing.bootstrap) {
+    if (!start_valid(timing_) || (role_ == Role::Client) != launch_.has_value()) {
+        fail(SessionFailure::Local, false, now);
+        return;
+    }
+    if (role_ == Role::Client) {
+        if (!timing_.wait_forever) startup_due_ = now + timing_.ssh_start;
+    } else {
+        std::string frame;
+        const auto error = codec_.send_hello(frame);
+        if (!queue(Opcode::Hello, std::move(frame), error)) fail(SessionFailure::Bootstrap, false, now);
+    }
+}
+
+bool SessionController::queue(Opcode opcode, std::string frame, WireError error) {
+    if (error != WireError::None || output_.size() >= control_frames ||
+        frame.size() > control_bytes - queued_bytes_) return false;
+    queued_bytes_ += frame.size();
+    output_.push_back({opcode, std::move(frame)});
+    return true;
+}
+
+bool SessionController::send(Opcode opcode, std::string_view payload) {
+    std::string frame;
+    const auto error = codec_.send(opcode, payload, frame);
+    return queue(opcode, std::move(frame), error);
+}
+
+std::string_view SessionController::outgoing() const {
+    if (output_.empty()) return {};
+    const auto& item = output_.front();
+    return std::string_view(item.frame).substr(item.written);
+}
+
+void SessionController::written(std::size_t bytes, Deadline now) {
+    if (bytes == 0) return;
+    if (bytes > outgoing().size()) {
+        fail(SessionFailure::Local, false, now);
+        return;
+    }
+    auto& item = output_.front();
+    item.written += bytes;
+    if (item.written != item.frame.size()) return;
+    const auto opcode = item.opcode;
+    queued_bytes_ -= item.frame.size();
+    output_.pop_front();
+    if (opcode == Opcode::HelloAck) arm_peer(now);
+    if (opcode == Opcode::Ping && challenge_) challenge_->published = true;
+    if (opcode == Opcode::Launch) {
+        launch_written_ = true;
+        if (!timing_.wait_forever) startup_due_ = now + timing_.display_start;
+    }
+}
+
+void SessionController::arm_peer(Deadline now) {
+    ping_due_ = now + timing_.ping_interval;
+}
+
+void SessionController::after_input(Deadline now) {
+    std::string frame;
+    if (role_ == Role::Client && codec_.phase() == SessionPhase::Selection) {
+        const auto error = codec_.send_selection(frame);
+        if (!queue(Opcode::Select, std::move(frame), error)) fail(SessionFailure::Bootstrap, true, now);
+    } else if (role_ == Role::Server && codec_.phase() == SessionPhase::Confirmation) {
+        const auto error = codec_.send_ack(frame);
+        if (!queue(Opcode::HelloAck, std::move(frame), error)) fail(SessionFailure::Bootstrap, true, now);
+    } else if (role_ == Role::Client && codec_.phase() == SessionPhase::Negotiated) {
+        arm_peer(now);
+        if (!send(Opcode::Launch, payload_for(*launch_))) fail(SessionFailure::Bootstrap, true, now);
+    }
+}
+
+void SessionController::receive(std::string_view bytes, Deadline now) {
+    tick(now);
+    if (ended_) return;
+    FrameSink sink;
+    sink.header = [&](const Header& header) {
+        // An ACK (or LAUNCH) cannot legitimately arrive before its prerequisite
+        // is fully written. Codec state alone advances when a frame is queued.
+        for (const auto& pending : output_) {
+            if (needs_publication(pending.opcode, header.opcode)) return WireError::InvalidState;
+        }
+        return WireError::None;
+    };
+    sink.frame = [&](const Header& header, std::string_view payload) { return handle(header, payload, now); };
+    if (const auto error = codec_.receive(bytes, sink); error != WireError::None) {
+        fail(SessionFailure::Protocol, true, now, protocol_code(error));
+        return;
+    }
+    if (!stopping() && !ended_) after_input(now);
+}
+
+WireError SessionController::handle(const Header& header, std::string_view payload, Deadline now) {
+    Reader reader(payload);
+    switch (header.opcode) {
+    case Opcode::Launch: {
+        LaunchRequest request;
+        const auto error = parse_launch(payload, codec_.selection()->effective, request);
+        if (error == WireError::None) {
+            launch_ = std::move(request);
+            launch_written_ = true;
+        }
+        return error;
+    }
+    case Opcode::Stage: {
+        reader.u64();
+        stage_ = reader.u16();
+        if (stage_ == 5 && !timing_.wait_forever) startup_due_ = now + timing_.first_content;
+        break;
+    }
+    case Opcode::Ping: {
+        const auto serial = reader.u64();
+        if (serial > peer_serial_) {
+            peer_serial_ = serial;
+            if (!send(Opcode::Pong, payload)) return WireError::InvalidState;
+        }
+        break;
+    }
+    case Opcode::Pong: {
+        const auto serial = reader.u64(), nonce = reader.u64();
+        if (challenge_ && challenge_->published && serial == challenge_->id &&
+            nonce == challenge_->nonce && now < challenge_->due) {
+            challenge_.reset();
+            ping_due_ = now + timing_.ping_interval;
+        }
+        break;
+    }
+    case Opcode::Stop:
+        stop_request_ = reader.u64();
+        arm_stop(now);
+        break;
+    case Opcode::Error:
+        peer_error_ = PeerError{reader.u64(), reader.u16(), reader.u16()};
+        if (failure_ == SessionFailure::None) failure_ = SessionFailure::Remote;
+        arm_stop(now);
+        if (codec_.phase() == SessionPhase::Ended) ended_ = true;
+        break;
+    case Opcode::Exit: {
+        reader.u64();
+        const auto kind = static_cast<RemoteExitKind>(reader.u16());
+        const auto status = static_cast<int>(reader.i32());
+        exit_ = RemoteExit{kind, status, reader.u8() == 0};
+        if (failure_ == SessionFailure::None &&
+            ((!first_content_ && !stop_due_) || !exit_->cleanup_complete || kind == RemoteExitKind::Failure)) {
+            failure_ = SessionFailure::Remote;
+        }
+        ended_ = true;
+        output_.clear();
+        queued_bytes_ = 0;
+        break;
+    }
+    case Opcode::ManagedCount:
+        reader.u64();
+        count_windows(reader.u32(), now);
+        break;
+    case Opcode::Input:
+    case Opcode::WindowRequest:
+    case Opcode::RefreshRequest:
+    case Opcode::ResyncRequired:
+        // No target handler exists until the graphical milestones. In
+        // particular, an incoming request cannot stand in for first content.
+        return WireError::InvalidState;
+    default:
+        break;
+    }
+    return WireError::None;
+}
+
+void SessionController::tick(Deadline now) {
+    if (ended_) return;
+    if (stop_due_ && now >= *stop_due_) {
+        if (failure_ == SessionFailure::None) failure_ = SessionFailure::ShutdownTimeout;
+        ended_ = true;
+        return;
+    }
+    if (failure_ != SessionFailure::None) return;
+    if (!stop_due_ && !launch_written_ && now >= bootstrap_due_) {
+        fail(SessionFailure::Bootstrap, true, now);
+        return;
+    }
+    if (challenge_ && now >= challenge_->due) {
+        fail(SessionFailure::PeerTimeout, true, now);
+        return;
+    }
+    if (startup_due_ && now >= *startup_due_) {
+        const auto reason = !launch_written_ ? SessionFailure::Bootstrap
+            : stage_ < 5 ? SessionFailure::DisplayTimeout : SessionFailure::FirstContentTimeout;
+        fail(reason, true, now);
+        return;
+    }
+    if (grace_due_ && now >= *grace_due_) request_stop(1, now);
+    if (ping_due_ && now >= *ping_due_ && !challenge_) {
+        std::uint64_t nonce = 0;
+        ssize_t count;
+        do {
+            count = ::getrandom(&nonce, sizeof(nonce), GRND_NONBLOCK);
+        } while (count < 0 && errno == EINTR);
+        if (serial_ == std::numeric_limits<std::uint64_t>::max() ||
+            count != static_cast<ssize_t>(sizeof(nonce)) || !nonce) {
+            fail(SessionFailure::Resource, true, now);
+            return;
+        }
+        // The deadline starts at selection for service, before any bytes reach
+        // SSH. Waiting for a writable pipe never extends the peer deadline.
+        challenge_ = Challenge{++serial_, nonce, now + timing_.pong_deadline};
+        std::string payload;
+        append(payload, serial_);
+        append(payload, nonce);
+        if (!send(Opcode::Ping, payload)) fail(SessionFailure::Resource, true, now);
+    }
+}
+
+void SessionController::arm_stop(Deadline now) {
+    if (!stop_due_) stop_due_ = now + timing_.shutdown;
+    startup_due_.reset();
+    grace_due_.reset();
+}
+
+void SessionController::fail(SessionFailure reason, bool can_report, Deadline now, std::uint16_t wire_code) {
+    if (failure_ != SessionFailure::None) return;
+    failure_ = reason;
+    arm_stop(now);
+    if (can_report) {
+        if (!wire_code) {
+            switch (reason) {
+            case SessionFailure::Protocol: wire_code = 1; break;
+            case SessionFailure::Transport: wire_code = 8; break;
+            case SessionFailure::Resource: wire_code = 5; break;
+            case SessionFailure::Local: wire_code = 12; break;
+            default: wire_code = 9; break;
+            }
+        }
+        report_error(static_cast<std::uint16_t>(stage_ ? stage_ : 1), wire_code, now);
+    }
+    if (role_ == Role::Client || !launch_) ended_ = true;
+}
+
+void SessionController::transport_lost(bool can_report, Deadline now) {
+    const auto wire = codec_.finish();
+    fail(wire == WireError::Truncated ? SessionFailure::Protocol : SessionFailure::Transport,
+         can_report, now);
+    if (!can_report) {
+        output_.clear();
+        queued_bytes_ = 0;
+    }
+    if (role_ == Role::Client || !launch_) ended_ = true;
+}
+
+bool SessionController::report_stage(unsigned stage, Deadline now) {
+    if (role_ != Role::Server || !launch_ || stopping() || ended_ || stage < 3 || stage > 5) return false;
+    std::string payload;
+    append(payload, launch_->request);
+    append(payload, static_cast<std::uint16_t>(stage));
+    append(payload, std::uint16_t{0});
+    if (!send(Opcode::Stage, payload)) {
+        fail(SessionFailure::Resource, true, now);
+        return false;
+    }
+    stage_ = stage;
+    return true;
+}
+
+bool SessionController::first_content_accepted(Deadline now) {
+    tick(now);
+    if (role_ != Role::Client || stage_ != 5 || stopping() || ended_ || first_content_ ||
+        !codec_.first_content_accepted()) return false;
+    first_content_ = true;
+    startup_due_.reset();
+    return true;
+}
+
+void SessionController::count_windows(unsigned count, Deadline now) {
+    if (count != 0) {
+        positive_count_ = true;
+        grace_due_.reset();
+    } else if (positive_count_ && first_content_ && !grace_due_ && !stopping()) {
+        grace_due_ = now + timing_.grace;
+    }
+}
+
+bool SessionController::request_stop(unsigned reason, Deadline now) {
+    if (role_ != Role::Client || ended_ || stopping() || reason == 0 || reason > 4) return false;
+    if (!launch_written_) {
+        arm_stop(now);
+        output_.clear();
+        queued_bytes_ = 0;
+        ended_ = true;
+        return true;
+    }
+    if (launch_->request == std::numeric_limits<std::uint64_t>::max()) return false;
+    std::string payload;
+    append(payload, launch_->request + 1);
+    append(payload, static_cast<std::uint16_t>(reason));
+    append(payload, std::uint16_t{0});
+    if (!send(Opcode::Stop, payload)) {
+        fail(SessionFailure::Local, true, now);
+        return false;
+    }
+    arm_stop(now);
+    return true;
+}
+
+void SessionController::report_error(std::uint16_t stage, std::uint16_t code, Deadline now) {
+    if (ended_ || codec_.phase() == SessionPhase::Ended) return;
+    std::string payload;
+    append(payload, launch_written_ ? launch_->request : 0);
+    append(payload, stage);
+    append(payload, code);
+    append(payload, std::uint16_t{0});
+    send(Opcode::Error, payload);
+    arm_stop(now);
+}
+
+void SessionController::report_exit(RemoteExit result, Deadline now) {
+    if (role_ != Role::Server || ended_) return;
+    std::string payload;
+    append(payload, stop_request_);
+    append(payload, static_cast<std::uint16_t>(result.kind));
+    append(payload, static_cast<std::uint32_t>(result.result));
+    append(payload, static_cast<std::uint8_t>(result.cleanup_complete ? 0 : 1));
+    append(payload, std::uint8_t{0});
+    if (!send(Opcode::Exit, payload) && failure_ == SessionFailure::None) failure_ = SessionFailure::Local;
+    arm_stop(now);
+    ended_ = true;
+}
+
+void advance_client(SshChannel& channel, SessionController& controller, Deadline now) {
+    controller.tick(now);
+    std::string data;
+    if (!controller.ended()) {
+        const auto in = channel.read_ready(data);
+        if (in.status == SshStatus::Ok) controller.receive(data, now);
+        else if (in.status != SshStatus::WouldBlock) controller.transport_lost(in.status == SshStatus::Eof, now);
+    }
+    if (const auto pending = controller.outgoing(); !pending.empty()) {
+        std::size_t wrote = 0;
+        const auto out = channel.write_ready(pending, wrote);
+        if (out.status == SshStatus::Ok) controller.written(wrote, now);
+        else if (out.status != SshStatus::WouldBlock) controller.transport_lost(false, now);
+    }
+    if (controller.ended() && !controller.local_cleanup_) {
+        controller.local_cleanup_ = channel.stop().status == SshStatus::Ok;
+        if (!*controller.local_cleanup_ && controller.failure_ == SessionFailure::None) {
+            controller.failure_ = SessionFailure::Cleanup;
+        }
+        controller.output_.clear();
+        controller.queued_bytes_ = 0;
+    }
+}
+
+}  // namespace xgshell::s01

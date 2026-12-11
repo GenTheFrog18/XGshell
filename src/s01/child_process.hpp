@@ -21,6 +21,7 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
 
 // Observe exit without releasing the child's PID. The supervisor is its sole reaper.
 bool child_exit(const OwnedProcess& child, std::optional<int>& status, std::string* error);
+bool child_outcome(const OwnedProcess& child, std::optional<ApplicationExit>& status, std::string* error);
 std::optional<StopIssue> stop_child(OwnedProcess& child, unsigned term_ms, unsigned kill_ms);
 
 }  // namespace xgshell::s01

@@ -181,12 +181,20 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
 }
 
 bool child_exit(const OwnedProcess& child, std::optional<int>& status, std::string* error) {
+    std::optional<ApplicationExit> observed;
+    status.reset();
+    if (!child_outcome(child, observed, error)) return false;
+    if (observed) status = observed->signaled ? 128 + observed->status : observed->status;
+    return true;
+}
+
+bool child_outcome(const OwnedProcess& child, std::optional<ApplicationExit>& status, std::string* error) {
     siginfo_t info{};
     status.reset();
     if (child.reaped || child.pid <= 0) return fail(error, "observe owned child", ECHILD);
     if (!wait_info(child.pid, info, error)) return false;
     if (info.si_pid != 0) {
-        status = info.si_code == CLD_EXITED ? info.si_status : 128 + info.si_status;
+        status = ApplicationExit{info.si_status, info.si_code != CLD_EXITED};
     }
     return true;
 }

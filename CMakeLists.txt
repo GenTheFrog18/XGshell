@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(X11 REQUIRED)
+find_package(Threads REQUIRED)
 
 add_library(xgshell_protocol
     src/protocol/session_codec.cpp
@@ -24,6 +25,7 @@ target_compile_options(xgshell_process PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(xgshell_ssh
     src/s01/bootstrap.cpp
+    src/s01/session_controller.cpp
     src/s01/ssh_transport.cpp
 )
 target_include_directories(xgshell_ssh PRIVATE src)
@@ -46,8 +48,12 @@ target_link_libraries(xgshell_s02 PUBLIC X11::X11 PRIVATE xgshell_process)
 target_compile_features(xgshell_s02 PUBLIC cxx_std_17)
 target_compile_options(xgshell_s02 PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(xgshell_remote_session src/s01/controlled_stdio.cpp)
+target_link_libraries(xgshell_remote_session PRIVATE xgshell_s02 xgshell_ssh Threads::Threads)
+target_compile_options(xgshell_remote_session PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(xgshell-server src/server_main.cpp)
-target_link_libraries(xgshell-server PRIVATE xgshell_s02 xgshell_ssh)
+target_link_libraries(xgshell-server PRIVATE xgshell_s02 xgshell_ssh xgshell_remote_session)
 target_compile_options(xgshell-server PRIVATE -Wall -Wextra -Wpedantic)
 
 option(XGSHELL_BUILD_DIAGNOSTICS "Build standalone X11 diagnostic tools" ON)
@@ -80,6 +86,16 @@ if(BUILD_TESTING)
     add_test(NAME ssh_bootstrap COMMAND xgshell-ssh-test "$<TARGET_FILE:xgshell-server>")
     set_tests_properties(ssh_bootstrap PROPERTIES TIMEOUT 20)
 
+    add_executable(xgshell-session-controller-test tests/session_controller_test.cpp)
+    target_include_directories(xgshell-session-controller-test PRIVATE src)
+    target_link_libraries(xgshell-session-controller-test PRIVATE
+        xgshell_remote_session xgshell_s02 xgshell_ssh xgshell_process)
+    target_compile_options(xgshell-session-controller-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME session_controller COMMAND xgshell-session-controller-test)
+    add_test(NAME session_stalled_display COMMAND xgshell-session-controller-test
+             --live "$<TARGET_FILE:xgshell-server>" stall)
+    set_tests_properties(session_controller session_stalled_display PROPERTIES TIMEOUT 20)
+
     add_executable(xgshell-window-registry-test tests/window_registry_test.cpp)
     target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02)
     target_compile_options(xgshell-window-registry-test PRIVATE -Wall -Wextra -Wpedantic)
@@ -102,5 +118,10 @@ if(BUILD_TESTING)
     if(XGSHELL_TEST_PRIVATE_DISPLAY)
         add_test(NAME session_private_display COMMAND xgshell-session-runtime-test --live)
         set_tests_properties(session_private_display PROPERTIES TIMEOUT 60)
+        foreach(mode IN ITEMS normal stop silent blocked)
+            add_test(NAME session_controller_private_${mode}
+                COMMAND xgshell-session-controller-test --live "$<TARGET_FILE:xgshell-server>" ${mode})
+            set_tests_properties(session_controller_private_${mode} PROPERTIES TIMEOUT 20)
+        endforeach()
     endif()
 endif()

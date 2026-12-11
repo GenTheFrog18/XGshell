@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
-#include <csignal>
-#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -82,37 +80,6 @@ BootstrapResult failure_wire(WireError error) {
     return {{}, error, {}};
 }
 
-void send_failure(SessionCodec& codec, std::uint64_t request, std::uint16_t stage, std::uint16_t code,
-                  std::string_view detail, Deadline deadline) {
-    std::string payload, frame;
-    append(payload, request);
-    append(payload, stage);
-    append(payload, code);
-    append(payload, static_cast<std::uint16_t>(detail.size()));
-    payload.append(detail);
-    if (codec.send(Opcode::Error, payload, frame) == WireError::None) {
-        write_stdio(STDOUT_FILENO, frame, deadline);
-    }
-}
-
-bool set_nonblocking(int fd) {
-    const auto flags = ::fcntl(fd, F_GETFL);
-    return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
-std::uint16_t failure_code(const BootstrapResult& result) {
-    if (result.stream.status == SshStatus::Timeout) return 9;
-    if (result.wire == WireError::Truncated) return 1;
-    if (result.stream.status != SshStatus::Ok) return 8;
-    switch (result.wire) {
-    case WireError::VersionMismatch: return 2;
-    case WireError::IncompatibleCapabilities:
-    case WireError::InvalidProfile: return 3;
-    case WireError::InvalidState: return 4;
-    default: return 1;
-    }
-}
-
 }  // namespace
 
 BootstrapResult send_remote_launch(SshChannel& channel, protocol::SessionCodec& codec,
@@ -169,27 +136,6 @@ BootstrapResult read_remote_launch(int input, int output, protocol::SessionCodec
         }
     }
     return result;
-}
-
-int run_stdio_bootstrap() {
-    struct sigaction ignore_pipe {};
-    ignore_pipe.sa_handler = SIG_IGN;
-    ::sigemptyset(&ignore_pipe.sa_mask);
-    if (::sigaction(SIGPIPE, &ignore_pipe, nullptr) < 0 ||
-        !set_nonblocking(STDIN_FILENO) || !set_nonblocking(STDOUT_FILENO)) return 1;
-
-    const auto deadline = Clock::now() + std::chrono::seconds(60);
-    SessionCodec codec(Role::Server, {});
-    LaunchRequest launch;
-    const auto result = read_remote_launch(STDIN_FILENO, STDOUT_FILENO, codec, launch, deadline);
-    if (usable(result)) {
-        // M2-05 hands this validated request to the isolated session controller.
-        // Running the application here would bypass display ownership and liveness.
-        send_failure(codec, launch.request, 3, 12, "session controller not available", deadline);
-    } else if (!result.peer) {
-        send_failure(codec, 0, 1, failure_code(result), "bootstrap failed", deadline);
-    }
-    return 1;
 }
 
 }  // namespace xgshell::s01

@@ -302,6 +302,35 @@ SshResult SshChannel::read(std::string& bytes, Deadline deadline) {
     return {SshStatus::Eof, "SSH protocol stream closed"};
 }
 
+SshResult SshChannel::read_ready(std::string& bytes) {
+    bytes.clear();
+    if (state_->protocol.get() < 0) return {SshStatus::Eof, "SSH protocol stream closed"};
+    if (state_->diagnostics.get() >= 0) state_->drain_diagnostics();
+    char buffer[16384];
+    const auto count = ::recv(state_->protocol.get(), buffer, sizeof(buffer), 0);
+    if (count > 0) {
+        bytes.assign(buffer, static_cast<std::size_t>(count));
+        return {};
+    }
+    if (count == 0) return {SshStatus::Eof, "SSH protocol stream closed"};
+    if (errno == EINTR || errno == EAGAIN) return {SshStatus::WouldBlock, ""};
+    return {SshStatus::Io, "read SSH protocol stream"};
+}
+
+SshResult SshChannel::write_ready(std::string_view bytes, std::size_t& written) {
+    written = 0;
+    if (state_->protocol.get() < 0 || !state_->write_open) return {SshStatus::Eof, "SSH protocol input closed"};
+    if (bytes.empty()) return {};
+    const auto count = ::send(state_->protocol.get(), bytes.data(), bytes.size(), MSG_NOSIGNAL);
+    if (count > 0) {
+        written = static_cast<std::size_t>(count);
+        return {};
+    }
+    if (count < 0 && (errno == EINTR || errno == EAGAIN)) return {SshStatus::WouldBlock, ""};
+    close_write();
+    return {SshStatus::Io, "write SSH protocol stream"};
+}
+
 SshResult SshChannel::write(std::string_view bytes, Deadline deadline) {
     if (state_->protocol.get() < 0 || !state_->write_open) return {SshStatus::Eof, "SSH protocol input closed"};
     while (!bytes.empty()) {

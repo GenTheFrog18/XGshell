@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <sys/types.h>
 #include <vector>
 
@@ -30,7 +31,7 @@ private:
     };
 
     bool remember(const std::string& name, int fd, bool directory, std::string* error);
-    bool create_file(const std::string& name, bool authority, std::string* error);
+    bool create_file(const std::string& name, bool authority, std::string* error, std::string_view contents = {});
 
     int parent_ = -1;
     int directory_ = -1;

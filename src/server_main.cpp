@@ -1,5 +1,5 @@
 #include "xgshell/s01/session_supervisor.hpp"
-#include "xgshell/s01/ssh_transport.hpp"
+#include "xgshell/s01/session_controller.hpp"
 #include "xgshell/s02/x11_window_observer.hpp"
 
 #include <cerrno>
@@ -152,7 +152,10 @@ int finish(xgshell::s01::SessionSupervisor* supervisor, bool keep_runtime,
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--stdio-v1") {
-        return xgshell::s01::run_stdio_bootstrap();
+        return xgshell::s01::run_controlled_stdio_session();
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--readiness-probe-v1") {
+        return xgshell::s01::run_readiness_probe(argv[2]);
     }
     Options options;
     if (!parse(argc, argv, &options)) {

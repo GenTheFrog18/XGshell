@@ -9,7 +9,7 @@ namespace xgshell::s01 {
 
 using Deadline = std::chrono::steady_clock::time_point;
 
-enum class SshStatus { Ok, Destination, Configuration, Trust, Route, Spawn, Io, Timeout, Eof, Cleanup };
+enum class SshStatus { Ok, WouldBlock, Destination, Configuration, Trust, Route, Spawn, Io, Timeout, Eof, Cleanup };
 
 struct SshResult {
     SshStatus status = SshStatus::Ok;
@@ -26,6 +26,8 @@ public:
     ~SshChannel();
 
     SshResult read(std::string& bytes, Deadline deadline);
+    SshResult read_ready(std::string& bytes);
+    SshResult write_ready(std::string_view bytes, std::size_t& written);
     // A failed write leaves the stream unusable for further frames.
     SshResult write(std::string_view bytes, Deadline deadline);
     SshResult close_write();
@@ -61,7 +63,5 @@ BootstrapResult send_remote_launch(SshChannel& channel, protocol::SessionCodec& 
 // and stdout descriptors and handles SIGPIPE for its process.
 BootstrapResult read_remote_launch(int input, int output, protocol::SessionCodec& codec,
                                    protocol::LaunchRequest& launch, Deadline deadline);
-
-int run_stdio_bootstrap();
 
 }  // namespace xgshell::s01

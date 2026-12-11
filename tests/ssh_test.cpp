@@ -162,12 +162,13 @@ void verify_stdio(const char* server) {
     require(client.send_selection(wire) == WireError::None, "build SELECT");
     for (const auto byte : wire) child.write({&byte, 1});
     until(SessionPhase::Confirmation);
-    require(client.send(Opcode::Launch, payload_for(fixture_launch()), wire) == WireError::None, "build LAUNCH");
-    child.write(wire);
+    // Exercise the real binary bootstrap in the default test without creating a
+    // display. The optional private-display test covers LAUNCH and cleanup.
+    require(::shutdown(child.pipe, SHUT_WR) == 0, "close before LAUNCH");
     std::optional<PeerError> failure;
-    until(SessionPhase::Launching, error_sink(failure));
-    require(failure && failure->request == 27 && failure->stage == 3 && failure->code == 12,
-            "missing typed startup failure");
+    until(SessionPhase::Negotiated, error_sink(failure));
+    require(failure && failure->request == 0 && failure->stage == 1 && failure->code == 8,
+            "missing typed peer loss before LAUNCH");
     require(child.exit_status() == 1, "production bootstrapping boundary exit status");
 }
 
@@ -227,12 +228,17 @@ void verify_network(const char* config, const char* alias, std::string_view expe
                     "SSH diagnostics separated, bounded and sanitized");
         } else {
             std::optional<PeerError> failure;
-            const auto sink = error_sink(failure);
+            const auto fatal = error_sink(failure);
+            FrameSink sink;
+            sink.frame = [&](const Header& header, std::string_view body) {
+                return header.opcode == Opcode::Stage ? WireError::None : fatal.frame(header, body);
+            };
             while (!failure) {
                 require(peer->read(bytes, deadline).status == SshStatus::Ok &&
                         codec.receive(bytes, sink) == WireError::None, "read typed failure through SSH");
             }
-            require(failure->request == 27 && failure->code == 12, "wrong typed failure");
+            require(failure->request == 27 && failure->stage == 4 && failure->code == 7,
+                    "wrong typed exec failure");
         }
     }
     require(peer->stop().status == SshStatus::Ok, "stop scoped OpenSSH child");

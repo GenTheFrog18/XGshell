@@ -119,10 +119,31 @@ verification commands need separate verification before they can be enabled.
 
 The only remote command is `/usr/libexec/xgshell-server --stdio-v1`. Application
 arguments travel in a binary LAUNCH frame after negotiation. `src/s01/bootstrap.cpp`
-hands the validated request to the remote bootstrap boundary. That entry point
-returns a typed failure until the session controller is wired in. An SSH exit
-status alone cannot report successful application startup.
+implements the standalone bootstrap helper. The stdio server entry uses the
+controller in `src/s01/session_controller.cpp` and hands the validated request
+to the runtime owner in `src/s01/controlled_stdio.cpp`. The runtime prepares a
+private Xvfb display and Openbox configuration, launches the selected executable
+with literal arguments, and cleans up its owned processes and files.
 
 Run `ctest --output-on-failure -R ssh_bootstrap` from the build directory for
 effective-configuration and local stdio regressions. The test uses installed
 OpenSSH and temporary fixture configuration.
+
+## Session deadlines
+
+Each protocol endpoint sends correlated challenges after negotiation. Its
+deadline starts when the challenge is queued, so blocked writes cannot extend
+the allowance. The protocol loop uses nonblocking I/O. The server's separate
+lifecycle owner can stop a readiness probe and clean up the display while the
+peer is unresponsive. The installed SSH client's keepalives run independently.
+
+The client controller checks separate bootstrap, display preparation, and
+first-content milestones. Only the local presentation owner can report the
+first accepted image. The controller also tracks local SSH child cleanup
+separately from the remote cleanup outcome in EXIT. The GUI presentation and
+local IPC worker are later integration steps.
+
+Run `ctest --output-on-failure -R session_controller` from the build directory
+for controller checks. With `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON`, the suite also
+launches disposable displays and exercises cancellation, silent peers and a
+full write socket.

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <memory>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -38,6 +39,12 @@ struct SessionResources {
     std::string xvfb_log;
     std::string wm_log;
     std::string application_log;
+    bool private_wm_config = false;
+};
+
+struct ApplicationExit {
+    int status;
+    bool signaled;
 };
 
 enum class StopFailure { OwnershipLost, SignalFailed, TimedOut, ReapFailed };
@@ -63,11 +70,16 @@ public:
 
     // Preserve the group leader's PID until stop_ordered finishes signaling.
     bool application_exit(std::optional<int>& status, std::string* error = nullptr) const;
+    bool application_outcome(std::optional<ApplicationExit>& status, std::string* error = nullptr) const;
 
     // Start only the session-owned infrastructure. These methods never use a
     // shell and never consult or modify the user's normal desktop settings.
     bool start_xvfb(unsigned width, unsigned height, unsigned depth,
                     std::string* error = nullptr);
+    // The supervised startup can be canceled while a display child is waiting.
+    bool start_xvfb(unsigned width, unsigned height, unsigned depth, std::string* error,
+                    const std::function<bool()>& canceled);
+    bool check_readiness(bool wm, const std::function<bool()>& canceled);
     bool wait_for_x_ready(unsigned timeout_ms,
                           std::string* error = nullptr);
     bool start_openbox(std::string* error = nullptr);
@@ -95,6 +107,7 @@ private:
     bool x_ready_ = false;
     bool wm_ready_ = false;
     std::vector<OwnedProcess> processes_;
+    std::optional<OwnedProcess> readiness_probe_;
 };
 
 }  // namespace xgshell::s01
