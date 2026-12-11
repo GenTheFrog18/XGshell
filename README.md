@@ -57,8 +57,9 @@ log paths must be unused direct children of the runtime directory.
 
 The supervisor writes a new mode-`0600` authority file before it starts Xvfb.
 Xvfb selects its display number and disables TCP. The supervisor checks the
-authenticated display and waits for the Openbox selection and window manager
-properties before launching the application. Shutdown removes only files
+authenticated display, checks the Openbox selection and window manager
+properties, and waits for Openbox to answer an unmapped window's frame-extents
+request before launching the application. Shutdown removes only files
 created for the session. A directory supplied by the caller is kept.
 
 To test this with real Xvfb and Openbox, configure a separate build with
@@ -66,6 +67,11 @@ To test this with real Xvfb and Openbox, configure a separate build with
 `ctest --output-on-failure -R session_private_display` from that build
 directory. Xvfb uses the system X11 socket and lock directories under `/tmp`.
 The test starts and stops disposable displays and checks their cleanup.
+It also checks how the observer handles real map, resize, minimize, withdrawal
+and destroy events. The observer reads the window inventory at startup, then
+refreshes windows when X11 events make their records stale. A vanished window
+is an expected race. Loss of the X11 connection ends the server session and
+triggers cleanup.
 
 ## Application processes
 

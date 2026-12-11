@@ -42,6 +42,11 @@ private:
 };
 
 bool wm_properties_ready(Display* display, Window root) {
+    // Openbox can publish its identity before it starts intercepting maps.
+    // Wait for root redirection so the app's first map reaches the WM.
+    XWindowAttributes root_attributes{};
+    if (!XGetWindowAttributes(display, root, &root_attributes) ||
+        !(root_attributes.all_event_masks & SubstructureRedirectMask)) return false;
     const Atom selection = XInternAtom(display, "WM_S0", False);
     if (XGetSelectionOwner(display, selection) == None) return false;
 
@@ -74,6 +79,29 @@ bool wm_properties_ready(Display* display, Window root) {
         reinterpret_cast<const Window*>(data)[0] == supporting_window;
     if (data) XFree(data);
     return self_consistent;
+}
+
+void request_wm_round_trip(Display* display, Window root, Window probe) {
+    XEvent event{};
+    event.xclient.type = ClientMessage;
+    event.xclient.window = probe;
+    event.xclient.message_type = XInternAtom(display, "_NET_REQUEST_FRAME_EXTENTS", False);
+    event.xclient.format = 32;
+    XSendEvent(display, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &event);
+    XFlush(display);
+}
+
+bool wm_round_trip_ready(Display* display, Window probe) {
+    const Atom extents = XInternAtom(display, "_NET_FRAME_EXTENTS", False);
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0, remainder = 0;
+    unsigned char* data = nullptr;
+    const int status = XGetWindowProperty(display, probe, extents, 0, 4, False, XA_CARDINAL,
+                                          &type, &format, &count, &remainder, &data);
+    if (data) XFree(data);
+    return status == Success && type == XA_CARDINAL && format == 32 &&
+           count == 4 && remainder == 0;
 }
 
 std::optional<std::string> read_display_number(int fd) {
@@ -286,21 +314,31 @@ bool SessionSupervisor::wait_for_wm_ready(unsigned timeout_ms,
     }
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
+    std::unique_ptr<Display, decltype(&XCloseDisplay)> display(nullptr, XCloseDisplay);
+    Window probe = None;
     while (std::chrono::steady_clock::now() < deadline) {
         const auto* wm = find_process(ProcessKind::WindowManager);
         if (!wm || !still_owned(*wm)) {
             if (error) *error = "owned Openbox exited before WM readiness";
             return false;
         }
-        ScopedEnvironment auth("XAUTHORITY", resources_.xauthority);
-        Display* display = XOpenDisplay(resources_.display.c_str());
+        if (!display) {
+            ScopedEnvironment auth("XAUTHORITY", resources_.xauthority);
+            display.reset(XOpenDisplay(resources_.display.c_str()));
+        }
         if (display) {
-            const bool ready = wm_properties_ready(display, DefaultRootWindow(display));
-            XCloseDisplay(display);
-            if (ready) {
+            const Window root = DefaultRootWindow(display.get());
+            if (probe == None && wm_properties_ready(display.get(), root)) {
+                // An unmapped probe is freed when this connection closes.
+                probe = XCreateSimpleWindow(display.get(), root, 0, 0, 1, 1, 0, 0, 0);
+            }
+            if (probe != None && wm_round_trip_ready(display.get(), probe) && still_owned(*wm)) {
                 wm_ready_ = true;
                 return true;
             }
+            // Retry within the deadline. The WM can advertise its identity
+            // before its event loop can handle the first frame-extents request.
+            if (probe != None) request_wm_round_trip(display.get(), root, probe);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }

@@ -5,6 +5,9 @@
 #include <X11/Xlib.h>
 
 #include <memory>
+#include <optional>
+#include <map>
+#include <set>
 #include <string>
 
 namespace xgshell::s02 {
@@ -12,22 +15,21 @@ namespace xgshell::s02 {
 class X11WindowObserver {
 public:
     static std::unique_ptr<X11WindowObserver> open(
-        const char* display_name, EventSink sink = {});
+        const char* display_name, EventSink sink = {}, std::string* error = nullptr);
 
     ~X11WindowObserver();
 
     X11WindowObserver(const X11WindowObserver&) = delete;
     X11WindowObserver& operator=(const X11WindowObserver&) = delete;
 
-    // Initial inventory plus all currently queued X11 events. This does not
-    // launch a display, WM, or application.
-    void poll();
-    void reconcile_all();
+    // One initial inventory, then only event-driven observations.
+    bool poll(std::string* error = nullptr);
+    bool has_pending_updates() const;
 
-    bool request_close(LifetimeId lifetime_id) const;
-    bool request_focus(LifetimeId lifetime_id) const;
+    bool request_close(LifetimeId lifetime_id);
+    bool request_focus(LifetimeId lifetime_id);
     bool request_resize(LifetimeId lifetime_id, unsigned width,
-                        unsigned height) const;
+                        unsigned height);
 
     Display* display() const { return display_; }
     Xid root() const { return root_; }
@@ -38,13 +40,22 @@ private:
 
     void intern_atoms();
     void process_event(const XEvent& event);
-    void observe_window(Xid xid);
-    WindowObservation read_observation(Xid xid) const;
-    bool has_protocol(Xid xid, unsigned long protocol) const;
+    bool refresh_client_list();
+    bool discover_root_children();
+    std::optional<WindowObservation> read_observation(Xid xid);
+    std::optional<WindowRecord> request_target(LifetimeId lifetime_id);
 
     Display* display_ = nullptr;
     Xid root_ = 0;
     WindowRegistry registry_;
+    std::set<Xid> clients_;
+    std::set<Xid> dirty_;
+    std::set<Xid> withdrawal_hints_;
+    std::map<Xid, Xid> unresolved_owners_;
+    bool initial_inventory_ = true;
+    bool client_list_dirty_ = true;
+    bool connection_lost_ = false;
+    std::string failure_;
 
     unsigned long atom_net_client_list_ = 0;
     unsigned long atom_net_wm_name_ = 0;
@@ -68,7 +79,6 @@ private:
     unsigned long atom_wm_protocols_ = 0;
     unsigned long atom_wm_delete_window_ = 0;
     unsigned long atom_net_active_window_ = 0;
-    int (*previous_error_handler_)(Display*, XErrorEvent*) = nullptr;
 };
 
 }  // namespace xgshell::s02

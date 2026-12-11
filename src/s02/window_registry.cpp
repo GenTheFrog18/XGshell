@@ -13,6 +13,11 @@ bool is_managed_role(WindowRole role) {
            role == WindowRole::TearOffMenu;
 }
 
+bool is_visible_popup(const WindowRecord& record) {
+    return record.observation.mapped &&
+           (record.role == WindowRole::Popup || record.role == WindowRole::Tooltip);
+}
+
 }  // namespace
 
 std::string to_string(RemoteType value) {
@@ -196,7 +201,7 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
             ++managed_count_;
         }
         emit(SemanticEventKind::WindowCreate, record, "new X11 lifetime");
-        if (record.role == WindowRole::Popup || record.role == WindowRole::Tooltip) {
+        if (is_visible_popup(record)) {
             emit(SemanticEventKind::PopupCreate, record, "transient surface discovered");
         }
         if (record.counted) {
@@ -237,7 +242,10 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
                                   old_observation.parent != next.observation.parent;
     const bool role_changed = old_role != next.role;
     const bool count_changed = old_counted != next.counted;
-    if (geometry_changed || role_changed || count_changed) {
+    const bool was_visible_popup = is_visible_popup(it->second);
+    const bool visible_popup = is_visible_popup(next);
+    const bool popup_visibility_changed = was_visible_popup != visible_popup;
+    if (geometry_changed || role_changed || count_changed || popup_visibility_changed) {
         ++next.geometry_epoch;
     }
     it->second = next;
@@ -247,7 +255,8 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
         if (next.counted) ++managed_count_;
         else --managed_count_;
     }
-    if ((old_counted && !next.counted) || role_changed) {
+    if ((old_counted && !next.counted) || role_changed ||
+        (was_visible_popup && !visible_popup)) {
         emit(SemanticEventKind::CaptureInvalidate, next, "capture eligibility or role changed");
     }
     if (role_changed) {
@@ -262,7 +271,12 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
         emit(SemanticEventKind::WindowGeometry, next,
              "observed geometry changed");
     }
-    if (next.role == WindowRole::Popup || next.role == WindowRole::Tooltip) {
+    // An unmap can close a popup without ending its X11 lifetime.
+    if (was_visible_popup && !visible_popup) {
+        emit(SemanticEventKind::PopupDismiss, next, "popup no longer viewable");
+    } else if (!was_visible_popup && visible_popup) {
+        emit(SemanticEventKind::PopupCreate, next, "popup became viewable");
+    } else if (visible_popup) {
         if (role_changed || geometry_changed ||
             old_observation.title != next.observation.title ||
             old_observation.transient_for != next.observation.transient_for ||
@@ -310,13 +324,16 @@ void WindowRegistry::destroy(Xid xid, std::string reason) {
         detached.push_back(child);
     }
     emit(SemanticEventKind::CaptureInvalidate, record, "destroyed lifetime");
+    if (is_visible_popup(record)) {
+        emit(SemanticEventKind::PopupDismiss, record, "popup destroyed");
+    }
     emit(SemanticEventKind::WindowDestroy, record, std::move(reason));
     if (was_counted) {
         emit_count_change(record, "destroyed managed window");
     }
     for (const auto& child : detached) {
         emit(SemanticEventKind::WindowMetadata, child, "transient owner destroyed");
-        if (child.role == WindowRole::Popup || child.role == WindowRole::Tooltip) {
+        if (is_visible_popup(child)) {
             emit(SemanticEventKind::PopupUpdate, child, "transient owner destroyed");
         }
     }

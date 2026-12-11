@@ -41,17 +41,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto observer = xgshell::s02::X11WindowObserver::open(display_name, print_event);
+    std::string error;
+    auto observer = xgshell::s02::X11WindowObserver::open(display_name, print_event, &error);
     if (!observer) {
-        std::cerr << "xgshell-s02-observer: cannot open X display\n";
+        std::cerr << "xgshell-s02-observer: " << error << '\n';
         return 1;
     }
-    observer->poll();
-    if (once) return 0;
-    while (true) {
-        // Keep the public loop intentionally small; poll() performs a fresh
-        // reconciliation before draining queued events.
-        observer->poll();
+    do {
+        if (!observer->poll(&error)) {
+            std::cerr << "xgshell-s02-observer: " << error << '\n';
+            return 1;
+        }
+        if (once && !observer->has_pending_updates()) return 0;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    } while (true);
 }

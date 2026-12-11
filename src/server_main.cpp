@@ -182,8 +182,8 @@ int main(int argc, char** argv) {
     const auto& session = supervisor.resources();
     ::setenv("DISPLAY", session.display.c_str(), 1);
     ::setenv("XAUTHORITY", session.xauthority.c_str(), 1);
-    auto observer = xgshell::s02::X11WindowObserver::open(session.display.c_str(), print_event);
-    if (!observer) return fail("cannot open the session X display from the server");
+    auto observer = xgshell::s02::X11WindowObserver::open(session.display.c_str(), print_event, &error);
+    if (!observer) return fail(error);
 
     if (!supervisor.launch_application(options.application, &error)) {
         observer.reset();
@@ -196,7 +196,11 @@ int main(int argc, char** argv) {
 
     std::optional<int> application_status;
     while (true) {
-        observer->poll();
+        if (!observer->poll(&error)) {
+            std::cerr << "XGS_DISPLAY_FATAL\t" << error << '\n';
+            observer.reset();
+            return finish(&supervisor, options.keep_runtime, 1);
+        }
         const auto* wm = [&supervisor]() -> const xgshell::s01::OwnedProcess* {
             for (const auto& process : supervisor.processes()) {
                 if (process.kind == xgshell::s01::ProcessKind::WindowManager) return &process;
@@ -216,7 +220,11 @@ int main(int argc, char** argv) {
         if (application_status) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    observer->poll();
+    if (!observer->poll(&error)) {
+        std::cerr << "XGS_DISPLAY_FATAL\t" << error << '\n';
+        observer.reset();
+        return finish(&supervisor, options.keep_runtime, 1);
+    }
     observer.reset();
     const int status = application_status.value();
     std::cout << "XGS_SERVER_EXIT\tapplication_status=" << status << '\n';

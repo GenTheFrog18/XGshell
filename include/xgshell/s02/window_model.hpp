@@ -100,6 +100,7 @@ struct WindowObservation {
     bool modal = false;
     bool supports_delete = false;
     bool wm_frame_or_internal = false;
+    bool mapped = true;
 };
 
 struct WindowRecord {

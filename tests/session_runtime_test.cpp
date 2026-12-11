@@ -1,8 +1,12 @@
 #include "xgshell/s01/session_supervisor.hpp"
+#include "xgshell/s02/x11_window_observer.hpp"
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -11,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -133,6 +138,170 @@ bool can_connect(const std::string& display, const std::string& authority) {
     return true;
 }
 
+void verify_observer(const std::string& display, const std::string& authority,
+                     const std::string& wm_log) {
+    using namespace xgshell::s02;
+    check(::setenv("XAUTHORITY", authority.c_str(), 1) == 0, "set observer authority");
+    std::unique_ptr<Display, decltype(&XCloseDisplay)> client(XOpenDisplay(display.c_str()), XCloseDisplay);
+    check(client != nullptr, "open test client display");
+    Display* connection = client.get();
+    const Window root = DefaultRootWindow(connection);
+    std::vector<SemanticEvent> events;
+    std::string error;
+    auto observer = X11WindowObserver::open(display.c_str(),
+        [&events](const SemanticEvent& event) { events.push_back(event); }, &error);
+    check(observer != nullptr, "open observer: " + error);
+
+    const Window window = XCreateSimpleWindow(connection, root, 10, 20, 120, 90, 0, 0, 0);
+    auto until = [&](auto ready, const char* reason) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        do {
+            const bool polled = observer->poll(&error);
+            check(polled, error);
+            if (ready()) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+        XWindowAttributes attrs{};
+        if (XGetWindowAttributes(connection, window, &attrs)) {
+            std::cerr << "Test client map state=" << attrs.map_state
+                      << " override_redirect=" << attrs.override_redirect << '\n';
+        }
+        std::ifstream openbox(wm_log);
+        if (openbox.peek() != std::char_traits<char>::eof()) std::cerr << openbox.rdbuf();
+        for (const auto* name : {"_NET_CLIENT_LIST", "WM_STATE"}) {
+            const Atom key = XInternAtom(connection, name, False);
+            Atom type = None;
+            int format = 0;
+            unsigned long count = 0, after = 0;
+            unsigned char* data = nullptr;
+            XGetWindowProperty(connection, name[0] == '_' ? root : window, key, 0, 16, False,
+                               AnyPropertyType, &type, &format, &count, &after, &data);
+            std::cerr << name << " client=" << window << " type=" << type << " format=" << format
+                      << " items=" << count;
+            if (data && format == 32) {
+                for (unsigned long i = 0; i < count; ++i) std::cerr << ' ' << reinterpret_cast<unsigned long*>(data)[i];
+            }
+            std::cerr << '\n';
+            if (data) XFree(data);
+        }
+        for (const auto& event : events) {
+            std::cerr << to_string(event.kind) << " xid=" << event.record.observation.xid
+                      << " state=" << to_string(event.record.state)
+                      << " reason=" << event.reason << '\n';
+        }
+        throw std::runtime_error(reason);
+    };
+
+    Atom delete_window = XInternAtom(connection, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(connection, window, &delete_window, 1);
+    XMapWindow(connection, window);
+    XSync(connection, False);
+    auto state = [&](WindowState expected) {
+        const auto record = observer->registry().find(window);
+        return record && record->state == expected && !observer->has_pending_updates();
+    };
+    until([&] { return state(WindowState::Normal); }, "mapped client was not discovered");
+    const auto first = observer->registry().find(window).value();
+    check(first.counted && first.observation.parent != root && first.observation.supports_delete,
+          "managed reparented client or WM_DELETE_WINDOW missing");
+    check(observer->registry().managed_count() == 1, "frame was counted as a second client");
+
+    const auto next_request = NextRequest(observer->display());
+    const bool idle = observer->poll(&error);
+    check(idle, error);
+    check(NextRequest(observer->display()) == next_request, "idle poll sent X11 queries");
+
+    check(observer->request_resize(first.lifetime_id, 190, 130), "resize request rejected");
+    until([&] {
+        const auto record = observer->registry().find(window);
+        return record && record->observation.geometry.width == 190 &&
+               record->observation.geometry.height == 130 && !observer->has_pending_updates();
+    }, "client geometry was not updated");
+    int root_x = 0;
+    int root_y = 0;
+    Window ignored = None;
+    check(XTranslateCoordinates(connection, window, root, 0, 0, &root_x, &root_y, &ignored),
+          "read test client root position");
+    const auto resized = observer->registry().find(window).value();
+    check(resized.observation.geometry.x == root_x && resized.observation.geometry.y == root_y &&
+          resized.geometry_epoch > first.geometry_epoch, "geometry was not reported in root coordinates");
+
+    XIconifyWindow(connection, window, DefaultScreen(connection));
+    XFlush(connection);
+    until([&] { return state(WindowState::Iconic); }, "Openbox iconification was not observed");
+    check(observer->registry().managed_count() == 1, "minimize dropped the managed count");
+    XWithdrawWindow(connection, window, DefaultScreen(connection));
+    XFlush(connection);
+    until([&] { return state(WindowState::Withdrawn); }, "Openbox withdrawal was not observed");
+    check(observer->registry().managed_count() == 0, "withdrawal did not clear the managed count");
+    XMapRaised(connection, window);
+    XFlush(connection);
+    until([&] { return state(WindowState::Normal); }, "remap was not observed");
+    check(observer->registry().find(window)->lifetime_id == first.lifetime_id,
+          "remapping changed the client's lifetime ID");
+
+    XSetWindowAttributes popup_attrs{};
+    popup_attrs.override_redirect = True;
+    const Window popup = XCreateWindow(connection, root, 5, 5, 35, 28, 0, CopyFromParent,
+                                       InputOutput, CopyFromParent, CWOverrideRedirect, &popup_attrs);
+    const Atom type_atom = XInternAtom(connection, "_NET_WM_WINDOW_TYPE", False);
+    const Atom menu = XInternAtom(connection, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+    XChangeProperty(connection, popup, type_atom, XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(&menu), 1);
+    XSetTransientForHint(connection, popup, window);
+    XMapWindow(connection, popup);
+    XFlush(connection);
+    auto saw_popup = [&](SemanticEventKind kind) {
+        return std::any_of(events.begin(), events.end(), [=](const SemanticEvent& event) {
+            return event.kind == kind && event.record.observation.xid == popup;
+        });
+    };
+    until([&] { return saw_popup(SemanticEventKind::PopupCreate); }, "mapped popup not published");
+    const auto first_popup = observer->registry().find(popup).value();
+    check(first_popup.observation.transient_for == window && !first_popup.counted &&
+          observer->registry().managed_count() == 1, "popup counted or missing its owner");
+    XUnmapWindow(connection, popup);
+    XFlush(connection);
+    until([&] { return saw_popup(SemanticEventKind::PopupDismiss); }, "unmapped popup not dismissed");
+    check(observer->registry().find(popup)->lifetime_id == first_popup.lifetime_id,
+          "popup unmap retired the live window");
+
+    until([&] { return !observer->has_pending_updates(); }, "observer never settled");
+    check(observer->request_close(first.lifetime_id), "graceful close request rejected");
+    XSync(connection, False);
+    XEvent close{};
+    check(XCheckTypedWindowEvent(connection, window, ClientMessage, &close) &&
+          close.xclient.data.l[0] == static_cast<long>(delete_window) &&
+          observer->registry().managed_count() == 1, "close did not send WM_DELETE_WINDOW");
+    XDestroyWindow(connection, popup);
+    XDestroyWindow(connection, window);
+    XSync(connection, False);
+    until([&] { return !observer->registry().find_lifetime(first.lifetime_id) &&
+                       !observer->registry().find(popup); }, "destroy events did not retire windows");
+    check(!observer->request_close(first.lifetime_id), "retired ID still accepted a close request");
+
+    // Feed an obsolete WM list entry on the disposable display so that
+    // querying it produces a real BadWindow rather than a synthetic event.
+    const Atom client_list = XInternAtom(connection, "_NET_CLIENT_LIST", False);
+    const Window stale = XCreateSimpleWindow(connection, root, 0, 0, 1, 1, 0, 0, 0);
+    XDestroyWindow(connection, stale);
+    XChangeProperty(connection, root, client_list, XA_WINDOW, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(&stale), 1);
+    XSync(connection, False);
+    until([&] { return !observer->has_pending_updates(); }, "stale client list entry did not settle");
+    check(!observer->registry().find(stale), "disappeared client acquired a lifetime");
+
+    const unsigned char invalid[] = "invalid";
+    XChangeProperty(connection, root, client_list, XA_STRING, 8, PropModeReplace,
+                    invalid, sizeof(invalid) - 1);
+    XSync(connection, False);
+    check(!observer->poll(&error) && error == "invalid X11 client list",
+          "malformed root inventory was not reported as fatal");
+    XChangeProperty(connection, root, client_list, XA_WINDOW, 32, PropModeReplace, nullptr, 0);
+    XSync(connection, False);
+    std::cout << "Observer verified idle polling, geometry, lifecycle, popup visibility, Close and fault handling\n";
+}
+
 void verify_live_startup(const fs::path& scratch, const fs::path& config) {
     const auto first = resources_for(scratch / "xgshell-first", config);
     const auto second = resources_for(scratch / "xgshell-second", config);
@@ -158,12 +327,18 @@ void verify_live_startup(const fs::path& scratch, const fs::path& config) {
     check(!a.supervisor.launch_application({"/bin/sleep", "1"}, &error),
           "application started before Openbox readiness");
     require(a.supervisor.wait_for_wm_ready(5000, &error));
+    verify_observer(display, first.xauthority, first.wm_log);
     require(a.supervisor.launch_application({"/bin/sleep", "30"}, &error));
     check(!a.supervisor.cleanup_owned_files(&error), "removed files while children were live");
 
     a.stop_and_clean();
     check(can_connect(other_display, second.xauthority), "first cleanup stopped the second display");
+    auto disconnected = xgshell::s02::X11WindowObserver::open(other_display.c_str());
+    check(disconnected != nullptr, "open observer for display-loss check");
     b.stop_and_clean();
+    check(!disconnected->poll(&error) && error.find("connection lost") != std::string::npos,
+          "X11 disconnect was not reported as fatal");
+    disconnected.reset();
     check(!fs::exists(first.runtime_directory) && !fs::exists(second.runtime_directory),
           "owned runtime directory remains");
     for (const auto& name : {display, other_display}) {

@@ -5,7 +5,9 @@
 #include <X11/Xutil.h>
 
 #include <algorithm>
-#include <cstring>
+#include <cerrno>
+#include <iterator>
+#include <poll.h>
 #include <memory>
 #include <set>
 #include <string>
@@ -15,11 +17,92 @@
 namespace xgshell::s02 {
 namespace {
 
-int expected_x11_error_handler(Display*, XErrorEvent*) {
-    // Window destruction races are normal for an observer. The next
-    // reconciliation reads current state and retires the lifetime if needed.
-    return 0;
+// The observer runs on one Xlib-owning thread. Restore the previous callback
+// after each checked operation because the Xlib protocol handler is global.
+class X11Errors {
+public:
+    explicit X11Errors(Display* display, Xid target = 0)
+        : display_(display), target_(target), previous_(XSetErrorHandler(handle)) {
+        active_ = this;
+    }
+    ~X11Errors() {
+        XSetErrorHandler(previous_);
+        active_ = nullptr;
+    }
+
+    bool disappeared() const { return disappeared_; }
+    std::string failure(const char* operation) const {
+        if (error_.error_code == 0) return {};
+        char detail[256]{};
+        XGetErrorText(display_, error_.error_code, detail, sizeof(detail));
+        return std::string(operation) + ": " + detail + " (X11 request " +
+               std::to_string(error_.request_code) + ")";
+    }
+
+private:
+    static int handle(Display* display, XErrorEvent* error) {
+        auto& scope = *active_;
+        if (display != scope.display_) {
+            return scope.previous_ ? scope.previous_(display, error) : 0;
+        }
+        if (scope.target_ != 0 && error->resourceid == scope.target_ &&
+            (error->error_code == BadWindow || error->error_code == BadDrawable)) {
+            scope.disappeared_ = true;
+        } else if (scope.error_.error_code == 0) {
+            scope.error_ = *error;
+        }
+        return 0;
+    }
+
+    static X11Errors* active_;
+    Display* display_;
+    Xid target_;
+    XErrorHandler previous_;
+    XErrorEvent error_{};
+    bool disappeared_ = false;
+};
+
+X11Errors* X11Errors::active_ = nullptr;
+
+class X11IoErrors {
+public:
+    explicit X11IoErrors(Display* display)
+        : display_(display), previous_(XSetIOErrorHandler(handle)) {
+        active_ = this;
+    }
+    ~X11IoErrors() {
+        XSetIOErrorHandler(previous_);
+        active_ = nullptr;
+    }
+
+private:
+    static int handle(Display* display) {
+        auto& scope = *active_;
+        if (display != scope.display_ && scope.previous_) return scope.previous_(display);
+        // The per-display exit callback records the loss and lets the
+        // supervisor clean up. Xlib's default I/O callback can exit first.
+        return 0;
+    }
+
+    static X11IoErrors* active_;
+    Display* display_;
+    XIOErrorHandler previous_;
+};
+
+X11IoErrors* X11IoErrors::active_ = nullptr;
+
+bool transport_lost(Display* display) {
+    pollfd socket{ConnectionNumber(display), 0, 0};
+    int ready;
+    do {
+        ready = ::poll(&socket, 1, 0);
+    } while (ready < 0 && errno == EINTR);
+    return ready < 0 || (socket.revents & (POLLHUP | POLLERR | POLLNVAL));
 }
+
+constexpr std::size_t observation_budget = 64;
+constexpr int event_budget = 256;
+constexpr std::size_t pending_window_limit = 4096;
 
 template <typename T>
 class XFreeGuard {
@@ -43,24 +126,42 @@ std::string bounded_text(const unsigned char* data, unsigned long count) {
 X11WindowObserver::X11WindowObserver(Display* display, WindowRegistry registry)
     : display_(display), registry_(std::move(registry)) {
     root_ = DefaultRootWindow(display_);
-    previous_error_handler_ = XSetErrorHandler(expected_x11_error_handler);
+    // The connection is terminal on I/O failure, but the server loop still
+    // needs to stop its children and remove the private runtime.
+    XSetIOErrorExitHandler(display_, [](Display*, void* data) {
+        *static_cast<bool*>(data) = true;
+    }, &connection_lost_);
+    X11IoErrors io_errors(display_);
+    X11Errors errors(display_);
     intern_atoms();
     XSelectInput(display_, static_cast<Window>(root_),
-                 PropertyChangeMask | SubstructureNotifyMask | StructureNotifyMask);
+                 PropertyChangeMask | SubstructureNotifyMask);
     XSync(display_, False);
+    failure_ = errors.failure("subscribe to X11 root events");
+    if (connection_lost_) failure_ = "X11 display connection lost during setup";
 }
 
 std::unique_ptr<X11WindowObserver> X11WindowObserver::open(
-    const char* display_name, EventSink sink) {
+    const char* display_name, EventSink sink, std::string* error) {
     Display* display = XOpenDisplay(display_name);
-    if (!display) return nullptr;
-    return std::unique_ptr<X11WindowObserver>(
+    if (!display) {
+        if (error) *error = "cannot open X11 display";
+        return nullptr;
+    }
+    auto observer = std::unique_ptr<X11WindowObserver>(
         new X11WindowObserver(display, WindowRegistry(std::move(sink))));
+    if (!observer->failure_.empty()) {
+        if (error) *error = observer->failure_;
+        return nullptr;
+    }
+    return observer;
 }
 
 X11WindowObserver::~X11WindowObserver() {
-    if (previous_error_handler_) XSetErrorHandler(previous_error_handler_);
-    if (display_) XCloseDisplay(display_);
+    if (display_) {
+        X11IoErrors io_errors(display_);
+        XCloseDisplay(display_);
+    }
 }
 
 void X11WindowObserver::intern_atoms() {
@@ -95,242 +196,321 @@ namespace {
 
 template <typename Callback>
 void for_property(Display* display, Window window, Atom property, Atom type,
-                  Callback callback) {
+                  Callback callback, long length = 1024, bool* malformed = nullptr) {
     Atom actual_type = None;
-    int actual_format = 0;
-    unsigned long item_count = 0;
-    unsigned long bytes_after = 0;
+    int format = 0;
+    unsigned long count = 0;
+    unsigned long after = 0;
     unsigned char* data = nullptr;
-    if (XGetWindowProperty(display, window, property, 0, 256, False, type,
-                           &actual_type, &actual_format, &item_count,
-                           &bytes_after, &data) != Success) {
-        return;
-    }
+    const int status = XGetWindowProperty(display, window, property, 0, length, False,
+                                          type, &actual_type, &format, &count, &after, &data);
     XFreeGuard<unsigned char> guard(data);
-    if (!data || actual_format == 0 || actual_type == None) return;
-    callback(data, actual_format, item_count);
+    if (malformed) {
+        *malformed = status != Success ||
+                     (actual_type != None && (actual_type != type || format != 32));
+    }
+    if (status == Success && data && actual_type != None && format != 0 &&
+        (type == AnyPropertyType || actual_type == type)) {
+        callback(data, format, count, after);
+    }
 }
 
 }  // namespace
 
-WindowObservation X11WindowObserver::read_observation(Xid xid) const {
-    WindowObservation observation;
-    observation.xid = xid;
-    const Window window = static_cast<Window>(xid);
+std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
+    X11Errors errors(display_, xid);
+    const auto read = [&]() -> std::optional<WindowObservation> {
+        WindowObservation observation;
+        observation.xid = xid;
+        const Window window = static_cast<Window>(xid);
+        const auto previous = registry_.find(xid);
 
-    XWindowAttributes attributes{};
-    if (!XGetWindowAttributes(display_, window, &attributes)) {
-        observation.wm_frame_or_internal = true;
-        return observation;
-    }
-    observation.override_redirect = attributes.override_redirect != 0;
-    observation.input_only = attributes.c_class == InputOnly;
-    observation.root_child = false;
+        XWindowAttributes attributes{};
+        if (!XGetWindowAttributes(display_, window, &attributes)) return {};
+        observation.override_redirect = attributes.override_redirect != 0;
+        observation.input_only = attributes.c_class == InputOnly;
+        observation.in_client_list = clients_.count(xid) != 0;
+        observation.mapped = attributes.map_state == IsViewable;
+        // Hidden WM helper windows can also set override-redirect. A new
+        // unlisted surface becomes a candidate when it is actually viewable.
+        if (observation.input_only ||
+            (!previous && !observation.in_client_list &&
+             (!observation.override_redirect || !observation.mapped))) return {};
 
-    Window root_return = 0;
-    Window parent_return = 0;
-    Window* children = nullptr;
-    unsigned child_count = 0;
-    if (XQueryTree(display_, window, &root_return, &parent_return, &children,
-                   &child_count)) {
+        Window root_return = 0;
+        Window parent_return = 0;
+        Window* children = nullptr;
+        unsigned child_count = 0;
+        const Status have_parent = XQueryTree(display_, window, &root_return, &parent_return,
+                                             &children, &child_count);
+        XFreeGuard<Window> tree(children);
+        if (!have_parent || root_return != root_) return {};
         observation.parent = parent_return;
-        observation.root_child = parent_return == static_cast<Window>(root_);
-        if (children) XFree(children);
-    }
+        observation.root_child = parent_return == root_;
+        if (!previous && !observation.in_client_list && !observation.root_child) return {};
 
-    std::set<Xid> client_list;
-    for_property(display_, static_cast<Window>(root_), atom_net_client_list_, XA_WINDOW,
-                 [&client_list](const unsigned char* data, int format,
-                                unsigned long count) {
-                     if (format != 32) return;
-                     const auto* windows = reinterpret_cast<const unsigned long*>(data);
-                     for (unsigned long i = 0; i < count; ++i) {
-                         client_list.insert(static_cast<Xid>(windows[i]));
-                     }
-                 });
-    observation.in_client_list = client_list.count(xid) != 0;
+        if (!previous) XSelectInput(display_, window, PropertyChangeMask | StructureNotifyMask);
 
-    std::vector<Atom> types;
-    for_property(display_, window, atom_net_wm_window_type_, XA_ATOM,
-                 [&types](const unsigned char* data, int format,
-                          unsigned long count) {
-                     if (format != 32) return;
-                     const auto* atoms = reinterpret_cast<const Atom*>(data);
-                     for (unsigned long i = 0; i < count; ++i) types.push_back(atoms[i]);
-                 });
-    if (!types.empty()) {
-        observation.window_type = types.front();
-        const Atom type = types.front();
-        if (type == atom_net_wm_window_type_normal_) observation.type = RemoteType::Normal;
-        else if (type == atom_net_wm_window_type_dialog_) observation.type = RemoteType::Dialog;
-        else if (type == atom_net_wm_window_type_utility_) observation.type = RemoteType::Utility;
-        else if (type == atom_net_wm_window_type_toolbar_) observation.type = RemoteType::Toolbar;
-        else if (type == atom_net_wm_window_type_menu_) observation.type = RemoteType::Menu;
-        else if (type == atom_net_wm_window_type_popup_menu_) observation.type = RemoteType::PopupMenu;
-        else if (type == atom_net_wm_window_type_dropdown_menu_) observation.type = RemoteType::DropdownMenu;
-        else if (type == atom_net_wm_window_type_tooltip_) observation.type = RemoteType::Tooltip;
-        else if (type == atom_net_wm_window_type_splash_) observation.type = RemoteType::Splash;
-        else if (type == atom_net_wm_window_type_dock_) observation.type = RemoteType::Dock;
-        else if (type == atom_net_wm_window_type_desktop_) observation.type = RemoteType::Desktop;
-        else if (type == atom_net_wm_window_type_notification_) observation.type = RemoteType::Notification;
-    }
-
-    for_property(display_, window, atom_wm_state_, AnyPropertyType,
-                 [&observation](const unsigned char* data, int format,
-                                unsigned long count) {
-                     if (format != 32 || count < 1) return;
-                     const auto state = reinterpret_cast<const unsigned long*>(data)[0];
-                     if (state == 0) observation.wm_state = WmState::Withdrawn;
-                     else if (state == 1) observation.wm_state = WmState::Normal;
-                     else if (state == 3) observation.wm_state = WmState::Iconic;
-                 });
-
-    Window transient_for = 0;
-    if (XGetTransientForHint(display_, window, &transient_for)) {
-        observation.transient_for = transient_for;
-    }
-
-    for_property(display_, window, atom_net_wm_state_, XA_ATOM,
-                 [this, &observation](const unsigned char* data, int format,
-                                      unsigned long count) {
-                     if (format != 32) return;
-                     const auto* atoms = reinterpret_cast<const Atom*>(data);
-                     for (unsigned long i = 0; i < count; ++i) {
-                         if (atoms[i] == atom_net_wm_state_modal_) observation.modal = true;
-                     }
-                 });
-
-    XClassHint class_hint{};
-    if (XGetClassHint(display_, window, &class_hint)) {
-        if (class_hint.res_class) observation.wm_class = class_hint.res_class;
-        if (class_hint.res_name) {
-            if (!observation.wm_class.empty()) observation.wm_class += "/";
-            observation.wm_class += class_hint.res_name;
+        Atom type = None;
+        for_property(display_, window, atom_net_wm_window_type_, XA_ATOM,
+                     [&type](const unsigned char* data, int format, unsigned long count, unsigned long) {
+                         if (format == 32 && count != 0) type = *reinterpret_cast<const Atom*>(data);
+                     }, 1);
+        if (type != None) {
+            observation.window_type = type;
+            if (type == atom_net_wm_window_type_normal_) observation.type = RemoteType::Normal;
+            else if (type == atom_net_wm_window_type_dialog_) observation.type = RemoteType::Dialog;
+            else if (type == atom_net_wm_window_type_utility_) observation.type = RemoteType::Utility;
+            else if (type == atom_net_wm_window_type_toolbar_) observation.type = RemoteType::Toolbar;
+            else if (type == atom_net_wm_window_type_menu_) observation.type = RemoteType::Menu;
+            else if (type == atom_net_wm_window_type_popup_menu_) observation.type = RemoteType::PopupMenu;
+            else if (type == atom_net_wm_window_type_dropdown_menu_) observation.type = RemoteType::DropdownMenu;
+            else if (type == atom_net_wm_window_type_tooltip_) observation.type = RemoteType::Tooltip;
+            else if (type == atom_net_wm_window_type_splash_) observation.type = RemoteType::Splash;
+            else if (type == atom_net_wm_window_type_dock_) observation.type = RemoteType::Dock;
+            else if (type == atom_net_wm_window_type_desktop_) observation.type = RemoteType::Desktop;
+            else if (type == atom_net_wm_window_type_notification_) observation.type = RemoteType::Notification;
         }
-        if (class_hint.res_name) XFree(class_hint.res_name);
-        if (class_hint.res_class) XFree(class_hint.res_class);
-    }
 
-    for_property(display_, window, atom_net_wm_name_, atom_utf8_string_,
-                 [&observation](const unsigned char* data, int, unsigned long count) {
-                     observation.title = bounded_text(data, count);
-                 });
-    if (observation.title.empty()) {
-        char* fetched = nullptr;
-        if (XFetchName(display_, window, &fetched) && fetched) {
-            observation.title = bounded_text(reinterpret_cast<unsigned char*>(fetched),
-                                             std::strlen(fetched));
-            XFree(fetched);
+        for_property(display_, window, atom_wm_state_, atom_wm_state_,
+                     [&observation](const unsigned char* data, int format,
+                                    unsigned long count, unsigned long) {
+                         if (format != 32 || count < 1) return;
+                         const auto state = reinterpret_cast<const unsigned long*>(data)[0];
+                         if (state == 0) observation.wm_state = WmState::Withdrawn;
+                         else if (state == 1) observation.wm_state = WmState::Normal;
+                         else if (state == 3) observation.wm_state = WmState::Iconic;
+                     });
+
+        // Openbox may remove WM_STATE on withdrawal. Require the missing list
+        // entry and unmapped client to agree with a withdrawal or reparent event.
+        if (previous && !observation.in_client_list && attributes.map_state == IsUnmapped &&
+            observation.wm_state == WmState::Unknown &&
+            (withdrawal_hints_.count(xid) ||
+             (observation.root_child && previous->observation.parent != root_))) {
+            observation.wm_state = WmState::Withdrawn;
         }
-    }
 
-    Window geometry_root = 0;
-    int x = 0;
-    int y = 0;
-    unsigned width = 0;
-    unsigned height = 0;
-    unsigned border = 0;
-    unsigned depth = 0;
-    if (XGetGeometry(display_, window, &geometry_root, &x, &y, &width, &height,
-                     &border, &depth)) {
-        observation.geometry = Rect{x, y, width, height};
-    }
+        for_property(display_, window, XA_WM_TRANSIENT_FOR, XA_WINDOW,
+                     [&observation, xid](const unsigned char* data, int format, unsigned long count, unsigned long) {
+                         if (format == 32 && count == 1) {
+                             const auto owner = *reinterpret_cast<const Window*>(data);
+                             if (owner != xid) observation.transient_for = owner;
+                         }
+                     }, 1);
 
-    observation.supports_delete = has_protocol(xid, atom_wm_delete_window_);
-    observation.wm_frame_or_internal =
-        observation.input_only ||
-        (!observation.in_client_list && !observation.override_redirect &&
-         observation.root_child);
+        for_property(display_, window, atom_net_wm_state_, XA_ATOM,
+                     [this, &observation](const unsigned char* data, int format,
+                                          unsigned long count, unsigned long) {
+                         if (format != 32) return;
+                         const auto* atoms = reinterpret_cast<const Atom*>(data);
+                         for (unsigned long i = 0; i < count; ++i) {
+                             if (atoms[i] == atom_net_wm_state_modal_) observation.modal = true;
+                         }
+                     });
+
+        for_property(display_, window, XA_WM_CLASS, XA_STRING,
+                     [&observation](const unsigned char* data, int format, unsigned long count, unsigned long) {
+                         if (format != 8) return;
+                         const auto* split = std::find(data, data + count, 0);
+                         observation.wm_class = bounded_text(data, static_cast<unsigned long>(split - data));
+                         if (split != data + count && split + 1 != data + count) {
+                             const auto* end = std::find(split + 1, data + count, 0);
+                             if (!observation.wm_class.empty()) observation.wm_class += '/';
+                             observation.wm_class += bounded_text(split + 1, static_cast<unsigned long>(end - split - 1));
+                         }
+                     });
+
+        for_property(display_, window, atom_net_wm_name_, atom_utf8_string_,
+                     [&observation](const unsigned char* data, int format, unsigned long count, unsigned long) {
+                         if (format == 8) observation.title = bounded_text(data, count);
+                     });
+        if (observation.title.empty()) {
+            for_property(display_, window, XA_WM_NAME, XA_STRING,
+                         [&observation](const unsigned char* data, int format, unsigned long count, unsigned long) {
+                             if (format == 8) observation.title = bounded_text(data, count);
+                         });
+        }
+
+        for_property(display_, window, atom_wm_protocols_, XA_ATOM,
+                     [this, &observation](const unsigned char* data, int format,
+                                         unsigned long count, unsigned long) {
+                         if (format != 32) return;
+                         const auto* atoms = reinterpret_cast<const Atom*>(data);
+                         observation.supports_delete =
+                             std::find(atoms, atoms + count, atom_wm_delete_window_) != atoms + count;
+                     });
+        int x = 0;
+        int y = 0;
+        Window child = None;
+        if (!XTranslateCoordinates(display_, window, static_cast<Window>(root_),
+                                   0, 0, &x, &y, &child)) return {};
+        observation.geometry = Rect{x, y, static_cast<unsigned>(attributes.width),
+                                           static_cast<unsigned>(attributes.height)};
+        return observation;
+    };
+    auto observation = read();
+    failure_ = errors.failure("observe X11 window");
+    if (errors.disappeared()) return {};
     return observation;
 }
 
-bool X11WindowObserver::has_protocol(Xid xid, unsigned long protocol) const {
-    Atom* protocols = nullptr;
-    int count = 0;
-    const bool present = XGetWMProtocols(display_, static_cast<Window>(xid),
-                                         &protocols, &count) != 0 && protocols &&
-                         std::find(protocols, protocols + count,
-                                   static_cast<Atom>(protocol)) != protocols + count;
-    if (protocols) XFree(protocols);
-    return present;
-}
-
-void X11WindowObserver::observe_window(Xid xid) {
-    if (xid == 0 || xid == root_) return;
-    const WindowObservation observation = read_observation(xid);
-    if (!observation.wm_frame_or_internal) {
-        XSelectInput(display_, static_cast<Window>(xid),
-                     PropertyChangeMask | StructureNotifyMask);
-        registry_.reconcile(observation);
-    }
-}
-
-void X11WindowObserver::reconcile_all() {
-    std::vector<Window> clients;
+bool X11WindowObserver::refresh_client_list() {
+    X11Errors errors(display_);
+    std::set<Xid> current;
+    bool truncated = false;
+    bool malformed = false;
     for_property(display_, static_cast<Window>(root_), atom_net_client_list_, XA_WINDOW,
-                 [&clients](const unsigned char* data, int format,
-                            unsigned long count) {
-                     if (format != 32) return;
-                     const auto* windows = reinterpret_cast<const Window*>(data);
-                     clients.insert(clients.end(), windows, windows + count);
-                 });
-    for (Window client : clients) observe_window(static_cast<Xid>(client));
+                 [&current, &truncated](const unsigned char* data, int format,
+                                       unsigned long count, unsigned long after) {
+                     truncated = after != 0;
+                     if (format == 32) {
+                         const auto* windows = reinterpret_cast<const Window*>(data);
+                         current.insert(windows, windows + count);
+                     }
+                 }, static_cast<long>(pending_window_limit), &malformed);
+    failure_ = errors.failure("read X11 client list");
+    if (truncated) failure_ = "X11 client list exceeds observation limit";
+    if (failure_.empty() && malformed) failure_ = "invalid X11 client list";
+    if (!failure_.empty()) return false;
+    std::set_symmetric_difference(current.begin(), current.end(), clients_.begin(), clients_.end(),
+                                  std::inserter(dirty_, dirty_.begin()));
+    clients_ = std::move(current);
+    client_list_dirty_ = false;
+    return true;
+}
 
-    Window tree_root = 0;
-    Window tree_parent = 0;
+bool X11WindowObserver::discover_root_children() {
+    X11Errors errors(display_);
+    Window root = None;
+    Window parent = None;
     Window* children = nullptr;
-    unsigned child_count = 0;
-    if (XQueryTree(display_, static_cast<Window>(root_), &tree_root, &tree_parent,
-                   &children, &child_count)) {
-        for (unsigned i = 0; i < child_count; ++i) {
-            const Window child = children[i];
-            const WindowObservation observation = read_observation(static_cast<Xid>(child));
-            if (observation.override_redirect) observe_window(static_cast<Xid>(child));
-        }
-        if (children) XFree(children);
+    unsigned count = 0;
+    const Status ok = XQueryTree(display_, static_cast<Window>(root_), &root, &parent, &children, &count);
+    XFreeGuard<Window> tree(children);
+    failure_ = errors.failure("discover X11 root children");
+    if (!ok && failure_.empty()) failure_ = "could not discover X11 root children";
+    if (!failure_.empty()) return false;
+    if (count > pending_window_limit) {
+        failure_ = "X11 root inventory exceeds observation limit";
+        return false;
     }
-    XSync(display_, False);
+    if (count != 0) dirty_.insert(children, children + count);
+    initial_inventory_ = false;
+    return true;
 }
 
 void X11WindowObserver::process_event(const XEvent& event) {
     if (event.type == DestroyNotify) {
-        registry_.destroy(static_cast<Xid>(event.xdestroywindow.window));
+        if (event.xdestroywindow.send_event) return;
+        const auto xid = static_cast<Xid>(event.xdestroywindow.window);
+        dirty_.erase(xid);
+        withdrawal_hints_.erase(xid);
+        unresolved_owners_.erase(xid);
+        registry_.destroy(xid);
         return;
     }
-    if (event.type == PropertyNotify &&
-        static_cast<Xid>(event.xproperty.window) == root_ &&
-        event.xproperty.atom == atom_net_client_list_) {
-        reconcile_all();
+    if (event.type == PropertyNotify && event.xproperty.window == root_) {
+        if (event.xproperty.atom == atom_net_client_list_) client_list_dirty_ = true;
         return;
     }
 
     Xid xid = 0;
     switch (event.type) {
     case CreateNotify: xid = event.xcreatewindow.window; break;
-    case MapNotify: xid = event.xmap.window; break;
-    case UnmapNotify: xid = event.xunmap.window; break;
+    case MapNotify:
+        xid = event.xmap.window;
+        if (!event.xmap.send_event) withdrawal_hints_.erase(xid);
+        break;
+    case UnmapNotify:
+        xid = event.xunmap.window;
+        if (event.xunmap.send_event && event.xunmap.event == root_ && registry_.find(xid)) {
+            withdrawal_hints_.insert(xid);
+        }
+        break;
     case ReparentNotify: xid = event.xreparent.window; break;
     case ConfigureNotify: xid = event.xconfigure.window; break;
     case PropertyNotify: xid = event.xproperty.window; break;
     default: break;
     }
-    if (xid != 0) observe_window(xid);
+    if (xid != 0 && xid != root_) dirty_.insert(xid);
 }
 
-void X11WindowObserver::poll() {
-    reconcile_all();
-    while (XPending(display_) > 0) {
+bool X11WindowObserver::poll(std::string* error) {
+    X11IoErrors io_errors(display_);
+    const auto healthy = [&] {
+        if (connection_lost_ || transport_lost(display_)) failure_ = "X11 display connection lost";
+        if (!failure_.empty() && error) *error = failure_;
+        return failure_.empty();
+    };
+    if (!healthy()) return false;
+
+    const int queued = XEventsQueued(display_, QueuedAfterReading);
+    for (int i = 0; i < std::min(queued, event_budget); ++i) {
         XEvent event{};
         XNextEvent(display_, &event);
         process_event(event);
     }
+    // Handle queued destroys before sampling the current window behind an XID.
+    if (dirty_.size() > pending_window_limit) failure_ = "X11 observation backlog exceeds limit";
+    if (!healthy()) return false;
+    if (XEventsQueued(display_, QueuedAlready) != 0) return true;
+    if (client_list_dirty_ && !refresh_client_list()) return healthy();
+    if (initial_inventory_ && !discover_root_children()) return healthy();
+    if (dirty_.size() > pending_window_limit) failure_ = "X11 observation backlog exceeds limit";
+    if (!healthy()) return false;
+    if (dirty_.empty()) return true;
+
+    std::vector<std::pair<Xid, std::optional<WindowObservation>>> sampled;
+    for (auto it = dirty_.begin(); it != dirty_.end() && sampled.size() < observation_budget; ++it) {
+        sampled.emplace_back(*it, read_observation(*it));
+        if (!healthy()) return false;
+    }
+    // Reply reads can bring in a late DestroyNotify. Keep the dirty set until
+    // that event is applied so an old lifetime cannot receive a new snapshot.
+    if (XEventsQueued(display_, QueuedAlready) != 0) return true;
+
+    for (const auto& [xid, observation] : sampled) {
+        dirty_.erase(xid);
+        if (!observation) continue;
+        if (observation->wm_state == WmState::Withdrawn) {
+            withdrawal_hints_.erase(xid);
+        }
+        const auto owner = observation->transient_for;
+        if (owner != 0 && !registry_.find(owner)) unresolved_owners_[xid] = owner;
+        else unresolved_owners_.erase(xid);
+        registry_.reconcile(*observation);
+    }
+    // Once a new owner resolves a discovery-order gap, only refresh its
+    // waiting children. The registry still decides whether a hint is stale.
+    for (auto it = unresolved_owners_.begin(); it != unresolved_owners_.end();) {
+        if (registry_.find(it->second)) {
+            dirty_.insert(it->first);
+            it = unresolved_owners_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return true;
 }
 
-bool X11WindowObserver::request_close(LifetimeId lifetime_id) const {
-    const auto record = registry_.find_lifetime(lifetime_id);
+std::optional<WindowRecord> X11WindowObserver::request_target(LifetimeId lifetime_id) {
+    if (!poll() || has_pending_updates()) return {};
+    return registry_.find_lifetime(lifetime_id);
+}
+
+bool X11WindowObserver::has_pending_updates() const {
+    return initial_inventory_ || client_list_dirty_ || !dirty_.empty() ||
+           XEventsQueued(display_, QueuedAlready) != 0;
+}
+
+bool X11WindowObserver::request_close(LifetimeId lifetime_id) {
+    const auto record = request_target(lifetime_id);
     if (!record) return false;
     const Xid xid = record->observation.xid;
-    if (!has_protocol(xid, atom_wm_delete_window_)) return false;
+    if (!record->observation.supports_delete) return false;
+    X11IoErrors io_errors(display_);
+    X11Errors errors(display_, xid);
     XEvent event{};
     event.xclient.type = ClientMessage;
     event.xclient.window = static_cast<Window>(xid);
@@ -340,14 +520,17 @@ bool X11WindowObserver::request_close(LifetimeId lifetime_id) const {
     event.xclient.data.l[1] = CurrentTime;
     XSendEvent(display_, static_cast<Window>(xid), False,
                NoEventMask, &event);
-    XFlush(display_);
-    return true;
+    XSync(display_, False);
+    failure_ = errors.failure("request X11 window operation");
+    return failure_.empty() && !errors.disappeared() && !connection_lost_;
 }
 
-bool X11WindowObserver::request_focus(LifetimeId lifetime_id) const {
-    const auto record = registry_.find_lifetime(lifetime_id);
+bool X11WindowObserver::request_focus(LifetimeId lifetime_id) {
+    const auto record = request_target(lifetime_id);
     if (!record) return false;
     const Xid xid = record->observation.xid;
+    X11IoErrors io_errors(display_);
+    X11Errors errors(display_);
     XEvent event{};
     event.xclient.type = ClientMessage;
     event.xclient.window = static_cast<Window>(xid);
@@ -357,22 +540,28 @@ bool X11WindowObserver::request_focus(LifetimeId lifetime_id) const {
     event.xclient.data.l[1] = CurrentTime;
     XSendEvent(display_, static_cast<Window>(root_), False,
                SubstructureRedirectMask | SubstructureNotifyMask, &event);
-    XFlush(display_);
-    return true;
+    XSync(display_, False);
+    failure_ = errors.failure("request X11 window operation");
+    return failure_.empty() && !errors.disappeared() && !connection_lost_;
 }
 
 bool X11WindowObserver::request_resize(LifetimeId lifetime_id, unsigned width,
-                                       unsigned height) const {
-    const auto record = registry_.find_lifetime(lifetime_id);
+                                       unsigned height) {
+    const auto record = request_target(lifetime_id);
     if (!record) return false;
     const Xid xid = record->observation.xid;
+    // X11 encodes client dimensions as unsigned 16-bit values.
+    if (width == 0 || height == 0 || width > 65535 || height > 65535) return false;
+    X11IoErrors io_errors(display_);
+    X11Errors errors(display_, xid);
     XWindowChanges changes{};
     changes.width = static_cast<int>(width);
     changes.height = static_cast<int>(height);
     XConfigureWindow(display_, static_cast<Window>(xid), CWWidth | CWHeight,
                      &changes);
-    XFlush(display_);
-    return true;
+    XSync(display_, False);
+    failure_ = errors.failure("request X11 window operation");
+    return failure_.empty() && !errors.disappeared() && !connection_lost_;
 }
 
 }  // namespace xgshell::s02
