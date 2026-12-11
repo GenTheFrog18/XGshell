@@ -2,12 +2,15 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 #include <sys/types.h>
 
 namespace xgshell::s01 {
+
+class SessionRuntime;
 
 enum class ProcessKind {
     ApplicationGroup,
@@ -41,6 +44,7 @@ struct StopReport {
 class SessionSupervisor {
 public:
     explicit SessionSupervisor(SessionResources resources);
+    ~SessionSupervisor();
 
     void record_process(OwnedProcess process);
     const std::vector<OwnedProcess>& processes() const { return processes_; }
@@ -61,10 +65,10 @@ public:
     bool start_xvfb(unsigned width, unsigned height, unsigned depth,
                     std::string* error = nullptr);
     bool wait_for_x_ready(unsigned timeout_ms,
-                          std::string* error = nullptr) const;
+                          std::string* error = nullptr);
     bool start_openbox(std::string* error = nullptr);
     bool wait_for_wm_ready(unsigned timeout_ms,
-                           std::string* error = nullptr) const;
+                           std::string* error = nullptr);
     bool launch_application(const std::vector<std::string>& argv,
                             std::string* error = nullptr);
 
@@ -73,8 +77,7 @@ public:
     StopReport stop_ordered(unsigned term_grace_ms = 5000,
                             unsigned kill_grace_ms = 1000);
 
-    // Remove only an owner-verified runtime directory named xgshell-* and
-    // files beneath it. This is intentionally separate from stop_ordered().
+    // Remove only artifacts created by this supervisor, after process stop.
     bool cleanup_owned_files(std::string* error = nullptr) const;
 
     const SessionResources& resources() const { return resources_; }
@@ -90,6 +93,9 @@ private:
                           unsigned timeout_ms) const;
 
     SessionResources resources_;
+    std::unique_ptr<SessionRuntime> runtime_;
+    bool x_ready_ = false;
+    bool wm_ready_ = false;
     std::vector<OwnedProcess> processes_;
 };
 

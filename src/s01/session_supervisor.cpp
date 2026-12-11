@@ -1,26 +1,23 @@
 #include "xgshell/s01/session_supervisor.hpp"
+#include "session_runtime.hpp"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 
-#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
-#include <sys/random.h>
 #include <sys/wait.h>
 #include <utility>
 #include <unistd.h>
 
-#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -73,29 +70,6 @@ bool read_proc_stat(pid_t pid, pid_t* pgid, std::uint64_t* start_time,
     return true;
 }
 
-bool path_is_owned_directory(const std::filesystem::path& path) {
-    const std::string name = path.filename().string();
-    if (!path.is_absolute() || name.rfind("xgshell-", 0) != 0) return false;
-    struct stat status{};
-    if (::lstat(path.c_str(), &status) != 0 || !S_ISDIR(status.st_mode)) return false;
-    return status.st_uid == ::geteuid();
-}
-
-bool path_is_below(const std::filesystem::path& parent,
-                   const std::filesystem::path& child) {
-    std::error_code error;
-    const auto parent_abs = std::filesystem::absolute(parent, error).lexically_normal();
-    if (error) return false;
-    const auto child_abs = std::filesystem::absolute(child, error).lexically_normal();
-    if (error) return false;
-    auto parent_it = parent_abs.begin();
-    auto child_it = child_abs.begin();
-    for (; parent_it != parent_abs.end(); ++parent_it, ++child_it) {
-        if (child_it == child_abs.end() || *parent_it != *child_it) return false;
-    }
-    return child_it != child_abs.end();
-}
-
 bool pid_is_alive(pid_t pid) {
     if (pid <= 0) return false;
     if (::kill(pid, 0) == 0) return true;
@@ -108,12 +82,15 @@ bool group_is_alive(pid_t pgid) {
     return errno == EPERM;
 }
 
-void redirect_log_or_null(const std::string& path) {
-    const char* target = path.empty() ? "/dev/null" : path.c_str();
-    const int fd = ::open(target, O_WRONLY | O_CREAT | O_APPEND, 0600);
+void redirect_log_or_null(int log_fd) {
+    const int fd = log_fd >= 0 ? log_fd : ::open("/dev/null", O_WRONLY | O_CLOEXEC);
     if (fd < 0) _exit(126);
     if (::dup2(fd, STDOUT_FILENO) < 0 || ::dup2(fd, STDERR_FILENO) < 0) _exit(126);
-    if (fd > STDERR_FILENO) ::close(fd);
+    if (fd > STDERR_FILENO) {
+        ::close(fd);
+    } else if (::fcntl(fd, F_SETFD, 0) != 0) {
+        _exit(126);
+    }
 }
 
 class ScopedEnvironment {
@@ -172,65 +149,37 @@ bool wm_properties_ready(Display* display, Window root) {
     return self_consistent;
 }
 
-std::optional<std::string> make_cookie_hex() {
-    std::array<unsigned char, 16> bytes{};
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const ssize_t count = ::getrandom(bytes.data() + offset,
-                                          bytes.size() - offset, 0);
-        if (count <= 0) return std::nullopt;
-        offset += static_cast<std::size_t>(count);
-    }
-    static constexpr char digits[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(bytes.size() * 2);
-    for (unsigned char byte : bytes) {
-        result.push_back(digits[byte >> 4]);
-        result.push_back(digits[byte & 0x0f]);
-    }
-    return result;
-}
+std::optional<std::string> read_display_number(int fd) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    std::string number;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) break;
+        pollfd descriptor{fd, POLLIN, 0};
+        const int ready = ::poll(&descriptor, 1, static_cast<int>(remaining.count()));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
 
-bool install_xauthority(const std::string& path, const std::string& display,
-                        std::string* error) {
-    const auto cookie = make_cookie_hex();
-    if (!cookie) {
-        if (error) *error = "cannot obtain random Xauthority cookie";
-        return false;
+        char byte = 0;
+        const auto count = ::read(fd, &byte, 1);
+        if (count < 0 && errno == EINTR) continue;
+        if (count != 1) break;
+        if (byte == '\n' && !number.empty()) return number;
+        if (byte < '0' || byte > '9' || number.size() == 6) break;
+        number.push_back(byte);
     }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        if (error) *error = "fork for xauth failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-    if (pid == 0) {
-        ::umask(0077);
-        const std::string auth = "MIT-MAGIC-COOKIE-1";
-        std::vector<char*> argv;
-        argv.push_back(const_cast<char*>("xauth"));
-        argv.push_back(const_cast<char*>("-f"));
-        argv.push_back(const_cast<char*>(path.c_str()));
-        argv.push_back(const_cast<char*>("add"));
-        argv.push_back(const_cast<char*>(display.c_str()));
-        argv.push_back(const_cast<char*>(auth.c_str()));
-        argv.push_back(const_cast<char*>(cookie->c_str()));
-        argv.push_back(nullptr);
-        ::execvp(argv.front(), argv.data());
-        _exit(127);
-    }
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        if (error) *error = "xauth failed to install the session display entry";
-        return false;
-    }
-    return true;
+    return std::nullopt;
 }
 
 }  // namespace
 
 SessionSupervisor::SessionSupervisor(SessionResources resources)
-    : resources_(std::move(resources)) {}
+    : resources_(std::move(resources)) {
+    resources_.display.clear();
+}
+
+SessionSupervisor::~SessionSupervisor() = default;
 
 void SessionSupervisor::record_process(OwnedProcess process) {
     processes_.push_back(std::move(process));
@@ -317,27 +266,34 @@ bool SessionSupervisor::record_child(pid_t pid, ProcessKind kind,
 
 bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
                                    unsigned depth, std::string* error) {
-    if (find_process(ProcessKind::Xvfb)) {
-        if (error) *error = "Xvfb is already recorded for this session";
-        return false;
-    }
-    if (resources_.xauthority.empty() || resources_.xauthority == "/" ||
-        ::access(resources_.xauthority.c_str(), R_OK) != 0) {
-        if (error) *error = "session Xauthority file is not readable";
+    if (runtime_) {
+        if (error) *error = "session runtime has already been prepared";
         return false;
     }
     if (width == 0 || height == 0 || depth == 0) {
         if (error) *error = "invalid Xvfb dimensions";
         return false;
     }
+    runtime_ = std::make_unique<SessionRuntime>();
+    if (!runtime_->prepare(resources_, error)) return false;
+    const int log_fd = runtime_->log_descriptor(resources_.xvfb_log);
 
     int display_pipe[2]{};
-    if (::pipe(display_pipe) != 0) {
+    if (::pipe2(display_pipe, O_CLOEXEC) != 0) {
         if (error) *error = "pipe failed: " + std::string(std::strerror(errno));
         return false;
     }
-    const int flags = ::fcntl(display_pipe[1], F_GETFD);
-    ::fcntl(display_pipe[1], F_SETFD, flags & ~FD_CLOEXEC);
+    if (display_pipe[1] <= STDERR_FILENO) {
+        const int writer = ::fcntl(display_pipe[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        const int dup_error = errno;
+        ::close(display_pipe[1]);
+        if (writer < 0) {
+            ::close(display_pipe[0]);
+            if (error) *error = "duplicate display pipe writer: " + std::string(std::strerror(dup_error));
+            return false;
+        }
+        display_pipe[1] = writer;
+    }
 
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -351,7 +307,8 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
         ::umask(0077);
         ::setenv("XAUTHORITY", resources_.xauthority.c_str(), 1);
         ::close(display_pipe[0]);
-        redirect_log_or_null(resources_.xvfb_log);
+        if (::fcntl(display_pipe[1], F_SETFD, 0) != 0) _exit(126);
+        redirect_log_or_null(log_fd);
         const std::string fd = std::to_string(display_pipe[1]);
         const std::string screen = "0";
         const std::string geometry = std::to_string(width) + "x" +
@@ -359,7 +316,7 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
                                      std::to_string(depth);
         ::execlp("Xvfb", "Xvfb", "-displayfd", fd.c_str(), "-screen",
                  screen.c_str(), geometry.c_str(), "-auth",
-                 resources_.xauthority.c_str(), "-nolisten", "tcp",
+                 resources_.xauthority.c_str(), "-nolisten", "tcp", "-noreset",
                  static_cast<char*>(nullptr));
         _exit(127);
     }
@@ -373,40 +330,18 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
         return false;
     }
 
-    pollfd descriptor{display_pipe[0], POLLIN | POLLHUP, 0};
-    const int ready = ::poll(&descriptor, 1, 15000);
-    char buffer[64]{};
-    const ssize_t count = ready > 0 ? ::read(display_pipe[0], buffer, sizeof(buffer) - 1) : -1;
+    const auto display_number = read_display_number(display_pipe[0]);
     ::close(display_pipe[0]);
-    if (ready <= 0 || count <= 0) {
-        stop_ordered(1000, 500);
-        if (error) *error = "Xvfb did not return a display number";
+    if (!display_number) {
+        if (error) *error = "Xvfb did not return a valid display number";
         return false;
     }
-    buffer[count] = '\0';
-    std::string display_number(buffer);
-    display_number.erase(std::remove_if(display_number.begin(), display_number.end(),
-                                        [](unsigned char value) { return value == '\n' || value == '\r'; }),
-                         display_number.end());
-    if (display_number.empty() ||
-        !std::all_of(display_number.begin(), display_number.end(),
-                     [](unsigned char value) { return value >= '0' && value <= '9'; })) {
-        stop_ordered(1000, 500);
-        if (error) *error = "Xvfb returned an invalid display number";
-        return false;
-    }
-    resources_.display = ":" + display_number;
-    std::string auth_error;
-    if (!install_xauthority(resources_.xauthority, resources_.display, &auth_error)) {
-        stop_ordered(1000, 500);
-        if (error) *error = auth_error;
-        return false;
-    }
+    resources_.display = ":" + *display_number;
     return true;
 }
 
 bool SessionSupervisor::wait_for_x_ready(unsigned timeout_ms,
-                                         std::string* error) const {
+                                         std::string* error) {
     if (resources_.display.empty()) {
         if (error) *error = "no session display has been allocated";
         return false;
@@ -419,11 +354,22 @@ bool SessionSupervisor::wait_for_x_ready(unsigned timeout_ms,
             if (error) *error = "owned Xvfb exited before readiness";
             return false;
         }
-        ScopedEnvironment auth("XAUTHORITY", resources_.xauthority);
-        Display* display = XOpenDisplay(resources_.display.c_str());
-        if (display) {
-            XCloseDisplay(display);
-            return true;
+        {
+            ScopedEnvironment auth("XAUTHORITY", resources_.xauthority);
+            Display* display = XOpenDisplay(resources_.display.c_str());
+            if (display) {
+                int hosts = 0;
+                Bool enabled = False;
+                XHostAddress* list = XListHosts(display, &hosts, &enabled);
+                if (list) XFree(list);
+                XCloseDisplay(display);
+                if (!enabled || hosts != 0) {
+                    if (error) *error = "Xvfb access controls permit a host-based bypass";
+                    return false;
+                }
+                x_ready_ = true;
+                return true;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
@@ -436,22 +382,12 @@ bool SessionSupervisor::start_openbox(std::string* error) {
         if (error) *error = "Openbox is already recorded for this session";
         return false;
     }
-    if (resources_.display.empty() || resources_.xauthority.empty() ||
-        resources_.wm_config.empty() ||
-        ::access(resources_.xauthority.c_str(), R_OK) != 0 ||
-        ::access(resources_.wm_config.c_str(), R_OK) != 0) {
-        if (error) *error = "session display, Xauthority, or WM config is unavailable";
+    const auto* xvfb = find_process(ProcessKind::Xvfb);
+    if (!x_ready_ || !xvfb || !still_owned(*xvfb)) {
+        if (error) *error = "authenticated Xvfb must be ready before starting Openbox";
         return false;
     }
-    if (!resources_.runtime_directory.empty()) {
-        std::error_code fs_error;
-        std::filesystem::create_directories(
-            std::filesystem::path(resources_.runtime_directory) / "xdg-config", fs_error);
-        if (fs_error) {
-            if (error) *error = "cannot create session XDG directory: " + fs_error.message();
-            return false;
-        }
-    }
+    const int log_fd = runtime_->log_descriptor(resources_.wm_log);
 
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -463,12 +399,9 @@ bool SessionSupervisor::start_openbox(std::string* error) {
         ::umask(0077);
         ::setenv("DISPLAY", resources_.display.c_str(), 1);
         ::setenv("XAUTHORITY", resources_.xauthority.c_str(), 1);
-        if (!resources_.runtime_directory.empty()) {
-            const std::string xdg =
-                (std::filesystem::path(resources_.runtime_directory) / "xdg-config").string();
-            ::setenv("XDG_CONFIG_HOME", xdg.c_str(), 1);
-        }
-        redirect_log_or_null(resources_.wm_log);
+        const std::string xdg = resources_.runtime_directory + "/xdg-config";
+        ::setenv("XDG_CONFIG_HOME", xdg.c_str(), 1);
+        redirect_log_or_null(log_fd);
         ::execlp("openbox", "openbox", "--config-file",
                  resources_.wm_config.c_str(), static_cast<char*>(nullptr));
         _exit(127);
@@ -493,10 +426,13 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
         if (error) *error = "application process group is already recorded";
         return false;
     }
-    if (resources_.display.empty() || resources_.xauthority.empty()) {
-        if (error) *error = "session display or Xauthority is unavailable";
+    const auto* wm = find_process(ProcessKind::WindowManager);
+    const auto* xvfb = find_process(ProcessKind::Xvfb);
+    if (!wm_ready_ || !wm || !still_owned(*wm) || !xvfb || !still_owned(*xvfb)) {
+        if (error) *error = "authenticated display and Openbox must be ready before app launch";
         return false;
     }
+    const int log_fd = runtime_->log_descriptor(resources_.application_log);
 
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -508,7 +444,7 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
         ::umask(0077);
         ::setenv("DISPLAY", resources_.display.c_str(), 1);
         ::setenv("XAUTHORITY", resources_.xauthority.c_str(), 1);
-        redirect_log_or_null(resources_.application_log);
+        redirect_log_or_null(log_fd);
 
         std::vector<char*> child_argv;
         child_argv.reserve(argv.size() + 1);
@@ -531,7 +467,7 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
 }
 
 bool SessionSupervisor::wait_for_wm_ready(unsigned timeout_ms,
-                                          std::string* error) const {
+                                          std::string* error) {
     if (resources_.display.empty()) {
         if (error) *error = "no session display has been allocated";
         return false;
@@ -549,7 +485,10 @@ bool SessionSupervisor::wait_for_wm_ready(unsigned timeout_ms,
         if (display) {
             const bool ready = wm_properties_ready(display, DefaultRootWindow(display));
             XCloseDisplay(display);
-            if (ready) return true;
+            if (ready) {
+                wm_ready_ = true;
+                return true;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
@@ -623,45 +562,14 @@ StopReport SessionSupervisor::stop_ordered(unsigned term_grace_ms,
 }
 
 bool SessionSupervisor::cleanup_owned_files(std::string* error) const {
-    if (resources_.runtime_directory.empty()) {
-        if (error) *error = "no session runtime directory recorded";
-        return false;
-    }
     for (const auto& process : processes_) {
-        if (still_owned(process)) {
-            if (error) *error = "cannot remove session files while an owned process remains";
+        if (still_owned(process) ||
+            (process.kind == ProcessKind::ApplicationGroup && group_is_alive(process.pgid))) {
+            if (error) *error = "cannot remove session files while an owned process may remain";
             return false;
         }
     }
-    const std::filesystem::path runtime(resources_.runtime_directory);
-    if (!path_is_owned_directory(runtime)) {
-        if (error) *error = "runtime directory is not an owner-verified xgshell-* directory";
-        return false;
-    }
-    const std::vector<std::string> files = {
-        resources_.xauthority, resources_.wm_config,
-        resources_.xvfb_log, resources_.wm_log, resources_.application_log,
-    };
-    for (const std::string& value : files) {
-        if (value.empty()) continue;
-        const std::filesystem::path path(value);
-        if (!path_is_below(runtime, path)) {
-            if (error) *error = "session file is outside the recorded runtime directory";
-            return false;
-        }
-        struct stat status{};
-        if (::lstat(path.c_str(), &status) == 0 && S_ISLNK(status.st_mode)) {
-            if (error) *error = "refusing to remove a symlinked session file";
-            return false;
-        }
-    }
-    std::error_code fs_error;
-    std::filesystem::remove_all(runtime, fs_error);
-    if (fs_error) {
-        if (error) *error = "runtime cleanup failed: " + fs_error.message();
-        return false;
-    }
-    return true;
+    return !runtime_ || runtime_->cleanup(error);
 }
 
 }  // namespace xgshell::s01

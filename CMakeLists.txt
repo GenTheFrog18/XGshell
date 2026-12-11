@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(X11 REQUIRED)
 
 add_library(xgshell_s02
+    src/s01/session_runtime.cpp
     src/s01/session_supervisor.cpp
     src/s02/window_registry.cpp
     src/s02/x11_window_observer.cpp
@@ -39,4 +40,15 @@ if(BUILD_TESTING)
     target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02)
     target_compile_options(xgshell-window-registry-test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME window_registry_owner_lifecycle COMMAND xgshell-window-registry-test)
+
+    add_executable(xgshell-session-runtime-test tests/session_runtime_test.cpp)
+    target_link_libraries(xgshell-session-runtime-test PRIVATE xgshell_s02)
+    target_compile_options(xgshell-session-runtime-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME session_runtime_paths COMMAND xgshell-session-runtime-test)
+
+    option(XGSHELL_TEST_PRIVATE_DISPLAY "Run a disposable Xvfb/Openbox integration test" OFF)
+    if(XGSHELL_TEST_PRIVATE_DISPLAY)
+        add_test(NAME session_private_display COMMAND xgshell-session-runtime-test --live)
+        set_tests_properties(session_private_display PROPERTIES TIMEOUT 60)
+    endif()
 endif()

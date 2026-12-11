@@ -34,7 +34,7 @@ window through an unchanged hint. To rerun this test, add
 
 - `src/server_main.cpp` builds as `xgshell-server`. It connects the private
   Xvfb and Openbox session supervisor to the window observer. A live session
-  requires Xvfb, xauth and Openbox, plus an application to launch.
+  requires Xvfb and Openbox, plus an application to launch.
 - `src/main.cpp` builds as `xgshell-s02-observer`, a standalone diagnostic for an
   existing authorized X11 display. Configure with
   `-DXGSHELL_BUILD_DIAGNOSTICS=OFF` to omit it.
@@ -43,3 +43,25 @@ window through an unchanged hint. To rerun this test, add
   versions, transient ownership and managed-window counts. Start at
   `WindowRegistry::destroy` and `WindowRegistry::reconcile` when investigating
   a dialog that behaves incorrectly after its owner closes.
+
+## Private session startup
+
+The foundation server takes an absolute `--runtime-dir` named `xgshell-*`.
+Use an owner-only parent for a new directory, or supply an existing directory
+owned by your account with mode `0700`. Supply a readable, regular Openbox
+configuration with `--wm-config`. It must be owned by you or root, with group
+and other write permissions disabled. The server treats that configuration as an
+input file and leaves it in place. The `--xauthority` path and any explicit
+log paths must be unused direct children of the runtime directory.
+
+The supervisor writes a new mode-`0600` authority file before it starts Xvfb.
+Xvfb selects its display number and disables TCP. The supervisor checks the
+authenticated display and waits for the Openbox selection and window manager
+properties before launching the application. Shutdown removes only files
+created for the session. A directory supplied by the caller is kept.
+
+To test this with real Xvfb and Openbox, configure a separate build with
+`-DXGSHELL_TEST_PRIVATE_DISPLAY=ON`, build it, and run
+`ctest --output-on-failure -R session_private_display` from that build
+directory. Xvfb uses the system X11 socket and lock directories under `/tmp`.
+The test starts and stops disposable displays and checks their cleanup.
