@@ -7,6 +7,14 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(X11 REQUIRED)
 
+add_library(xgshell_protocol
+    src/protocol/session_codec.cpp
+    src/protocol/wire.cpp
+)
+target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(xgshell_protocol PUBLIC cxx_std_17)
+target_compile_options(xgshell_protocol PRIVATE -Wall -Wextra -Wpedantic)
+
 add_library(xgshell_s02
     src/s01/child_process.cpp
     src/s01/session_runtime.cpp
@@ -37,6 +45,13 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(xgshell-wire-test tests/wire_test.cpp)
+    target_link_libraries(xgshell-wire-test PRIVATE xgshell_protocol)
+    target_compile_options(xgshell-wire-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME protocol_wire_v1 COMMAND xgshell-wire-test
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/wire_v1_vectors.txt")
+    set_tests_properties(protocol_wire_v1 PROPERTIES TIMEOUT 20)
+
     add_executable(xgshell-window-registry-test tests/window_registry_test.cpp)
     target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02)
     target_compile_options(xgshell-window-registry-test PRIVATE -Wall -Wextra -Wpedantic)

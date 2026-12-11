@@ -1,0 +1,151 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace xgshell::protocol {
+
+enum class Role { Client, Server };
+
+enum class Opcode : std::uint16_t {
+    Hello = 0x0001, Select = 0x0002, HelloAck = 0x0003, Launch = 0x0004,
+    Stage = 0x0005, Error = 0x0006, Stop = 0x0007, Exit = 0x0008,
+    Ping = 0x0009, Pong = 0x000a,
+    WindowCreate = 0x0010, WindowMeta = 0x0011, WindowGeometry = 0x0012,
+    WindowDestroy = 0x0013, ManagedCount = 0x0014, SourceInvalidate = 0x0015,
+    CursorState = 0x0016, WindowRequest = 0x0020, RefreshRequest = 0x0021,
+    RequestState = 0x0022, ResyncRequired = 0x0023, Input = 0x0024, InputResult = 0x0025,
+    Diagnostic = 0x0030, AppOutput = 0x0031,
+    Offer = 0x0040, Admit = 0x0041, Reject = 0x0042, Chunk = 0x0043, End = 0x0044,
+    Cancel = 0x0045, Abort = 0x0046, CreditReturn = 0x0047, Settled = 0x0048,
+};
+
+enum class WireError {
+    None, BadMagic, VersionMismatch, UnknownOpcode, UnsupportedFlags, WrongDirection,
+    InvalidLength, InvalidPayload, InvalidState, IncompatibleCapabilities,
+    InvalidProfile, Truncated, UnexpectedEof, MediaNotAdmitted,
+};
+
+const char* describe(WireError error);
+
+constexpr std::uint64_t core_capabilities = 0x3f;
+constexpr std::uint64_t lz4_capability = 0x40;
+constexpr std::uint32_t header_size = 16;
+constexpr std::uint32_t chunk_prefix_size = 12;
+
+struct Profile {
+    std::uint32_t outer = 0;
+    std::uint32_t axis = 0;
+    std::uint32_t area = 0;
+    std::uint32_t encoded = 0;
+    std::uint32_t decoded = 0;
+    std::uint32_t credit = 0;
+    std::uint32_t chunk = 0;
+    std::uint32_t regions = 0;
+    std::uint32_t managed = 0;
+    std::uint32_t ephemeral = 0;
+    std::uint32_t offers = 0;
+    std::uint32_t transfers = 0;
+    std::uint32_t slots = 0;
+};
+
+constexpr Profile reference_profile{
+    262144, 4096, 8294400, 33554432, 33554432, 2097152, 16384, 64, 16, 16, 32, 128, 1,
+};
+
+bool valid_profile(const Profile& value);
+bool profile_at_most(const Profile& value, const Profile& ceiling);
+bool same_profile(const Profile& left, const Profile& right);
+Profile minimum_profile(const Profile& left, const Profile& right);
+
+struct Hello {
+    std::uint64_t mandatory = core_capabilities;
+    std::uint64_t supported = core_capabilities;
+    Profile ceiling = reference_profile;
+};
+
+struct Selection {
+    Hello client;
+    std::uint64_t enabled = core_capabilities;
+    Profile effective;
+};
+
+struct Acknowledgment {
+    std::uint64_t enabled = core_capabilities;
+    Profile effective;
+};
+
+struct LaunchRequest {
+    std::uint64_t request = 0;
+    bool absolute_path = false;
+    bool app_output = false;
+    bool debug = false;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::string executable;
+    std::vector<std::string> arguments;
+};
+
+struct Header {
+    Opcode opcode = Opcode::Error;
+    std::uint32_t payload_size = 0;
+};
+
+struct ChunkPrefix {
+    std::uint64_t transfer = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t bytes = 0;
+};
+
+std::string payload_for(const Hello& message);
+std::string payload_for(const Selection& message);
+std::string payload_for(const Acknowledgment& message);
+std::string payload_for(const LaunchRequest& message);
+
+WireError parse_hello(std::string_view bytes, Hello& result);
+WireError parse_selection(std::string_view bytes, Selection& result);
+WireError parse_ack(std::string_view bytes, Acknowledgment& result);
+WireError parse_launch(std::string_view bytes, const Profile& profile, LaunchRequest& result);
+
+WireError encode_frame(Opcode opcode, std::string_view payload, Role sender,
+                       const Profile& profile, std::uint64_t enabled, std::string& frame);
+
+struct FrameSink {
+    std::function<WireError(const Header&)> header;
+    std::function<WireError(const Header&, std::string_view)> frame;
+    std::function<WireError(const ChunkPrefix&)> begin_chunk;
+    std::function<WireError(std::string_view, bool last)> chunk_data;
+};
+
+// A single stream owner feeds bytes in order. Views are borrowed for the
+// duration of a callback. Callbacks must not feed the same reader again.
+class FrameReader {
+public:
+    FrameReader(Role sender, Profile profile, std::uint64_t enabled = core_capabilities);
+    void negotiated(Profile profile, std::uint64_t enabled);
+    WireError feed(std::string_view bytes, const FrameSink& sink);
+    WireError finish();
+    WireError error() const { return error_; }
+
+private:
+    WireError accept_header(const FrameSink& sink);
+    WireError finish_payload(const FrameSink& sink);
+    void reset_frame();
+
+    Role sender_;
+    Profile profile_;
+    std::uint64_t enabled_;
+    WireError error_ = WireError::None;
+    std::array<char, header_size> header_bytes_{};
+    std::array<char, chunk_prefix_size> chunk_prefix_{};
+    std::size_t header_used_ = 0;
+    std::size_t body_used_ = 0;
+    Header header_;
+    std::string payload_;
+};
+
+}  // namespace xgshell::protocol

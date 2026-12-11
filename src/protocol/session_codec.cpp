@@ -1,0 +1,244 @@
+#include "xgshell/protocol/session_codec.hpp"
+#include "bytes.hpp"
+
+#include <utility>
+
+namespace xgshell::protocol {
+namespace {
+
+Role peer(Role role) { return role == Role::Client ? Role::Server : Role::Client; }
+
+bool ordinary_control(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::WindowRequest:
+    case Opcode::RefreshRequest:
+    case Opcode::Input:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool drain_control(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::Admit: // May already be in flight when STOP crosses the stream.
+    case Opcode::Reject:
+    case Opcode::Chunk:
+    case Opcode::End:
+    case Opcode::Cancel:
+    case Opcode::Abort:
+    case Opcode::CreditReturn:
+    case Opcode::Settled:
+        return true;
+    default:
+        return false;
+    }
+}
+
+}  // namespace
+
+SessionCodec::SessionCodec(Role local, Hello capabilities, std::optional<Profile> preferred)
+    : local_(local), capabilities_(capabilities), preferred_(preferred),
+      reader_(peer(local), capabilities.ceiling) {}
+
+WireError SessionCodec::send_hello(std::string& frame) {
+    return emit(Opcode::Hello, payload_for(capabilities_), frame);
+}
+
+WireError SessionCodec::send_selection(std::string& frame) {
+    if (local_ != Role::Client || phase_ != SessionPhase::Selection || !server_) {
+        return WireError::InvalidState;
+    }
+    auto effective = minimum_profile(capabilities_.ceiling, server_->ceiling);
+    if (preferred_) {
+        if (!valid_profile(*preferred_)) return WireError::InvalidProfile;
+        effective = minimum_profile(effective, *preferred_);
+    }
+    const auto enabled = core_capabilities |
+                         (capabilities_.supported & server_->supported & lz4_capability);
+    return emit(Opcode::Select, payload_for(Selection{capabilities_, enabled, effective}), frame);
+}
+
+WireError SessionCodec::send_ack(std::string& frame) {
+    if (local_ != Role::Server || phase_ != SessionPhase::Confirmation || !selection_) {
+        return WireError::InvalidState;
+    }
+    return emit(Opcode::HelloAck,
+                payload_for(Acknowledgment{selection_->enabled, selection_->effective}), frame);
+}
+
+WireError SessionCodec::allow(Opcode opcode, Role sender) const {
+    const auto invalid = WireError::InvalidState;
+    switch (phase_) {
+    case SessionPhase::Intro:
+        return sender == Role::Server && (opcode == Opcode::Hello || opcode == Opcode::Error)
+            ? WireError::None : invalid;
+    case SessionPhase::Selection:
+        return opcode == Opcode::Error || (sender == Role::Client && opcode == Opcode::Select)
+            ? WireError::None : invalid;
+    case SessionPhase::Confirmation:
+        return opcode == Opcode::Error || (sender == Role::Server && opcode == Opcode::HelloAck)
+            ? WireError::None : invalid;
+    case SessionPhase::Ended:
+        return invalid;
+    default:
+        break;
+    }
+
+    if (opcode == Opcode::Error || opcode == Opcode::Ping || opcode == Opcode::Pong) return WireError::None;
+    if (phase_ == SessionPhase::Negotiated) {
+        return sender == Role::Client && (opcode == Opcode::Launch || opcode == Opcode::Stop)
+            ? WireError::None : invalid;
+    }
+    if (phase_ == SessionPhase::Stopping) {
+        return opcode == Opcode::Exit || drain_control(opcode) ? WireError::None : invalid;
+    }
+    if (opcode == Opcode::Hello || opcode == Opcode::Select || opcode == Opcode::HelloAck ||
+        opcode == Opcode::Launch) return invalid;
+    if (opcode == Opcode::Stage || opcode == Opcode::Stop || opcode == Opcode::Exit) return WireError::None;
+    if (stage_ < 4) return invalid;
+
+    // Media and its control traffic must work while the first image is still
+    // pending. User input from this client waits for local GUI acceptance.
+    if (ordinary_control(opcode) &&
+        (stage_ < 5 || (local_ == Role::Client && sender == local_ && !local_content_accepted_))) {
+        return invalid;
+    }
+    return WireError::None;
+}
+
+WireError SessionCodec::apply(Opcode opcode, std::string_view payload) {
+    switch (opcode) {
+    case Opcode::Hello: {
+        Hello offered;
+        if (const auto error = parse_hello(payload, offered); error != WireError::None) return error;
+        if (offered.mandatory & ~capabilities_.supported) return WireError::IncompatibleCapabilities;
+        server_ = offered;
+        phase_ = SessionPhase::Selection;
+        return WireError::None;
+    }
+    case Opcode::Select: {
+        Selection selected;
+        if (const auto error = parse_selection(payload, selected); error != WireError::None) return error;
+        if ((selected.enabled & ~server_->supported) || (server_->mandatory & ~selected.enabled)) {
+            return WireError::IncompatibleCapabilities;
+        }
+        if (!profile_at_most(selected.effective, server_->ceiling) ||
+            !profile_at_most(selected.effective, capabilities_.ceiling)) return WireError::InvalidProfile;
+        selection_ = selected;
+        phase_ = SessionPhase::Confirmation;
+        return WireError::None;
+    }
+    case Opcode::HelloAck: {
+        Acknowledgment ack;
+        if (const auto error = parse_ack(payload, ack); error != WireError::None) return error;
+        if (ack.enabled != selection_->enabled) return WireError::IncompatibleCapabilities;
+        if (!same_profile(ack.effective, selection_->effective)) return WireError::InvalidProfile;
+        reader_.negotiated(ack.effective, ack.enabled);
+        phase_ = SessionPhase::Negotiated;
+        return WireError::None;
+    }
+    default:
+        break;
+    }
+
+    Reader reader(payload);
+    switch (opcode) {
+    case Opcode::Launch:
+        launch_request_ = reader.u64();
+        reader.u8();
+        launch_flags_ = reader.u8();
+        phase_ = SessionPhase::Launching;
+        break;
+    case Opcode::Stage: {
+        const auto request = reader.u64();
+        const auto stage = reader.u16();
+        if (request != launch_request_ || stage != stage_ + 1) return WireError::InvalidState;
+        stage_ = stage;
+        break;
+    }
+    case Opcode::Stop: {
+        const auto request = reader.u64();
+        if (request <= launch_request_) return WireError::InvalidState;
+        stop_request_ = request;
+        phase_ = SessionPhase::Stopping;
+        break;
+    }
+    case Opcode::Error:
+        phase_ = selection_ && phase_ != SessionPhase::Confirmation
+            ? SessionPhase::Stopping : SessionPhase::Ended;
+        break;
+    case Opcode::Exit: {
+        const auto request = reader.u64();
+        if (request != stop_request_) return WireError::InvalidState;
+        phase_ = SessionPhase::Ended;
+        break;
+    }
+    case Opcode::Diagnostic:
+        if (reader.u8() == 1 && !(launch_flags_ & 2)) return WireError::InvalidState;
+        break;
+    case Opcode::AppOutput:
+        if (!(launch_flags_ & 1)) return WireError::InvalidState;
+        break;
+    default:
+        break;
+    }
+    return WireError::None;
+}
+
+WireError SessionCodec::send(Opcode opcode, std::string_view payload, std::string& frame) {
+    if (opcode == Opcode::Hello || opcode == Opcode::Select || opcode == Opcode::HelloAck) {
+        return WireError::InvalidState;
+    }
+    // Only the future sending ledger can authorize a media frame.
+    if (opcode == Opcode::Chunk) return WireError::MediaNotAdmitted;
+    return emit(opcode, payload, frame);
+}
+
+WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::string& frame) {
+    if (eof_) return WireError::InvalidState;
+    if (reader_.error() != WireError::None && opcode != Opcode::Error) return reader_.error();
+    if (const auto error = allow(opcode, local_); error != WireError::None) return error;
+    const bool negotiated = phase_ == SessionPhase::Negotiated || phase_ == SessionPhase::Launching ||
+                            phase_ == SessionPhase::Stopping;
+    const auto& profile = negotiated ? selection_->effective : capabilities_.ceiling;
+    const auto enabled = negotiated ? selection_->enabled : core_capabilities;
+    std::string made;
+    if (const auto error = encode_frame(opcode, payload, local_, profile, enabled, made);
+        error != WireError::None) return error;
+    if (const auto error = apply(opcode, payload); error != WireError::None) return error;
+    frame = std::move(made);
+    return WireError::None;
+}
+
+WireError SessionCodec::receive(std::string_view bytes, const FrameSink& application) {
+    if (eof_) return *eof_ == WireError::None ? WireError::InvalidState : *eof_;
+    FrameSink sink;
+    sink.header = [&](const Header& header) {
+        if (const auto error = allow(header.opcode, peer(local_)); error != WireError::None) return error;
+        return application.header ? application.header(header) : WireError::None;
+    };
+    sink.frame = [&](const Header& header, std::string_view body) {
+        if (const auto error = apply(header.opcode, body); error != WireError::None) return error;
+        return application.frame ? application.frame(header, body) : WireError::None;
+    };
+    sink.begin_chunk = application.begin_chunk;
+    sink.chunk_data = application.chunk_data;
+    return reader_.feed(bytes, sink);
+}
+
+WireError SessionCodec::finish() {
+    if (eof_) return *eof_;
+    const auto error = reader_.finish();
+    eof_ = error != WireError::None ? error
+        : phase_ == SessionPhase::Ended ? WireError::None : WireError::UnexpectedEof;
+    return *eof_;
+}
+
+bool SessionCodec::first_content_accepted() {
+    if (local_ != Role::Client || phase_ != SessionPhase::Launching || stage_ < 5) return false;
+    local_content_accepted_ = true;
+    return true;
+}
+
+}  // namespace xgshell::protocol

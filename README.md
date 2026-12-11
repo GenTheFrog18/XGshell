@@ -86,3 +86,16 @@ shutdown signals. This keeps the group ID reserved while descendants in that
 group finish or are terminated. Apps that start separate process groups or
 sessions can leave this cleanup scope. If cleanup cannot be confirmed, the
 server reports the error and preserves the runtime files for investigation.
+
+## Wire protocol
+
+The shared `xgshell_protocol` CMake target implements v1 framing and negotiation
+without an X11 link dependency. Start in `src/protocol/wire.cpp` for framing and
+field validation, and `src/protocol/session_codec.cpp` for handshake and startup
+ordering. Run `ctest --output-on-failure -R protocol_wire_v1` from the build
+directory to compare both endpoints against the reviewed byte vectors.
+
+The codec checks media chunk prefixes before requesting receiver staging.
+Production media transmission requires the separate admission and credit
+ledger. The current foundation executables still use the diagnostic X11 entry
+points.
