@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(X11 REQUIRED)
 
 add_library(xgshell_s02
+    src/s01/child_process.cpp
     src/s01/session_runtime.cpp
     src/s01/session_supervisor.cpp
     src/s02/window_registry.cpp
@@ -45,6 +46,14 @@ if(BUILD_TESTING)
     target_link_libraries(xgshell-session-runtime-test PRIVATE xgshell_s02)
     target_compile_options(xgshell-session-runtime-test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME session_runtime_paths COMMAND xgshell-session-runtime-test)
+
+    add_executable(xgshell-child-process-test tests/child_process_test.cpp)
+    target_include_directories(xgshell-child-process-test PRIVATE src/s01)
+    target_link_libraries(xgshell-child-process-test PRIVATE xgshell_s02)
+    target_compile_options(xgshell-child-process-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME session_child_processes COMMAND xgshell-child-process-test)
+    set_tests_properties(session_child_processes PROPERTIES
+        TIMEOUT 20 FAIL_REGULAR_EXPRESSION "stdout marker|stderr marker")
 
     option(XGSHELL_TEST_PRIVATE_DISPLAY "Run a disposable Xvfb/Openbox integration test" OFF)
     if(XGSHELL_TEST_PRIVATE_DISPLAY)

@@ -6,10 +6,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <chrono>
-#include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -93,14 +94,6 @@ bool parse(int argc, char** argv, Options* options) {
            !options->wm_config.empty() && !options->application.empty();
 }
 
-const xgshell::s01::OwnedProcess* find_application(
-    const xgshell::s01::SessionSupervisor& supervisor) {
-    for (const auto& process : supervisor.processes()) {
-        if (process.kind == xgshell::s01::ProcessKind::ApplicationGroup) return &process;
-    }
-    return nullptr;
-}
-
 const char* process_kind_name(xgshell::s01::ProcessKind kind) {
     switch (kind) {
     case xgshell::s01::ProcessKind::ApplicationGroup: return "application-group";
@@ -139,10 +132,10 @@ int finish(xgshell::s01::SessionSupervisor* supervisor, bool keep_runtime,
            int status) {
     const auto report = supervisor->stop_ordered();
     if (!report.complete) {
-        for (const auto& error : report.errors) std::cerr << "XGS_CLEANUP_ERROR\t" << error << '\n';
+        for (const auto& error : report.errors) std::cerr << "XGS_CLEANUP_ERROR\t" << error.message << '\n';
         status = status == 0 ? 1 : status;
     }
-    if (!keep_runtime) {
+    if (!keep_runtime && report.complete) {
         std::string error;
         if (!supervisor->cleanup_owned_files(&error)) {
             std::cerr << "XGS_FILE_CLEANUP_ERROR\t" << error << '\n';
@@ -163,7 +156,7 @@ int main(int argc, char** argv) {
 
     if (options.xvfb_log.empty()) options.xvfb_log = options.runtime + "/xvfb.log";
     if (options.wm_log.empty()) options.wm_log = options.runtime + "/openbox.log";
-    if (options.application_log.empty()) options.application_log = options.runtime + "/application.log";
+    ::umask(0077);
 
     xgshell::s01::SessionResources resources;
     resources.xauthority = options.xauthority;
@@ -201,7 +194,7 @@ int main(int argc, char** argv) {
               << "\tpid=" << static_cast<long>(::getpid()) << '\n';
     std::cout.flush();
 
-    int application_status = 0;
+    std::optional<int> application_status;
     while (true) {
         observer->poll();
         const auto* wm = [&supervisor]() -> const xgshell::s01::OwnedProcess* {
@@ -215,20 +208,17 @@ int main(int argc, char** argv) {
             observer.reset();
             return finish(&supervisor, options.keep_runtime, 1);
         }
-        const auto* application = find_application(supervisor);
-        if (!application) break;
-        const pid_t waited = ::waitpid(application->pid, &application_status, WNOHANG);
-        if (waited == application->pid || (waited < 0 && errno == ECHILD)) break;
-        if (waited < 0 && errno != EINTR) {
-            std::cerr << "XGS_APPLICATION_WAIT_ERROR\t" << std::strerror(errno) << '\n';
-            application_status = 1;
-            break;
+        if (!supervisor.application_exit(application_status, &error)) {
+            std::cerr << "XGS_APPLICATION_WAIT_ERROR\t" << error << '\n';
+            observer.reset();
+            return finish(&supervisor, options.keep_runtime, 1);
         }
+        if (application_status) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     observer->poll();
     observer.reset();
-    const int status = WIFEXITED(application_status) ? WEXITSTATUS(application_status) : 1;
+    const int status = application_status.value();
     std::cout << "XGS_SERVER_EXIT\tapplication_status=" << status << '\n';
     std::cout.flush();
     return finish(&supervisor, options.keep_runtime, status);

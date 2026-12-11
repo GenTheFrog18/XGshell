@@ -1,0 +1,18 @@
+#pragma once
+
+#include "xgshell/s01/session_supervisor.hpp"
+
+#include <utility>
+
+namespace xgshell::s01 {
+
+bool enable_child_reaping(std::string* error);
+bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
+                 const std::vector<std::pair<std::string, std::string>>& environment,
+                 int log_fd, int display_fd, std::string* error);
+
+// Observe exit without releasing the child's PID. The supervisor is its sole reaper.
+bool child_exit(const OwnedProcess& child, std::optional<int>& status, std::string* error);
+std::optional<StopIssue> stop_child(OwnedProcess& child, unsigned term_ms, unsigned kill_ms);
+
+}  // namespace xgshell::s01

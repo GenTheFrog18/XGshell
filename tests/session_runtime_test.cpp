@@ -61,7 +61,7 @@ public:
 
     void stop_and_clean() {
         const auto stopped = supervisor.stop_ordered(2000, 500);
-        check(stopped.complete, stopped.errors.empty() ? "owned process cleanup failed" : stopped.errors.front());
+        check(stopped.complete, stopped.errors.empty() ? "owned process cleanup failed" : stopped.errors.front().message);
         for (const auto& child : supervisor.processes()) {
             check(::kill(child.pid, 0) == -1 && errno == ESRCH, "owned process remains");
         }

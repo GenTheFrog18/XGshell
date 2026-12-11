@@ -8,8 +8,9 @@ planned stages.
 
 ## Build and test
 
-The foundation needs a C++17 compiler, CMake 3.16 or newer, a build generator and
-the Xlib development headers. On Debian, the build dependencies are
+The foundation needs Linux with glibc 2.34 or newer, a C++17 compiler,
+CMake 3.16 or newer, a build generator and the Xlib development headers.
+On Debian, the build dependencies are
 `build-essential`, `cmake` and `libx11-dev`.
 
 From the parent directory of the checkout:
@@ -65,3 +66,17 @@ To test this with real Xvfb and Openbox, configure a separate build with
 `ctest --output-on-failure -R session_private_display` from that build
 directory. Xvfb uses the system X11 socket and lock directories under `/tmp`.
 The test starts and stops disposable displays and checks their cleanup.
+
+## Application processes
+
+The server launches the app in a private process group. Application standard
+input reads from `/dev/null`. Output is discarded
+by default. For a diagnostic run, `--application-log` captures both output
+streams in a private file. Combine it with `--keep-runtime` to inspect the
+file after shutdown.
+
+The supervisor keeps the group leader's exit record until it finishes sending
+shutdown signals. This keeps the group ID reserved while descendants in that
+group finish or are terminated. Apps that start separate process groups or
+sessions can leave this cleanup scope. If cleanup cannot be confirmed, the
+server reports the error and preserves the runtime files for investigation.

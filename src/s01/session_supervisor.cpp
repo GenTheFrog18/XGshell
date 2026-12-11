@@ -1,20 +1,16 @@
 #include "xgshell/s01/session_supervisor.hpp"
 #include "session_runtime.hpp"
+#include "child_process.hpp"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 
 #include <cerrno>
-#include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
 #include <cstring>
-#include <fstream>
 #include <poll.h>
-#include <sstream>
 #include <string>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <utility>
 #include <unistd.h>
 
@@ -23,75 +19,6 @@
 
 namespace xgshell::s01 {
 namespace {
-
-bool read_proc_stat(pid_t pid, pid_t* pgid, std::uint64_t* start_time,
-                    std::string* error) {
-    std::ifstream input("/proc/" + std::to_string(pid) + "/stat");
-    if (!input) {
-        if (error) *error = "cannot read process stat: " + std::string(std::strerror(errno));
-        return false;
-    }
-
-    // The command name is enclosed in parentheses and may contain spaces.
-    std::string line;
-    std::getline(input, line);
-    const std::size_t closing = line.rfind(") ");
-    if (closing == std::string::npos) {
-        if (error) *error = "malformed /proc/<pid>/stat";
-        return false;
-    }
-    std::istringstream fields(line.substr(closing + 2));
-    char state = 0;
-    pid_t parent = 0;
-    pid_t session = 0;
-    if (!(fields >> state >> parent >> *pgid >> session)) {
-        if (error) *error = "missing process-group fields";
-        return false;
-    }
-    if (state == 'Z') {
-        if (error) *error = "process is a zombie";
-        return false;
-    }
-    // Field 22 is starttime. Four fields were consumed from field 3 onward;
-    // skip fields 7 through 21, then read field 22.
-    unsigned long long ignored = 0;
-    for (int field = 7; field <= 21; ++field) {
-        if (!(fields >> ignored)) {
-            if (error) *error = "missing process start-time field";
-            return false;
-        }
-    }
-    unsigned long long ticks = 0;
-    if (!(fields >> ticks)) {
-        if (error) *error = "missing process start-time value";
-        return false;
-    }
-    *start_time = static_cast<std::uint64_t>(ticks);
-    return true;
-}
-
-bool pid_is_alive(pid_t pid) {
-    if (pid <= 0) return false;
-    if (::kill(pid, 0) == 0) return true;
-    return errno == EPERM;
-}
-
-bool group_is_alive(pid_t pgid) {
-    if (pgid <= 0) return false;
-    if (::kill(-pgid, 0) == 0) return true;
-    return errno == EPERM;
-}
-
-void redirect_log_or_null(int log_fd) {
-    const int fd = log_fd >= 0 ? log_fd : ::open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (fd < 0) _exit(126);
-    if (::dup2(fd, STDOUT_FILENO) < 0 || ::dup2(fd, STDERR_FILENO) < 0) _exit(126);
-    if (fd > STDERR_FILENO) {
-        ::close(fd);
-    } else if (::fcntl(fd, F_SETFD, 0) != 0) {
-        _exit(126);
-    }
-}
 
 class ScopedEnvironment {
 public:
@@ -177,61 +104,24 @@ std::optional<std::string> read_display_number(int fd) {
 SessionSupervisor::SessionSupervisor(SessionResources resources)
     : resources_(std::move(resources)) {
     resources_.display.clear();
+    processes_.reserve(3);
 }
 
 SessionSupervisor::~SessionSupervisor() = default;
 
-void SessionSupervisor::record_process(OwnedProcess process) {
-    processes_.push_back(std::move(process));
-}
-
-std::optional<std::uint64_t> SessionSupervisor::process_start_time(pid_t pid) {
-    pid_t pgid = -1;
-    std::uint64_t ticks = 0;
-    if (!read_proc_stat(pid, &pgid, &ticks, nullptr)) {
-        return std::nullopt;
-    }
-    return ticks;
-}
-
 bool SessionSupervisor::still_owned(const OwnedProcess& process) const {
-    if (process.pid <= 0 || process.pgid <= 0 || process.start_time_ticks == 0) {
-        return false;
-    }
-    pid_t actual_pgid = -1;
-    std::uint64_t actual_start = 0;
-    if (!read_proc_stat(process.pid, &actual_pgid, &actual_start, nullptr)) {
-        return false;
-    }
-    return actual_pgid == process.pgid && actual_start == process.start_time_ticks;
+    const auto* owned = find_process(process.kind);
+    std::optional<int> status;
+    return owned && owned->pid == process.pid && child_exit(*owned, status, nullptr) && !status;
 }
 
-bool SessionSupervisor::request_process_signal(const OwnedProcess& process,
-                                               int signal,
-                                               std::string* error) const {
-    if (!still_owned(process)) {
-        if (error) *error = "owned process identity no longer matches";
+bool SessionSupervisor::application_exit(std::optional<int>& status, std::string* error) const {
+    const auto* app = find_process(ProcessKind::ApplicationGroup);
+    if (!app) {
+        if (error) *error = "no application child";
         return false;
     }
-    if (::kill(process.pid, signal) != 0) {
-        if (error) *error = std::strerror(errno);
-        return false;
-    }
-    return true;
-}
-
-bool SessionSupervisor::request_group_signal(const OwnedProcess& process,
-                                             int signal,
-                                             std::string* error) const {
-    if (process.kind != ProcessKind::ApplicationGroup || !still_owned(process)) {
-        if (error) *error = "owned application-group identity no longer matches";
-        return false;
-    }
-    if (::kill(-process.pgid, signal) != 0) {
-        if (error) *error = std::strerror(errno);
-        return false;
-    }
-    return true;
+    return child_exit(*app, status, error);
 }
 
 OwnedProcess* SessionSupervisor::find_process(ProcessKind kind) {
@@ -248,22 +138,6 @@ const OwnedProcess* SessionSupervisor::find_process(ProcessKind kind) const {
     return nullptr;
 }
 
-bool SessionSupervisor::record_child(pid_t pid, ProcessKind kind,
-                                     const std::string& label,
-                                     std::string* error) {
-    // Parent-side setpgid closes the race with a quickly exec'ing child; the
-    // child also calls setpgid before exec so the group is created early.
-    if (::setpgid(pid, pid) != 0 && errno != EACCES && errno != ESRCH) {
-        if (error) *error = "setpgid failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-    pid_t pgid = -1;
-    std::uint64_t start = 0;
-    if (!read_proc_stat(pid, &pgid, &start, error)) return false;
-    record_process(OwnedProcess{pid, pgid, start, kind, label});
-    return true;
-}
-
 bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
                                    unsigned depth, std::string* error) {
     if (runtime_) {
@@ -274,6 +148,7 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
         if (error) *error = "invalid Xvfb dimensions";
         return false;
     }
+    if (!enable_child_reaping(error)) return false;
     runtime_ = std::make_unique<SessionRuntime>();
     if (!runtime_->prepare(resources_, error)) return false;
     const int log_fd = runtime_->log_descriptor(resources_.xvfb_log);
@@ -295,40 +170,19 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height,
         display_pipe[1] = writer;
     }
 
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        ::close(display_pipe[0]);
-        ::close(display_pipe[1]);
-        if (error) *error = "fork failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-    if (pid == 0) {
-        ::setpgid(0, 0);
-        ::umask(0077);
-        ::setenv("XAUTHORITY", resources_.xauthority.c_str(), 1);
-        ::close(display_pipe[0]);
-        if (::fcntl(display_pipe[1], F_SETFD, 0) != 0) _exit(126);
-        redirect_log_or_null(log_fd);
-        const std::string fd = std::to_string(display_pipe[1]);
-        const std::string screen = "0";
-        const std::string geometry = std::to_string(width) + "x" +
-                                     std::to_string(height) + "x" +
-                                     std::to_string(depth);
-        ::execlp("Xvfb", "Xvfb", "-displayfd", fd.c_str(), "-screen",
-                 screen.c_str(), geometry.c_str(), "-auth",
-                 resources_.xauthority.c_str(), "-nolisten", "tcp", "-noreset",
-                 static_cast<char*>(nullptr));
-        _exit(127);
-    }
+    const std::string geometry = std::to_string(width) + "x" +
+                                 std::to_string(height) + "x" + std::to_string(depth);
+    OwnedProcess child{-1, -1, 0, ProcessKind::Xvfb, "Xvfb"};
+    const bool launched = spawn_child(
+        child, {"Xvfb", "-displayfd", "3", "-screen", "0", geometry, "-auth",
+                resources_.xauthority, "-nolisten", "tcp", "-noreset"},
+        {{"XAUTHORITY", resources_.xauthority}}, log_fd, display_pipe[1], error);
     ::close(display_pipe[1]);
-    std::string record_error;
-    if (!record_child(pid, ProcessKind::Xvfb, "Xvfb", &record_error)) {
-        ::kill(pid, SIGTERM);
-        ::waitpid(pid, nullptr, 0);
+    if (!launched) {
         ::close(display_pipe[0]);
-        if (error) *error = record_error;
         return false;
     }
+    processes_.push_back(std::move(child));
 
     const auto display_number = read_display_number(display_pipe[0]);
     ::close(display_pipe[0]);
@@ -389,30 +243,12 @@ bool SessionSupervisor::start_openbox(std::string* error) {
     }
     const int log_fd = runtime_->log_descriptor(resources_.wm_log);
 
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        if (error) *error = "fork failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-    if (pid == 0) {
-        ::setpgid(0, 0);
-        ::umask(0077);
-        ::setenv("DISPLAY", resources_.display.c_str(), 1);
-        ::setenv("XAUTHORITY", resources_.xauthority.c_str(), 1);
-        const std::string xdg = resources_.runtime_directory + "/xdg-config";
-        ::setenv("XDG_CONFIG_HOME", xdg.c_str(), 1);
-        redirect_log_or_null(log_fd);
-        ::execlp("openbox", "openbox", "--config-file",
-                 resources_.wm_config.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    std::string record_error;
-    if (!record_child(pid, ProcessKind::WindowManager, "openbox", &record_error)) {
-        ::kill(pid, SIGTERM);
-        ::waitpid(pid, nullptr, 0);
-        if (error) *error = record_error;
-        return false;
-    }
+    OwnedProcess child{-1, -1, 0, ProcessKind::WindowManager, "Openbox"};
+    if (!spawn_child(child, {"openbox", "--config-file", resources_.wm_config},
+                     {{"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority},
+                      {"XDG_CONFIG_HOME", resources_.runtime_directory + "/xdg-config"}},
+                     log_fd, -1, error)) return false;
+    processes_.push_back(std::move(child));
     return true;
 }
 
@@ -434,35 +270,11 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
     }
     const int log_fd = runtime_->log_descriptor(resources_.application_log);
 
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        if (error) *error = "fork failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-    if (pid == 0) {
-        ::setpgid(0, 0);
-        ::umask(0077);
-        ::setenv("DISPLAY", resources_.display.c_str(), 1);
-        ::setenv("XAUTHORITY", resources_.xauthority.c_str(), 1);
-        redirect_log_or_null(log_fd);
-
-        std::vector<char*> child_argv;
-        child_argv.reserve(argv.size() + 1);
-        for (const auto& argument : argv) {
-            child_argv.push_back(const_cast<char*>(argument.c_str()));
-        }
-        child_argv.push_back(nullptr);
-        ::execvp(child_argv.front(), child_argv.data());
-        _exit(127);
-    }
-    std::string record_error;
-    if (!record_child(pid, ProcessKind::ApplicationGroup,
-                      "application: " + argv.front(), &record_error)) {
-        ::kill(pid, SIGTERM);
-        ::waitpid(pid, nullptr, 0);
-        if (error) *error = record_error;
-        return false;
-    }
+    OwnedProcess child{-1, -1, 0, ProcessKind::ApplicationGroup, "application"};
+    if (!spawn_child(child, argv,
+                     {{"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority}},
+                     log_fd, -1, error)) return false;
+    processes_.push_back(std::move(child));
     return true;
 }
 
@@ -496,76 +308,24 @@ bool SessionSupervisor::wait_for_wm_ready(unsigned timeout_ms,
     return false;
 }
 
-bool SessionSupervisor::wait_for_process(const OwnedProcess& process,
-                                         bool process_group,
-                                         unsigned timeout_ms) const {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
-        int status = 0;
-        const pid_t waited = ::waitpid(process.pid, &status, WNOHANG);
-        if (waited < 0 && errno != EINTR && errno != ECHILD) return false;
-        if (waited == process.pid || (waited < 0 && errno == ECHILD)) {
-            if (!process_group || !group_is_alive(process.pgid)) return true;
-        }
-        if (process_group ? !group_is_alive(process.pgid) : !pid_is_alive(process.pid)) {
-            return true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    int status = 0;
-    const pid_t waited = ::waitpid(process.pid, &status, WNOHANG);
-    if (waited == process.pid || (waited < 0 && errno == ECHILD)) {
-        if (!process_group || !group_is_alive(process.pgid)) return true;
-    }
-    return process_group ? !group_is_alive(process.pgid) : !pid_is_alive(process.pid);
-}
-
 StopReport SessionSupervisor::stop_ordered(unsigned term_grace_ms,
                                             unsigned kill_grace_ms) {
     StopReport report;
-    auto stop_one = [this, &report, term_grace_ms, kill_grace_ms](ProcessKind kind,
-                                                                  bool group,
-                                                                  const char* name) {
-        OwnedProcess* process = find_process(kind);
-        if (!process) return;
-        std::string error;
-        const bool signaled = group
-            ? request_group_signal(*process, SIGTERM, &error)
-            : request_process_signal(*process, SIGTERM, &error);
-        if (!signaled && still_owned(*process)) {
+    for (const auto kind : {ProcessKind::ApplicationGroup, ProcessKind::WindowManager, ProcessKind::Xvfb}) {
+        auto* process = find_process(kind);
+        if (!process) continue;
+        if (auto issue = stop_child(*process, term_grace_ms, kill_grace_ms)) {
             report.complete = false;
-            report.errors.push_back(std::string(name) + " SIGTERM: " + error);
-            return;
+            report.errors.push_back(std::move(*issue));
         }
-        if (wait_for_process(*process, group, term_grace_ms)) return;
-
-        error.clear();
-        const bool killed = group
-            ? request_group_signal(*process, SIGKILL, &error)
-            : request_process_signal(*process, SIGKILL, &error);
-        if (!killed && still_owned(*process)) {
-            report.complete = false;
-            report.errors.push_back(std::string(name) + " SIGKILL: " + error);
-            return;
-        }
-        if (!wait_for_process(*process, group, kill_grace_ms)) {
-            report.complete = false;
-            report.errors.push_back(std::string(name) + " remained alive after SIGKILL");
-        }
-    };
-
-    stop_one(ProcessKind::ApplicationGroup, true, "application group");
-    stop_one(ProcessKind::WindowManager, false, "Openbox");
-    stop_one(ProcessKind::Xvfb, false, "Xvfb");
+    }
     return report;
 }
 
 bool SessionSupervisor::cleanup_owned_files(std::string* error) const {
     for (const auto& process : processes_) {
-        if (still_owned(process) ||
-            (process.kind == ProcessKind::ApplicationGroup && group_is_alive(process.pgid))) {
-            if (error) *error = "cannot remove session files while an owned process may remain";
+        if (!process.cleanup_complete) {
+            if (error) *error = "cannot remove session files until child cleanup is verified";
             return false;
         }
     }

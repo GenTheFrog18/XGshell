@@ -24,6 +24,8 @@ struct OwnedProcess {
     std::uint64_t start_time_ticks = 0;
     ProcessKind kind = ProcessKind::ApplicationGroup;
     std::string label;
+    bool reaped = false;
+    bool cleanup_complete = false;
 };
 
 struct SessionResources {
@@ -36,9 +38,17 @@ struct SessionResources {
     std::string application_log;
 };
 
+enum class StopFailure { OwnershipLost, SignalFailed, TimedOut, ReapFailed };
+
+struct StopIssue {
+    ProcessKind process;
+    StopFailure reason;
+    std::string message;
+};
+
 struct StopReport {
     bool complete = true;
-    std::vector<std::string> errors;
+    std::vector<StopIssue> errors;
 };
 
 class SessionSupervisor {
@@ -46,19 +56,11 @@ public:
     explicit SessionSupervisor(SessionResources resources);
     ~SessionSupervisor();
 
-    void record_process(OwnedProcess process);
     const std::vector<OwnedProcess>& processes() const { return processes_; }
-
-    // Guarded ownership check used before any signal. It verifies PID start
-    // time and PGID, preventing PID/PGID reuse from broadening the target.
     bool still_owned(const OwnedProcess& process) const;
 
-    // These methods signal only a previously recorded and currently verified
-    // process. No process-name matching, pkill, or killall is permitted.
-    bool request_process_signal(const OwnedProcess& process, int signal,
-                                std::string* error = nullptr) const;
-    bool request_group_signal(const OwnedProcess& process, int signal,
-                             std::string* error = nullptr) const;
+    // Preserve the group leader's PID until stop_ordered finishes signaling.
+    bool application_exit(std::optional<int>& status, std::string* error = nullptr) const;
 
     // Start only the session-owned infrastructure. These methods never use a
     // shell and never consult or modify the user's normal desktop settings.
@@ -82,15 +84,9 @@ public:
 
     const SessionResources& resources() const { return resources_; }
 
-    static std::optional<std::uint64_t> process_start_time(pid_t pid);
-
 private:
-    bool record_child(pid_t pid, ProcessKind kind, const std::string& label,
-                      std::string* error);
     OwnedProcess* find_process(ProcessKind kind);
     const OwnedProcess* find_process(ProcessKind kind) const;
-    bool wait_for_process(const OwnedProcess& process, bool process_group,
-                          unsigned timeout_ms) const;
 
     SessionResources resources_;
     std::unique_ptr<SessionRuntime> runtime_;
