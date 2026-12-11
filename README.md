@@ -186,3 +186,24 @@ Build dependencies for capture include the X11 Composite, Damage, Fixes, Render
 and Xext development libraries. With `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON`, run
 `ctest --output-on-failure -R '^capture_'` to verify pixels, stale epochs
 and both image-read paths on disposable Xvfb/Openbox displays.
+
+## Native Qt presentation
+
+The `xgshell_presentation` component uses Qt 6 Widgets with the X11 `xcb`
+platform plugin. Keep the presentation owner and its widgets on the
+`QApplication` thread. Each published lifetime has its own native window and
+an owned `QImage` after full content is accepted. The painter preserves the
+source aspect ratio inside the local viewport.
+
+Call `prepare` after session identity, window metadata and remote geometry
+are known. It issues an immutable permit and charges the padded Qt backing
+before media admission. A decoder may hold the permit while preparing the
+pixels. Post the completed data to the GUI thread and call `commit` there.
+The owner checks the permit, lifetime, epoch, generation, capture serial,
+request correlation and image layout before replacing the backing. Only the
+first qualifying native window with accepted full content returns a
+first-content event. SSH integration will consume that event in M3-03.
+
+Run `ctest --output-on-failure -R '^presentation_'` for presentation tests.
+Enable `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON` to include the real `xcb` test
+on a disposable Xvfb/Openbox display.

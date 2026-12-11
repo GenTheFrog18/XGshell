@@ -1,0 +1,342 @@
+#include "xgshell/s04/presentation.hpp"
+
+#include <QApplication>
+#include <QCloseEvent>
+#include <QImage>
+#include <QPainter>
+#include <QThread>
+#include <QWidget>
+#include <QWindow>
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <utility>
+
+namespace xgshell::s04 {
+namespace {
+
+bool gui_owner() {
+    auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+    return app && QThread::currentThread() == app->thread();
+}
+
+bool ordinary(SurfaceRole role) {
+    return role == SurfaceRole::Normal || role == SurfaceRole::Dialog || role == SurfaceRole::Tool;
+}
+
+Qt::WindowFlags flags(SurfaceRole role) {
+    switch (role) {
+    case SurfaceRole::Normal: return Qt::Window;
+    case SurfaceRole::Dialog: return Qt::Dialog;
+    case SurfaceRole::Tool: return Qt::Tool;
+    // These surfaces have no local input routing or implicit popup grab yet.
+    case SurfaceRole::Popup:
+    case SurfaceRole::Tooltip:
+    case SurfaceRole::Splash: return Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus;
+    }
+    return Qt::Window;
+}
+
+struct Backing {
+    protocol::Reservation charge;
+    QImage image;
+};
+
+class SurfaceWidget final : public QWidget {
+public:
+    explicit SurfaceWidget(SurfaceRole role) : QWidget(nullptr, flags(role)) {
+        setAttribute(Qt::WA_NativeWindow);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        // Set before native creation so an alpha-bearing image can be used
+        // for ephemeral surfaces. Ordinary native decoration stays intact.
+        if (!ordinary(role)) setAttribute(Qt::WA_TranslucentBackground);
+    }
+    void clear(bool suppress) {
+        if (suppress) hide();
+        Backing previous;
+        std::swap(backing_, previous);
+        update();
+    }
+    void accept(Backing content) {
+        // Moving both objects together keeps the old image charged until its
+        // Qt storage has actually been destroyed.
+        std::swap(backing_, content);
+        if (!initial_size_) {
+            resize(backing_.image.size());
+            initial_size_ = true;
+        }
+        if (!isVisible()) show();
+        update();
+    }
+protected:
+    void closeEvent(QCloseEvent* event) override {
+        // M4 will route close through the remote WM. A local close must
+        // not manufacture remote withdrawal or kill the application.
+        event->ignore();
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(rect(), testAttribute(Qt::WA_TranslucentBackground) ? Qt::transparent : Qt::black);
+        if (backing_.image.isNull()) return;
+        const auto size = backing_.image.size().scaled(this->size(), Qt::KeepAspectRatio);
+        const QRect viewport(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), size);
+        painter.drawImage(viewport, backing_.image);
+    }
+private:
+    Backing backing_;
+    bool initial_size_ = false;
+};
+
+unsigned channels(FullFrame::Format format) {
+    switch (format) {
+    case FullFrame::Format::Rgb24: return 3;
+    case FullFrame::Format::PremultipliedRgba32: return 4;
+    }
+    return 0;
+}
+
+bool premultiplied(std::string_view data) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(data.data());
+    for (std::size_t i = 0; i < data.size(); i += 4) {
+        if (std::max({bytes[i], bytes[i + 1], bytes[i + 2]}) > bytes[i + 3]) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+struct Presentation::State {
+    struct Entry {
+        Surface surface;
+        std::unique_ptr<SurfaceWidget> widget;
+        std::weak_ptr<const FullPermit> pending;
+        unsigned width = 0, height = 0;
+        std::uint64_t generation = 0, capture = 0, refresh = 0;
+        bool active = true;
+    };
+
+    State(SessionIdentity id, protocol::Profile limits, protocol::ReservationPool budget)
+        : session(id), profile(limits), pool(std::move(budget)) {}
+
+    void fence(Entry& entry, std::uint64_t epoch, bool active) {
+        entry.surface.epoch = epoch;
+        entry.active = active;
+        entry.width = entry.height = 0;
+        entry.generation = entry.refresh = 0;
+        entry.pending.reset();
+        entry.widget->clear(!active);
+    }
+
+    PresentStatus check(const FullFrame& frame, const Entry& entry) const {
+        if (frame.session != session) return PresentStatus::WrongSession;
+        if (!entry.active || entry.surface.epoch != frame.epoch ||
+            frame.generation <= entry.generation || frame.capture <= entry.capture ||
+            frame.request != entry.refresh) return PresentStatus::Stale;
+        if (entry.surface.role == SurfaceRole::Popup || entry.surface.role == SurfaceRole::Tooltip) {
+            const auto owner = entries.find(entry.surface.owner);
+            if (owner == entries.end() || !owner->second.active) return PresentStatus::Stale;
+        }
+        const auto members = channels(frame.format);
+        if (!members || frame.sequence != 0 || !entry.width || frame.width != entry.width ||
+            frame.height != entry.height || frame.stride != frame.width * members ||
+            static_cast<std::uint64_t>(frame.stride) * frame.height > profile.decoded) return PresentStatus::Invalid;
+        return PresentStatus::Accepted;
+    }
+
+    SessionIdentity session;
+    protocol::Profile profile;
+    protocol::ReservationPool pool;
+    std::map<Lifetime, Entry> entries;
+    Lifetime newest = 0;
+    bool first_reported = false;
+};
+
+FullPermit::FullPermit(FullFrame frame, protocol::Reservation reservation)
+    : frame_(std::move(frame)), reservation_(std::move(reservation)) {}
+
+Presentation::Presentation(std::unique_ptr<State> state) : state_(std::move(state)) {}
+Presentation::~Presentation() {
+    if (!gui_owner()) qFatal("XGshell presentation must be destroyed on the QApplication thread");
+}
+
+std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protocol::Profile profile,
+                                                  protocol::ReservationPool pool, PresentStatus& status) {
+    if (!gui_owner()) {
+        status = PresentStatus::WrongThread;
+        return {};
+    }
+    if (QGuiApplication::platformName() != QStringLiteral("xcb")) {
+        status = PresentStatus::Platform;
+        return {};
+    }
+    if (!protocol::valid_profile(profile) ||
+        std::none_of(session.begin(), session.end(), [](std::uint8_t byte) { return byte != 0; })) {
+        status = PresentStatus::Invalid;
+        return {};
+    }
+    status = PresentStatus::Accepted;
+    return std::unique_ptr<Presentation>(new Presentation(std::make_unique<State>(session, profile, std::move(pool))));
+}
+
+PresentStatus Presentation::announce(const Surface& surface) {
+    if (!gui_owner()) return PresentStatus::WrongThread;
+    if (!surface.id || surface.id <= state_->newest || !surface.epoch) return PresentStatus::Stale;
+    if (surface.owner == surface.id || (surface.counted && !ordinary(surface.role)) ||
+        !protocol::valid_wire_text(surface.title)) return PresentStatus::Invalid;
+    const auto normal = ordinary(surface.role);
+    const auto count = std::count_if(state_->entries.begin(), state_->entries.end(),
+        [normal](const auto& item) { return ordinary(item.second.surface.role) == normal; });
+    if (count >= (normal ? state_->profile.managed : state_->profile.ephemeral)) return PresentStatus::Resource;
+
+    State::Entry entry;
+    entry.surface = surface;
+    entry.widget = std::make_unique<SurfaceWidget>(surface.role);
+    entry.widget->setWindowTitle(QString::fromUtf8(surface.title.data(), static_cast<qsizetype>(surface.title.size())));
+    if (!entry.widget->winId() || !entry.widget->windowHandle()) return PresentStatus::Platform;
+    if (const auto owner = state_->entries.find(surface.owner); owner != state_->entries.end()) {
+        entry.widget->windowHandle()->setTransientParent(owner->second.widget->windowHandle());
+    }
+    state_->entries.emplace(surface.id, std::move(entry));
+    state_->newest = surface.id;
+    return PresentStatus::Accepted;
+}
+
+PresentStatus Presentation::geometry(Lifetime id, std::uint64_t epoch, unsigned width, unsigned height) {
+    if (!gui_owner()) return PresentStatus::WrongThread;
+    const auto found = state_->entries.find(id);
+    if (found == state_->entries.end() || epoch < found->second.surface.epoch) return PresentStatus::Stale;
+    const auto& profile = state_->profile;
+    if (!width || !height || width > profile.axis || height > profile.axis ||
+        static_cast<std::uint64_t>(width) * height > profile.area) return PresentStatus::Invalid;
+    auto& entry = found->second;
+    if (epoch == entry.surface.epoch && !entry.active) return PresentStatus::Stale;
+    if (epoch > entry.surface.epoch) state_->fence(entry, epoch, true);
+    if (entry.width && (entry.width != width || entry.height != height)) return PresentStatus::Invalid;
+    entry.width = width;
+    entry.height = height;
+    return PresentStatus::Accepted;
+}
+
+PresentStatus Presentation::withdraw(Lifetime id, std::uint64_t epoch) {
+    if (!gui_owner()) return PresentStatus::WrongThread;
+    const auto found = state_->entries.find(id);
+    if (found == state_->entries.end() || epoch <= found->second.surface.epoch) return PresentStatus::Stale;
+    state_->fence(found->second, epoch, false);
+    for (auto& [child_id, entry] : state_->entries) {
+        if (child_id != id && entry.surface.owner == id && !ordinary(entry.surface.role)) {
+            state_->fence(entry, entry.surface.epoch, false);
+        }
+    }
+    return PresentStatus::Accepted;
+}
+
+PresentStatus Presentation::destroy(Lifetime id) {
+    if (!gui_owner()) return PresentStatus::WrongThread;
+    const auto found = state_->entries.find(id);
+    if (found == state_->entries.end()) return PresentStatus::Stale;
+    for (auto& [child_id, entry] : state_->entries) {
+        if (child_id != id && entry.surface.owner == id) {
+            entry.surface.owner = 0;
+            entry.widget->windowHandle()->setTransientParent(nullptr);
+            if (!ordinary(entry.surface.role)) state_->fence(entry, entry.surface.epoch, false);
+        }
+    }
+    state_->entries.erase(found);
+    return PresentStatus::Accepted;
+}
+
+PresentStatus Presentation::expect_refresh(Lifetime id, std::uint64_t epoch, std::uint64_t request) {
+    if (!gui_owner()) return PresentStatus::WrongThread;
+    const auto found = state_->entries.find(id);
+    if (found == state_->entries.end() || found->second.surface.epoch != epoch || !found->second.active) {
+        return PresentStatus::Stale;
+    }
+    if (!request) return PresentStatus::Invalid;
+    auto& entry = found->second;
+    if (entry.refresh || !entry.pending.expired()) return PresentStatus::Busy;
+    entry.refresh = request;
+    return PresentStatus::Accepted;
+}
+
+PreparedFull Presentation::prepare(const FullFrame& frame) try {
+    if (!gui_owner()) return {PresentStatus::WrongThread, {}};
+    if (frame.session != state_->session) return {PresentStatus::WrongSession, {}};
+    const auto found = state_->entries.find(frame.id);
+    if (found == state_->entries.end()) return {PresentStatus::Stale, {}};
+    auto& entry = found->second;
+    const auto status = state_->check(frame, entry);
+    if (status != PresentStatus::Accepted) return {status, {}};
+    if (!entry.pending.expired()) return {PresentStatus::Busy, {}};
+
+    // Qt aligns each scanline even when the incoming RGB24 rows are tight.
+    const auto padded = (static_cast<std::uint64_t>(frame.stride) + 3U) & ~std::uint64_t{3};
+    auto charge = state_->pool.reserve(padded * frame.height);
+    if (!charge) return {PresentStatus::Resource, {}};
+    auto permit = std::shared_ptr<const FullPermit>(new FullPermit(frame, std::move(charge)));
+    entry.pending = permit;
+    return {PresentStatus::Accepted, std::move(permit)};
+} catch (const std::bad_alloc&) {
+    return {PresentStatus::Resource, {}};
+}
+
+PresentStatus Presentation::cancel(const std::shared_ptr<const FullPermit>& permit) {
+    if (!gui_owner()) return PresentStatus::WrongThread;
+    if (!permit) return PresentStatus::Invalid;
+    if (permit->frame().session != state_->session) return PresentStatus::WrongSession;
+    const auto found = state_->entries.find(permit->frame().id);
+    if (found == state_->entries.end() || found->second.pending.lock() != permit) return PresentStatus::Stale;
+    found->second.pending.reset();
+    return PresentStatus::Accepted;
+}
+
+CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& permit, std::string_view bytes) {
+    if (!gui_owner()) return {PresentStatus::WrongThread, {}};
+    if (!permit) return {PresentStatus::Invalid, {}};
+    const auto& frame = permit->frame();
+    if (frame.session != state_->session) return {PresentStatus::WrongSession, {}};
+    const auto found = state_->entries.find(frame.id);
+    if (found == state_->entries.end() || found->second.pending.lock() != permit) return {PresentStatus::Stale, {}};
+    auto& entry = found->second;
+    const auto status = state_->check(frame, entry);
+    if (status != PresentStatus::Accepted) return {status, {}};
+    entry.pending.reset();
+    const bool alpha = frame.format == FullFrame::Format::PremultipliedRgba32;
+    if (bytes.size() != static_cast<std::size_t>(frame.stride) * frame.height ||
+        (alpha && !premultiplied(bytes))) return {PresentStatus::Invalid, {}};
+
+    Backing next{permit->reservation(), QImage(static_cast<int>(frame.width), static_cast<int>(frame.height),
+         alpha ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGB888)};
+    if (next.image.isNull() || static_cast<std::uint64_t>(next.image.sizeInBytes()) != next.charge.bytes()) {
+        return {PresentStatus::Resource, {}};
+    }
+    for (unsigned y = 0; y < frame.height; ++y) {
+        auto* row = next.image.scanLine(static_cast<int>(y));
+        std::memcpy(row, bytes.data() + static_cast<std::size_t>(y) * frame.stride, frame.stride);
+        std::memset(row + frame.stride, 0, static_cast<std::size_t>(next.image.bytesPerLine()) - frame.stride);
+    }
+
+    // The GUI thread owns this whole commit. No event loop is entered between
+    // validating the permit and replacing the authoritative image.
+    entry.generation = frame.generation;
+    entry.capture = frame.capture;
+    entry.refresh = 0;
+    entry.widget->accept(std::move(next));
+    if (!state_->first_reported && entry.surface.counted && ordinary(entry.surface.role) &&
+        entry.widget->isVisible() && entry.widget->windowHandle()) {
+        state_->first_reported = true;
+        return {PresentStatus::Accepted, FirstContent{state_->session, frame.id, frame.epoch,
+                                                      std::chrono::steady_clock::now()}};
+    }
+    return {PresentStatus::Accepted, {}};
+}
+
+std::optional<std::uintptr_t> Presentation::native_window(Lifetime id) const {
+    if (!gui_owner()) return {};
+    const auto found = state_->entries.find(id);
+    if (found == state_->entries.end()) return {};
+    return static_cast<std::uintptr_t>(found->second.widget->winId());
+}
+
+}  // namespace xgshell::s04

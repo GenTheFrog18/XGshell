@@ -1,0 +1,97 @@
+#pragma once
+
+#include "xgshell/protocol/transfer.hpp"
+
+#include <array>
+#include <chrono>
+#include <memory>
+#include <optional>
+
+namespace xgshell::s04 {
+
+using SessionIdentity = std::array<std::uint8_t, 16>;
+using Lifetime = std::uint64_t;
+
+enum class SurfaceRole { Normal, Dialog, Tool, Popup, Tooltip, Splash };
+enum class PresentStatus { Accepted, WrongThread, WrongSession, Stale, Invalid, Busy, Resource, Platform };
+
+struct Surface {
+    Lifetime id = 0;
+    std::uint64_t epoch = 0;
+    SurfaceRole role = SurfaceRole::Normal;
+    Lifetime owner = 0;
+    bool counted = false;
+    std::string title;
+};
+
+struct FullFrame {
+    SessionIdentity session{};
+    Lifetime id = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t sequence = 0;
+    std::uint64_t capture = 0;
+    std::uint64_t request = 0;
+    unsigned width = 0, height = 0, stride = 0;
+    // The v1 full-frame formats are packed RGB24 and premultiplied RGBA32.
+    enum class Format { Rgb24, PremultipliedRgba32 } format = Format::Rgb24;
+};
+
+struct FirstContent {
+    SessionIdentity session;
+    Lifetime id;
+    std::uint64_t epoch;
+    std::chrono::steady_clock::time_point accepted;
+};
+
+class FullPermit {
+public:
+    const FullFrame& frame() const { return frame_; }
+    const protocol::Reservation& reservation() const { return reservation_; }
+private:
+    friend class Presentation;
+    FullPermit(FullFrame frame, protocol::Reservation reservation);
+    FullFrame frame_;
+    protocol::Reservation reservation_;
+};
+
+struct PreparedFull {
+    PresentStatus status;
+    std::shared_ptr<const FullPermit> permit;
+};
+
+struct CommittedFull {
+    PresentStatus status;
+    std::optional<FirstContent> first;
+};
+
+// Construct, call and destroy this owner on the QApplication thread. The
+// decoder can retain an immutable permit, but posts final commit to that thread.
+class Presentation {
+public:
+    static std::unique_ptr<Presentation> open(SessionIdentity session, protocol::Profile profile,
+        protocol::ReservationPool pool, PresentStatus& status);
+    ~Presentation();
+    Presentation(const Presentation&) = delete;
+    Presentation& operator=(const Presentation&) = delete;
+
+    PresentStatus announce(const Surface& surface);
+    PresentStatus geometry(Lifetime id, std::uint64_t epoch, unsigned width, unsigned height);
+    PresentStatus withdraw(Lifetime id, std::uint64_t epoch);
+    PresentStatus destroy(Lifetime id);
+    PresentStatus expect_refresh(Lifetime id, std::uint64_t epoch, std::uint64_t request);
+
+    PreparedFull prepare(const FullFrame& frame);
+    PresentStatus cancel(const std::shared_ptr<const FullPermit>& permit);
+    // Bytes remain immutable for the duration of the call. A successful
+    // commit owns a separate QImage and reports first content at most once.
+    CommittedFull commit(const std::shared_ptr<const FullPermit>& permit, std::string_view bytes);
+    std::optional<std::uintptr_t> native_window(Lifetime id) const;
+
+private:
+    struct State;
+    explicit Presentation(std::unique_ptr<State> state);
+    std::unique_ptr<State> state_;
+};
+
+}  // namespace xgshell::s04

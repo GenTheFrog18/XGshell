@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(X11 REQUIRED COMPONENTS Xcomposite Xdamage Xfixes Xrender Xext)
 find_package(Threads REQUIRED)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
 
 add_library(xgshell_protocol
     src/protocol/session_codec.cpp
@@ -52,6 +53,10 @@ add_library(xgshell_capture src/s03/full_capture.cpp)
 target_link_libraries(xgshell_capture PUBLIC xgshell_s02 xgshell_protocol
     PRIVATE X11::Xcomposite X11::Xdamage X11::Xfixes X11::Xrender X11::Xext)
 target_compile_options(xgshell_capture PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(xgshell_presentation src/s04/presentation.cpp)
+target_link_libraries(xgshell_presentation PUBLIC xgshell_protocol PRIVATE Qt6::Widgets)
+target_compile_options(xgshell_presentation PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(xgshell_remote_session src/s01/controlled_stdio.cpp)
 target_link_libraries(xgshell_remote_session PRIVATE xgshell_s02 xgshell_ssh Threads::Threads)
@@ -118,6 +123,12 @@ if(BUILD_TESTING)
     add_test(NAME local_ipc_worker COMMAND xgshell-local-ipc-test "$<TARGET_FILE:xgshell>")
     set_tests_properties(local_ipc_worker PROPERTIES TIMEOUT 25)
 
+    add_executable(xgshell-presentation-test tests/presentation_test.cpp)
+    target_link_libraries(xgshell-presentation-test PRIVATE xgshell_presentation xgshell_s02 Qt6::Widgets)
+    target_compile_options(xgshell-presentation-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME presentation_rejects_non_xcb COMMAND xgshell-presentation-test non-xcb)
+    set_tests_properties(presentation_rejects_non_xcb PROPERTIES TIMEOUT 15)
+
     add_executable(xgshell-window-registry-test tests/window_registry_test.cpp)
     target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02)
     target_compile_options(xgshell-window-registry-test PRIVATE -Wall -Wextra -Wpedantic)
@@ -138,6 +149,8 @@ if(BUILD_TESTING)
 
     option(XGSHELL_TEST_PRIVATE_DISPLAY "Run a disposable Xvfb/Openbox integration test" OFF)
     if(XGSHELL_TEST_PRIVATE_DISPLAY)
+        add_test(NAME presentation_native_xcb COMMAND xgshell-presentation-test)
+        set_tests_properties(presentation_native_xcb PROPERTIES TIMEOUT 25)
         add_executable(xgshell-full-capture-test tests/full_capture_test.cpp)
         target_link_libraries(xgshell-full-capture-test PRIVATE xgshell_capture X11::Xrender)
         target_link_options(xgshell-full-capture-test PRIVATE -Wl,--wrap=XShmAttach)
