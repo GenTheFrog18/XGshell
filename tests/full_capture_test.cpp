@@ -1,0 +1,302 @@
+#include "xgshell/s01/session_supervisor.hpp"
+#include "xgshell/s03/full_capture.hpp"
+
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/XShm.h>
+#include <X11/extensions/Xrender.h>
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <thread>
+
+namespace {
+bool fail_attach = false;
+unsigned refused_attaches = 0;
+}
+
+extern "C" Status __real_XShmAttach(Display*, XShmSegmentInfo*);
+extern "C" Status __wrap_XShmAttach(Display* display, XShmSegmentInfo* segment) {
+    if (!fail_attach) return __real_XShmAttach(display, segment);
+    ++refused_attaches;
+    return False;
+}
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+using namespace xgshell::s03;
+using namespace xgshell::s02;
+using xgshell::protocol::ReservationPool;
+
+void check(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct Scratch {
+    fs::path path;
+    Scratch() {
+        auto name = (fs::temp_directory_path() / "xgshell-capture-test.XXXXXX").string();
+        check(::mkdtemp(name.data()) != nullptr, "create private fixture directory");
+        path = name;
+    }
+    ~Scratch() { std::error_code error; fs::remove_all(path, error); }
+};
+
+xgshell::s01::SessionResources resources_for(const fs::path& path) {
+    xgshell::s01::SessionResources resources;
+    resources.runtime_directory = (path / "xgshell-display").string();
+    resources.xauthority = resources.runtime_directory + "/authority";
+    resources.wm_config = resources.runtime_directory + "/openbox.xml";
+    resources.private_wm_config = true;
+    return resources;
+}
+
+struct DisplaySession {
+    xgshell::s01::SessionSupervisor supervisor;
+    explicit DisplaySession(const fs::path& path) : supervisor(resources_for(path)) {}
+    ~DisplaySession() {
+        if (supervisor.stop_ordered(1000, 1000).complete) supervisor.cleanup_owned_files();
+    }
+    void start() {
+        check(supervisor.start_xvfb(640, 480, 24), "start private Xvfb");
+        check(supervisor.wait_for_x_ready(3000), "authenticate private Xvfb");
+        check(supervisor.start_openbox() && supervisor.wait_for_wm_ready(3000), "start private Openbox");
+        check(::setenv("XAUTHORITY", supervisor.resources().xauthority.c_str(), 1) == 0,
+              "authenticate test connections");
+    }
+    void stop() {
+        const auto number = supervisor.resources().display.substr(1);
+        check(supervisor.stop_ordered(1000, 1000).complete && supervisor.cleanup_owned_files(),
+              "clean up owned display and runtime");
+        check(!fs::exists("/tmp/.X" + number + "-lock") &&
+              !fs::exists("/tmp/.X11-unix/X" + number), "owned Xvfb socket or lock remains");
+    }
+};
+
+WindowRecord wait_window(X11WindowObserver& observer, Window window,
+                         const std::function<bool(const WindowRecord&)>& wanted) {
+    const auto until = std::chrono::steady_clock::now() + 3s;
+    do {
+        check(observer.poll(), "poll S02 registry");
+        const auto record = observer.registry().find(window);
+        if (record && wanted(*record) && !observer.has_pending_updates()) return *record;
+        std::this_thread::sleep_for(10ms);
+    } while (std::chrono::steady_clock::now() < until);
+    throw std::runtime_error("missing expected S02 window state");
+}
+
+CaptureResult take(FullCapture& capturer, const WindowRecord& record,
+                   ReadPreference preference = ReadPreference::PreferSharedMemory) {
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    do {
+        auto result = capturer.capture(record.lifetime_id, record.geometry_epoch, preference);
+        if (result.status != CaptureStatus::Busy) return result;
+        std::this_thread::sleep_for(10ms);
+    } while (std::chrono::steady_clock::now() < until);
+    throw std::runtime_error("capture observer stayed busy");
+}
+
+class Painter {
+public:
+    explicit Painter(Display* display) : display_(display) {}
+    void blocks(Window window, unsigned width, unsigned height, unsigned long first, unsigned long second) {
+        GC gc = XCreateGC(display_, window, 0, nullptr);
+        XSetForeground(display_, gc, first);
+        XFillRectangle(display_, window, gc, 0, 0, width / 2, height);
+        XSetForeground(display_, gc, second);
+        XFillRectangle(display_, window, gc, width / 2, 0, width - width / 2, height);
+        XFreeGC(display_, gc);
+        XSync(display_, False);
+    }
+private:
+    Display* display_;
+};
+
+void verify_pixels(const FullImage& image, const std::array<std::uint8_t, 4>& left,
+                   const std::array<std::uint8_t, 4>& right, unsigned channels) {
+    check(image.stride() == image.width() * channels &&
+          image.pixels().size() == static_cast<std::size_t>(image.stride()) * image.height(), "tight output stride");
+    for (unsigned y = 0; y < image.height(); ++y) {
+        for (unsigned x = 0; x < image.width(); ++x) {
+            const auto& expected = x < image.width() / 2 ? left : right;
+            for (unsigned c = 0; c < channels; ++c) {
+                check(image.pixels()[y * image.stride() + x * channels + c] == expected[c], "pixel mismatch");
+            }
+        }
+    }
+}
+
+void capture_pixels(X11WindowObserver& observer, FullCapture& capturer, ReservationPool& pool,
+                    Display* draw, bool no_shm) {
+    const auto root = DefaultRootWindow(draw);
+    Painter painter(draw);
+    const auto window = XCreateSimpleWindow(draw, root, 60, 60, 131, 93, 2, 0, 0);
+    XStoreName(draw, window, "capture fixture");
+    XMapWindow(draw, window);
+    XSync(draw, False);
+    const auto normal = [](const WindowRecord& entry) { return entry.state == WindowState::Normal; };
+    auto record = wait_window(observer, window, normal);
+    check(capturer.track(record.lifetime_id, record.geometry_epoch) == CaptureStatus::Captured, "redirect S02 target");
+
+    const std::array<std::uint8_t, 4> red{166, 32, 16, 255}, blue{22, 58, 225, 255};
+    painter.blocks(window, 131, 93, 0xa62010, 0x163ae1);
+    auto first = take(capturer, record);
+    check(first.image && first.image->lifetime() == record.lifetime_id &&
+          first.image->epoch() == record.geometry_epoch && first.image->width() == 131 && first.image->height() == 93 &&
+          first.image->format() == PixelFormat::Rgb24, "owned RGB frame identity and geometry");
+    check(no_shm ? first.image->method() == ReadMethod::GetImage && first.image->fell_back()
+                 : first.image->method() == ReadMethod::SharedMemory && !first.image->fell_back(),
+          "exercise the expected actual X11 image path");
+    verify_pixels(*first.image, red, blue, 3);
+
+    XSetWindowAttributes cover_attrs{};
+    cover_attrs.override_redirect = True;
+    cover_attrs.background_pixel = 0x11ff11;
+    const auto& geometry = record.observation.geometry;
+    Window cover = XCreateWindow(draw, root, geometry.x, geometry.y, 131, 93, 0,
+        CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect | CWBackPixel, &cover_attrs);
+    XMapRaised(draw, cover);
+    XSync(draw, False);
+    XImage* screen = XGetImage(draw, root, geometry.x + 10, geometry.y + 10, 1, 1, AllPlanes, ZPixmap);
+    check(screen != nullptr, "sample the actual covering window from root");
+    const auto covered = XGetPixel(screen, 0, 0);
+    XDestroyImage(screen);
+    check((covered & 0xffffffUL) == 0x11ff11, "opaque cover did not actually obscure source");
+    painter.blocks(window, 131, 93, 0x163ae1, 0xa62010);
+    auto hidden = take(capturer, record, ReadPreference::GetImageOnly);
+    check(hidden.image && hidden.image->method() == ReadMethod::GetImage &&
+          !hidden.image->fell_back() && hidden.image->serial() > first.image->serial(), "fresh conventional read");
+    verify_pixels(*hidden.image, blue, red, 3);
+    verify_pixels(*first.image, red, blue, 3); // A later capture cannot mutate an earlier result.
+    check(pool.used() == first.image->pixels().size() + hidden.image->pixels().size(),
+          "only published image reservations remain");
+    XDestroyWindow(draw, cover);
+    XResizeWindow(draw, window, 137, 103);
+    XSync(draw, False);
+    const auto resized = wait_window(observer, window, [&](const WindowRecord& entry) {
+        return entry.observation.geometry.width == 137 && entry.observation.geometry.height == 103 &&
+            entry.geometry_epoch > record.geometry_epoch;
+    });
+    check(resized.lifetime_id == record.lifetime_id, "resize changed S02 lifetime");
+    check(take(capturer, record).status == CaptureStatus::Stale, "old epoch must never read the resized backing");
+    painter.blocks(window, 137, 103, 0xa62010, 0x163ae1);
+    auto refreshed = take(capturer, resized);
+    check(refreshed.image && refreshed.image->epoch() == resized.geometry_epoch &&
+          refreshed.image->width() == 137 && refreshed.image->height() == 103, "acquire a fresh backing after resize");
+    verify_pixels(*refreshed.image, red, blue, 3);
+
+    CaptureStatus status{};
+    auto constrained = FullCapture::open(observer, ReservationPool(1024), status);
+    check(constrained && take(*constrained, resized).status == CaptureStatus::ResourceLimit,
+          "reject image when scratch plus output cannot be reserved");
+    XDestroyWindow(draw, window);
+    XSync(draw, False);
+    check(take(capturer, resized).status == CaptureStatus::Stale, "destroyed lifetime was captured");
+    verify_pixels(*first.image, red, blue, 3);
+}
+
+void capture_alpha(X11WindowObserver& observer, FullCapture& capturer, Display* draw) {
+    XVisualInfo visual{};
+    check(XMatchVisualInfo(draw, DefaultScreen(draw), 32, TrueColor, &visual), "32-bit fixture visual");
+    const auto* render = XRenderFindVisualFormat(draw, visual.visual);
+    check(render && render->direct.alphaMask == 255, "real alpha-bearing XRender visual");
+    const auto root = DefaultRootWindow(draw);
+    XSetWindowAttributes attributes{};
+    attributes.override_redirect = True;
+    attributes.colormap = XCreateColormap(draw, root, visual.visual, AllocNone);
+    attributes.border_pixel = 0;
+    attributes.background_pixel = 0;
+    const auto popup = XCreateWindow(draw, root, 10, 10, 21, 13, 0, 32, InputOutput, visual.visual,
+        CWOverrideRedirect | CWColormap | CWBorderPixel | CWBackPixel, &attributes);
+    const auto type = XInternAtom(draw, "_NET_WM_WINDOW_TYPE", False);
+    const auto popup_type = XInternAtom(draw, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+    XChangeProperty(draw, popup, type, XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(&popup_type), 1);
+    XMapRaised(draw, popup);
+    XSync(draw, False);
+    const auto record = wait_window(observer, popup, [](const WindowRecord& entry) {
+        return entry.role == WindowRole::Popup && entry.observation.mapped;
+    });
+    check(capturer.track(record.lifetime_id, record.geometry_epoch) == CaptureStatus::Captured, "track real S02 popup");
+    const auto& channel = render->direct;
+    const auto pixel = (30UL << channel.red) | (60UL << channel.green) | (3UL << channel.blue) | (90UL << channel.alpha);
+    Painter(draw).blocks(popup, 21, 13, 0, pixel);
+    const auto frame = take(capturer, record);
+    check(frame.image && frame.image->format() == PixelFormat::PremultipliedRgba32, "RGBA comes from actual alpha visual");
+    verify_pixels(*frame.image, {0, 0, 0, 0}, {30, 60, 3, 90}, 4);
+
+    // Coalesce a real unmap/remap into one registry poll. Visibility and
+    // geometry end up unchanged, but the retained epoch must still be fenced.
+    XUnmapWindow(draw, popup);
+    XMapRaised(draw, popup);
+    XSync(draw, False);
+    const auto restored = wait_window(observer, popup, [&](const WindowRecord& latest) {
+        return latest.observation.mapped && latest.geometry_epoch > record.geometry_epoch;
+    });
+    check(restored.lifetime_id == record.lifetime_id && take(capturer, record).status == CaptureStatus::Stale,
+          "coalesced remap failed to retire the old epoch");
+    Painter(draw).blocks(popup, 21, 13, pixel, 0);
+    const auto new_frame = take(capturer, restored);
+    check(static_cast<bool>(new_frame.image), "capture after remap");
+    verify_pixels(*new_frame.image, {30, 60, 3, 90}, {0, 0, 0, 0}, 4);
+    XUnmapWindow(draw, popup);
+    XSync(draw, False);
+    const auto unavailable = take(capturer, restored);
+    check(!unavailable.image && (unavailable.status == CaptureStatus::Unavailable ||
+          unavailable.status == CaptureStatus::Stale), "unmapped surface must not publish");
+    XDestroyWindow(draw, popup);
+    XFreeColormap(draw, attributes.colormap);
+    XSync(draw, False);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        Scratch scratch;
+        const auto mode = argc == 2 ? std::string_view(argv[1]) : "";
+        fail_attach = mode == "attach-failure";
+        if (mode == "no-shm" || mode == "no-composite") {
+            const auto wrapper = scratch.path / "Xvfb";
+            std::ofstream(wrapper) << "#!/bin/sh\nexec /usr/bin/Xvfb \"$@\" -extension "
+                                   << (mode == "no-shm" ? "MIT-SHM" : "Composite") << '\n';
+            check(::chmod(wrapper.c_str(), 0700) == 0, "create fixture-only Xvfb wrapper");
+            check(::setenv("PATH", (scratch.path.string() + ":/usr/bin:/bin").c_str(), 1) == 0, "use fixture Xvfb");
+        }
+        check(::setenv("HOME", scratch.path.c_str(), 1) == 0 &&
+              ::setenv("XDG_CACHE_HOME", scratch.path.c_str(), 1) == 0, "keep test files in the workspace");
+        DisplaySession display(scratch.path);
+        display.start();
+        const auto& name = display.supervisor.resources().display;
+        {
+            auto observer = X11WindowObserver::open(name.c_str());
+            check(static_cast<bool>(observer), "open S02 observer");
+            ReservationPool pool(16 * 1024 * 1024);
+            CaptureStatus status{};
+            auto capturer = FullCapture::open(*observer, pool, status);
+            if (mode == "no-composite") {
+                check(!capturer && status == CaptureStatus::Unsupported, "Composite is a mandatory capability");
+            } else {
+                check(static_cast<bool>(capturer), "required capture capabilities");
+                check(capturer->capabilities().shared_memory == (mode != "no-shm"), "actual server MIT-SHM capability");
+                std::unique_ptr<Display, decltype(&XCloseDisplay)> draw(XOpenDisplay(name.c_str()), XCloseDisplay);
+                check(static_cast<bool>(draw), "open fixture application connection");
+                capture_pixels(*observer, *capturer, pool, draw.get(), mode == "no-shm" || fail_attach);
+                capture_alpha(*observer, *capturer, draw.get());
+                check(pool.used() == 0, "release all capture charges");
+                check(!fail_attach || refused_attaches > 0, "the SHM failure fixture did not exercise attach");
+            }
+        }
+        display.stop();
+        std::cout << "Private display " << name << " capture mode " << (mode.empty() ? "default" : mode) << " verified\n";
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

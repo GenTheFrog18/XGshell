@@ -1,0 +1,91 @@
+#pragma once
+
+#include "xgshell/protocol/transfer.hpp"
+#include "xgshell/s02/x11_window_observer.hpp"
+
+#include <map>
+#include <vector>
+
+namespace xgshell::s03 {
+
+enum class CaptureStatus {
+    Captured, Unavailable, Stale, Busy, ResourceLimit, Unsupported, X11Failure, Disconnected,
+};
+enum class PixelFormat { Rgb24, PremultipliedRgba32 };
+enum class ReadMethod { SharedMemory, GetImage };
+enum class ReadPreference { PreferSharedMemory, GetImageOnly };
+
+struct CaptureLimits {
+    unsigned axis = 4096;
+    std::uint64_t area = 8294400;
+    std::uint64_t image_bytes = 32 * 1024 * 1024;
+    std::size_t sources = 32;
+};
+
+struct CaptureCapabilities {
+    int composite_major = 0, composite_minor = 0;
+    int damage_major = 0, damage_minor = 0;
+    int fixes_major = 0, fixes_minor = 0;
+    int shm_major = 0, shm_minor = 0;
+    bool shared_memory = false;
+};
+
+class FullImage {
+public:
+    s02::LifetimeId lifetime() const { return lifetime_; }
+    std::uint64_t epoch() const { return epoch_; }
+    std::uint64_t serial() const { return serial_; }
+    unsigned width() const { return width_; }
+    unsigned height() const { return height_; }
+    unsigned stride() const { return stride_; }
+    PixelFormat format() const { return format_; }
+    ReadMethod method() const { return method_; }
+    bool fell_back() const { return fallback_; }
+    const std::vector<std::uint8_t>& pixels() const { return pixels_; }
+private:
+    friend class FullCapture;
+    protocol::Reservation reservation_;
+    std::vector<std::uint8_t> pixels_;
+    s02::LifetimeId lifetime_ = 0;
+    std::uint64_t epoch_ = 0, serial_ = 0;
+    unsigned width_ = 0, height_ = 0, stride_ = 0;
+    PixelFormat format_ = PixelFormat::Rgb24;
+    ReadMethod method_ = ReadMethod::GetImage;
+    bool fallback_ = false;
+};
+
+struct CaptureResult {
+    CaptureStatus status;
+    std::shared_ptr<const FullImage> image;
+};
+
+// All methods run on the observer's Xlib owner. Destroy this owner before its
+// observer. Published images can outlive both and carry their own byte charge.
+class FullCapture {
+public:
+    static std::unique_ptr<FullCapture> open(s02::X11WindowObserver& observer,
+        protocol::ReservationPool pool, CaptureStatus& status, CaptureLimits limits = {});
+    ~FullCapture();
+    FullCapture(const FullCapture&) = delete;
+    FullCapture& operator=(const FullCapture&) = delete;
+
+    const CaptureCapabilities& capabilities() const { return capabilities_; }
+    CaptureStatus track(s02::LifetimeId id, std::uint64_t epoch);
+    void forget(s02::LifetimeId id);
+    CaptureResult capture(s02::LifetimeId id, std::uint64_t epoch,
+                          ReadPreference preference = ReadPreference::PreferSharedMemory);
+
+private:
+    FullCapture(s02::X11WindowObserver& observer, protocol::ReservationPool pool, CaptureLimits limits);
+    CaptureStatus current(s02::LifetimeId id, std::uint64_t epoch, s02::WindowRecord& record);
+    CaptureStatus redirect(const s02::WindowRecord& record);
+
+    s02::X11WindowObserver& observer_;
+    protocol::ReservationPool pool_;
+    CaptureLimits limits_;
+    CaptureCapabilities capabilities_;
+    std::map<s02::LifetimeId, s02::Xid> redirected_;
+    std::uint64_t serial_ = 0;
+};
+
+}  // namespace xgshell::s03

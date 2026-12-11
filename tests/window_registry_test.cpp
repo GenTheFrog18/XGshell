@@ -134,7 +134,8 @@ void verify_lifecycle() {
     window.geometry = {0, 0, 320, 240};
     registry.reconcile(window);
     const auto created = registry.find(window.xid).value();
-    check(created.counted, "A normal top-level must count");
+    check(created.counted && created.geometry_epoch == 1,
+          "A normal top-level must count with the first wire epoch");
     const auto count_events = [&events] {
         return std::count_if(events.begin(), events.end(), [](const SemanticEvent& event) {
             return event.kind == SemanticEventKind::ManagedCountChanged;

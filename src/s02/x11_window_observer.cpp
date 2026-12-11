@@ -31,6 +31,7 @@ public:
     }
 
     bool disappeared() const { return disappeared_; }
+    bool failed() const { return error_.error_code != 0; }
     std::string failure(const char* operation) const {
         if (error_.error_code == 0) return {};
         char detail[256]{};
@@ -405,6 +406,7 @@ void X11WindowObserver::process_event(const XEvent& event) {
         if (event.xdestroywindow.send_event) return;
         const auto xid = static_cast<Xid>(event.xdestroywindow.window);
         dirty_.erase(xid);
+        backing_changes_.erase(xid);
         withdrawal_hints_.erase(xid);
         unresolved_owners_.erase(xid);
         registry_.destroy(xid);
@@ -420,16 +422,28 @@ void X11WindowObserver::process_event(const XEvent& event) {
     case CreateNotify: xid = event.xcreatewindow.window; break;
     case MapNotify:
         xid = event.xmap.window;
-        if (!event.xmap.send_event) withdrawal_hints_.erase(xid);
+        if (!event.xmap.send_event) {
+            withdrawal_hints_.erase(xid);
+            if (registry_.find(xid)) backing_changes_.insert(xid);
+        }
         break;
     case UnmapNotify:
         xid = event.xunmap.window;
+        if (!event.xunmap.send_event && registry_.find(xid)) backing_changes_.insert(xid);
         if (event.xunmap.send_event && event.xunmap.event == root_ && registry_.find(xid)) {
             withdrawal_hints_.insert(xid);
         }
         break;
     case ReparentNotify: xid = event.xreparent.window; break;
-    case ConfigureNotify: xid = event.xconfigure.window; break;
+    case ConfigureNotify: {
+        xid = event.xconfigure.window;
+        const auto previous = event.xconfigure.send_event ? std::nullopt : registry_.find(xid);
+        if (previous && (event.xconfigure.width != static_cast<int>(previous->observation.geometry.width) ||
+                         event.xconfigure.height != static_cast<int>(previous->observation.geometry.height))) {
+            backing_changes_.insert(xid);
+        }
+        break;
+    }
     case PropertyNotify: xid = event.xproperty.window; break;
     default: break;
     }
@@ -472,6 +486,7 @@ bool X11WindowObserver::poll(std::string* error) {
 
     for (const auto& [xid, observation] : sampled) {
         dirty_.erase(xid);
+        const bool backing_changed = backing_changes_.erase(xid) != 0;
         if (!observation) continue;
         if (observation->wm_state == WmState::Withdrawn) {
             withdrawal_hints_.erase(xid);
@@ -479,7 +494,9 @@ bool X11WindowObserver::poll(std::string* error) {
         const auto owner = observation->transient_for;
         if (owner != 0 && !registry_.find(owner)) unresolved_owners_[xid] = owner;
         else unresolved_owners_.erase(xid);
-        registry_.reconcile(*observation);
+        // A map or resize can replace backing even if several events leave the
+        // final sampled rectangle and visibility unchanged.
+        registry_.reconcile(*observation, backing_changed);
     }
     // Once a new owner resolves a discovery-order gap, only refresh its
     // waiting children. The registry still decides whether a hint is stale.
@@ -502,6 +519,17 @@ std::optional<WindowRecord> X11WindowObserver::request_target(LifetimeId lifetim
 bool X11WindowObserver::has_pending_updates() const {
     return initial_inventory_ || client_list_dirty_ || !dirty_.empty() ||
            XEventsQueued(display_, QueuedAlready) != 0;
+}
+
+X11Request X11WindowObserver::checked_request(Xid target, const std::function<void(Display*)>& operation) {
+    if (connection_lost_ || transport_lost(display_)) return X11Request::Disconnected;
+    X11IoErrors io_errors(display_);
+    X11Errors errors(display_, target);
+    operation(display_);
+    if (!connection_lost_) XSync(display_, False);
+    if (connection_lost_) return X11Request::Disconnected;
+    if (errors.failed()) return X11Request::Failed;
+    return errors.disappeared() ? X11Request::Unavailable : X11Request::Complete;
 }
 
 bool X11WindowObserver::request_close(LifetimeId lifetime_id) {

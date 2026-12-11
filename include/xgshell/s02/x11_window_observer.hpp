@@ -12,6 +12,8 @@
 
 namespace xgshell::s02 {
 
+enum class X11Request { Complete, Unavailable, Failed, Disconnected };
+
 class X11WindowObserver {
 public:
     static std::unique_ptr<X11WindowObserver> open(
@@ -34,6 +36,8 @@ public:
     Display* display() const { return display_; }
     Xid root() const { return root_; }
     const WindowRegistry& registry() const { return registry_; }
+    // Use on the observer's Xlib owner only. The operation must not reenter it.
+    X11Request checked_request(Xid target, const std::function<void(Display*)>& operation);
 
 private:
     X11WindowObserver(Display* display, WindowRegistry registry);
@@ -50,6 +54,7 @@ private:
     WindowRegistry registry_;
     std::set<Xid> clients_;
     std::set<Xid> dirty_;
+    std::set<Xid> backing_changes_;
     std::set<Xid> withdrawal_hints_;
     std::map<Xid, Xid> unresolved_owners_;
     bool initial_inventory_ = true;

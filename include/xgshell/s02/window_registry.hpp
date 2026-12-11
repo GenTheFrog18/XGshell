@@ -17,7 +17,7 @@ public:
     // Reconcile one observed X11 object. Reconciliation is intentionally
     // idempotent: repeated property/event observations do not create IDs or
     // count transitions twice.
-    void reconcile(const WindowObservation& observation);
+    void reconcile(const WindowObservation& observation, bool backing_changed = false);
 
     // Destroy is terminal for this X11 lifetime. A later observation of the
     // same numeric XID receives a new monotonically allocated lifetime ID.

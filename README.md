@@ -172,3 +172,17 @@ Run `ctest --output-on-failure -R local_ipc_worker` from the build directory to
 exercise ownership, startup publication, terminal attachment and cleanup.
 Positive detach tests use a synthetic presentation event provided only by
 the test executable.
+
+## Full-window capture
+
+The server-side `xgshell_capture` library reads eligible S02 surfaces from
+their current XComposite backing pixmaps. It rechecks the lifetime and geometry
+epoch before returning an owned image. Opaque pixels use packed RGB24. An
+alpha-bearing XRender visual uses packed premultiplied RGBA32. Capture prefers
+MIT-SHM and falls back to XGetImage. Local allocation limits apply to scratch
+storage and to images retained by callers.
+
+Build dependencies for capture include the X11 Composite, Damage, Fixes, Render
+and Xext development libraries. With `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON`, run
+`ctest --output-on-failure -R '^capture_'` to verify pixels, stale epochs
+and both image-read paths on disposable Xvfb/Openbox displays.

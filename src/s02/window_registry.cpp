@@ -163,7 +163,7 @@ void WindowRegistry::emit_count_change(const WindowRecord& record,
     emit(SemanticEventKind::ManagedCountChanged, record, std::move(reason));
 }
 
-void WindowRegistry::reconcile(const WindowObservation& observed) {
+void WindowRegistry::reconcile(const WindowObservation& observed, bool backing_changed) {
     auto observation = observed;
     if (observation.wm_frame_or_internal || observation.xid == 0) {
         return;
@@ -192,6 +192,7 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
     if (it == live_.end()) {
         WindowRecord record;
         record.lifetime_id = next_lifetime_id_++;
+        record.geometry_epoch = 1; // Zero is reserved by the reviewed wire format.
         record.observation = observation;
         record.role = classify(observation);
         record.state = state_for(observation, record.role);
@@ -245,7 +246,8 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
     const bool was_visible_popup = is_visible_popup(it->second);
     const bool visible_popup = is_visible_popup(next);
     const bool popup_visibility_changed = was_visible_popup != visible_popup;
-    if (geometry_changed || role_changed || count_changed || popup_visibility_changed) {
+    backing_changed = backing_changed || old_observation.mapped != observation.mapped;
+    if (geometry_changed || role_changed || count_changed || popup_visibility_changed || backing_changed) {
         ++next.geometry_epoch;
     }
     it->second = next;
@@ -255,7 +257,7 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
         if (next.counted) ++managed_count_;
         else --managed_count_;
     }
-    if ((old_counted && !next.counted) || role_changed ||
+    if ((old_counted && !next.counted) || role_changed || backing_changed ||
         (was_visible_popup && !visible_popup)) {
         emit(SemanticEventKind::CaptureInvalidate, next, "capture eligibility or role changed");
     }

@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(X11 REQUIRED)
+find_package(X11 REQUIRED COMPONENTS Xcomposite Xdamage Xfixes Xrender Xext)
 find_package(Threads REQUIRED)
 
 add_library(xgshell_protocol
@@ -47,6 +47,11 @@ target_include_directories(xgshell_s02
 target_link_libraries(xgshell_s02 PUBLIC X11::X11 PRIVATE xgshell_process)
 target_compile_features(xgshell_s02 PUBLIC cxx_std_17)
 target_compile_options(xgshell_s02 PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(xgshell_capture src/s03/full_capture.cpp)
+target_link_libraries(xgshell_capture PUBLIC xgshell_s02 xgshell_protocol
+    PRIVATE X11::Xcomposite X11::Xdamage X11::Xfixes X11::Xrender X11::Xext)
+target_compile_options(xgshell_capture PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(xgshell_remote_session src/s01/controlled_stdio.cpp)
 target_link_libraries(xgshell_remote_session PRIVATE xgshell_s02 xgshell_ssh Threads::Threads)
@@ -133,6 +138,16 @@ if(BUILD_TESTING)
 
     option(XGSHELL_TEST_PRIVATE_DISPLAY "Run a disposable Xvfb/Openbox integration test" OFF)
     if(XGSHELL_TEST_PRIVATE_DISPLAY)
+        add_executable(xgshell-full-capture-test tests/full_capture_test.cpp)
+        target_link_libraries(xgshell-full-capture-test PRIVATE xgshell_capture X11::Xrender)
+        target_link_options(xgshell-full-capture-test PRIVATE -Wl,--wrap=XShmAttach)
+        target_compile_options(xgshell-full-capture-test PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME capture_pixels COMMAND xgshell-full-capture-test)
+        add_test(NAME capture_pixels_without_shm COMMAND xgshell-full-capture-test no-shm)
+        add_test(NAME capture_pixels_shm_attach_failure COMMAND xgshell-full-capture-test attach-failure)
+        add_test(NAME capture_requires_composite COMMAND xgshell-full-capture-test no-composite)
+        set_tests_properties(capture_pixels capture_pixels_without_shm capture_pixels_shm_attach_failure
+            capture_requires_composite PROPERTIES TIMEOUT 30)
         add_test(NAME session_private_display COMMAND xgshell-session-runtime-test --live)
         set_tests_properties(session_private_display PROPERTIES TIMEOUT 60)
         foreach(mode IN ITEMS normal stop silent blocked)
