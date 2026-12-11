@@ -28,6 +28,7 @@ enum class WireError {
     None, BadMagic, VersionMismatch, UnknownOpcode, UnsupportedFlags, WrongDirection,
     InvalidLength, InvalidPayload, InvalidState, IncompatibleCapabilities,
     InvalidProfile, Truncated, UnexpectedEof, MediaNotAdmitted,
+    TransferState, TransferCredit, TransferResource,
 };
 
 const char* describe(WireError error);

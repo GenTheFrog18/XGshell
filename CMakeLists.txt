@@ -9,6 +9,7 @@ find_package(X11 REQUIRED)
 
 add_library(xgshell_protocol
     src/protocol/session_codec.cpp
+    src/protocol/transfer.cpp
     src/protocol/wire.cpp
 )
 target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -51,6 +52,13 @@ if(BUILD_TESTING)
     add_test(NAME protocol_wire_v1 COMMAND xgshell-wire-test
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/wire_v1_vectors.txt")
     set_tests_properties(protocol_wire_v1 PROPERTIES TIMEOUT 20)
+
+    add_executable(xgshell-transfer-test tests/transfer_test.cpp)
+    target_include_directories(xgshell-transfer-test PRIVATE src/protocol)
+    target_link_libraries(xgshell-transfer-test PRIVATE xgshell_protocol)
+    target_compile_options(xgshell-transfer-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME protocol_transfer_v1 COMMAND xgshell-transfer-test)
+    set_tests_properties(protocol_transfer_v1 PROPERTIES TIMEOUT 30)
 
     add_executable(xgshell-window-registry-test tests/window_registry_test.cpp)
     target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02)

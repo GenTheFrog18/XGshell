@@ -1,6 +1,6 @@
 #pragma once
 
-#include "xgshell/protocol/wire.hpp"
+#include "xgshell/protocol/transfer.hpp"
 
 #include <optional>
 
@@ -18,6 +18,18 @@ public:
     WireError send_selection(std::string& frame);
     WireError send_ack(std::string& frame);
     WireError send(Opcode opcode, std::string_view payload, std::string& frame);
+    WireError enable_transfers(ReservationPool pool);
+    TransferLedger* transfers() { return transfers_.get(); }
+    WireError send_offer(std::string_view descriptor, Reservation object, std::string bytes,
+                         std::string& frame);
+    WireError send_transfer(const MediaControl& message, std::string& frame);
+    // Selection charges the whole chunk and returns a view into codec-owned
+    // storage. The writer must finish it before marking completion.
+    WireError select_chunk(std::uint64_t id, std::string_view& frame);
+    WireError chunk_written();
+
+    // Media chunk callbacks synchronously copy into already reserved assembly.
+    // The codec discards canceled bytes without passing them to the application.
     WireError receive(std::string_view bytes, const FrameSink& application = {});
     WireError finish();
 
@@ -28,7 +40,8 @@ public:
     bool first_content_accepted();
 
 private:
-    WireError emit(Opcode opcode, std::string_view payload, std::string& frame);
+    WireError emit(Opcode opcode, std::string_view payload, std::string& frame,
+                   const std::function<WireError()>& commit = {});
     WireError allow(Opcode opcode, Role sender) const;
     WireError apply(Opcode opcode, std::string_view payload);
 
@@ -45,6 +58,8 @@ private:
     unsigned launch_flags_ = 0;
     bool local_content_accepted_ = false;
     std::optional<WireError> eof_;
+    std::unique_ptr<TransferLedger> transfers_;
+    std::string selected_frame_;
 };
 
 }  // namespace xgshell::protocol

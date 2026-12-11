@@ -450,6 +450,9 @@ const char* describe(WireError error) {
     case WireError::Truncated: return "truncated frame at EOF";
     case WireError::UnexpectedEof: return "EOF before terminal frame";
     case WireError::MediaNotAdmitted: return "no reserved staging for media chunk";
+    case WireError::TransferState: return "invalid media transfer state";
+    case WireError::TransferCredit: return "invalid media credit or prefix";
+    case WireError::TransferResource: return "insufficient or retained media reservation";
     }
     return "unknown wire error";
 }
@@ -596,6 +599,7 @@ WireError encode_frame(Opcode opcode, std::string_view payload, Role sender,
     if (const auto error = check_header(header, sender, profile); error != WireError::None) return error;
     if (const auto error = check_payload(opcode, payload, profile, enabled); error != WireError::None) return error;
     std::string built("XGSH");
+    built.reserve(header_size + payload.size());
     append(built, version);
     append(built, static_cast<std::uint16_t>(opcode));
     append(built, std::uint32_t{0});

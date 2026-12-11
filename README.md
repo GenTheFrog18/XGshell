@@ -95,7 +95,15 @@ field validation, and `src/protocol/session_codec.cpp` for handshake and startup
 ordering. Run `ctest --output-on-failure -R protocol_wire_v1` from the build
 directory to compare both endpoints against the reviewed byte vectors.
 
-The codec checks media chunk prefixes before requesting receiver staging.
-Production media transmission requires the separate admission and credit
-ledger. The current foundation executables still use the diagnostic X11 entry
-points.
+The transfer ledger in `src/protocol/transfer.cpp` tracks object reservations,
+staging credit, cancellation and final settlement. `SessionCodec::select_chunk`
+commits credit for the entire frame and returns a borrowed view. The transport
+must finish writing that view before calling `chunk_written` and check for
+eligible control work before selecting another media chunk. The receiver copies
+chunks directly into already reserved storage or discards them after a cancel.
+The consumer must recheck source identity at commit and keep the retained
+surface charged until it is released.
+
+Run `ctest --output-on-failure -R protocol_transfer_v1` from the build directory
+to exercise these contracts through two codecs in memory. The foundation
+executables still use the diagnostic X11 entry points.

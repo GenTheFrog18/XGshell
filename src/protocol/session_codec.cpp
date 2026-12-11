@@ -171,6 +171,7 @@ WireError SessionCodec::apply(Opcode opcode, std::string_view payload) {
     case Opcode::Exit: {
         const auto request = reader.u64();
         if (request != stop_request_) return WireError::InvalidState;
+        if (transfers_ && transfers_->has_active()) return WireError::TransferState;
         phase_ = SessionPhase::Ended;
         break;
     }
@@ -190,13 +191,60 @@ WireError SessionCodec::send(Opcode opcode, std::string_view payload, std::strin
     if (opcode == Opcode::Hello || opcode == Opcode::Select || opcode == Opcode::HelloAck) {
         return WireError::InvalidState;
     }
-    // Only the future sending ledger can authorize a media frame.
-    if (opcode == Opcode::Chunk) return WireError::MediaNotAdmitted;
+    if (opcode == Opcode::Offer || drain_control(opcode)) return WireError::MediaNotAdmitted;
     return emit(opcode, payload, frame);
 }
 
-WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::string& frame) {
-    if (eof_) return WireError::InvalidState;
+WireError SessionCodec::enable_transfers(ReservationPool pool) {
+    if (transfers_ || (phase_ != SessionPhase::Negotiated && phase_ != SessionPhase::Launching)) {
+        return WireError::InvalidState;
+    }
+    auto ledger = std::make_unique<TransferLedger>(local_, selection_->effective, selection_->enabled,
+                                                   std::move(pool));
+    if (!ledger->ready()) return WireError::TransferResource;
+    transfers_ = std::move(ledger);
+    return WireError::None;
+}
+
+WireError SessionCodec::send_offer(std::string_view descriptor, Reservation object, std::string bytes,
+                                   std::string& frame) {
+    if (!transfers_) return WireError::MediaNotAdmitted;
+    return emit(Opcode::Offer, descriptor, frame, [&] {
+        return transfers_->offer(descriptor, std::move(object), std::move(bytes));
+    });
+}
+
+WireError SessionCodec::send_transfer(const MediaControl& message, std::string& frame) {
+    if (!transfers_) return WireError::MediaNotAdmitted;
+    if (!drain_control(message.opcode) || message.opcode == Opcode::Chunk) return WireError::InvalidState;
+    return emit(message.opcode, payload_for(message), frame, [&] { return transfers_->control(message); });
+}
+
+WireError SessionCodec::select_chunk(std::uint64_t id, std::string_view& frame) {
+    if (!transfers_ || local_ != Role::Server) return WireError::MediaNotAdmitted;
+    if (phase_ == SessionPhase::Stopping || !selected_frame_.empty()) return WireError::InvalidState;
+    const auto chunk = transfers_->next_chunk(id);
+    if (!chunk) return WireError::MediaNotAdmitted;
+    std::string payload;
+    payload.reserve(chunk_prefix_size + chunk->bytes);
+    append(payload, chunk->transfer);
+    append(payload, chunk->offset);
+    payload.append(transfers_->active_.at(id).encoded, chunk->offset, chunk->bytes);
+    const auto error = emit(Opcode::Chunk, payload, selected_frame_, [&] { return transfers_->begin_chunk(*chunk); });
+    if (error == WireError::None) frame = selected_frame_;
+    return error;
+}
+
+WireError SessionCodec::chunk_written() {
+    if (selected_frame_.empty()) return WireError::InvalidState;
+    const auto error = transfers_->complete_chunk();
+    if (error == WireError::None) std::string{}.swap(selected_frame_);
+    return error;
+}
+
+WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::string& frame,
+                             const std::function<WireError()>& commit) {
+    if (eof_ || !selected_frame_.empty()) return WireError::InvalidState;
     if (reader_.error() != WireError::None && opcode != Opcode::Error) return reader_.error();
     if (const auto error = allow(opcode, local_); error != WireError::None) return error;
     const bool negotiated = phase_ == SessionPhase::Negotiated || phase_ == SessionPhase::Launching ||
@@ -207,6 +255,9 @@ WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::strin
     if (const auto error = encode_frame(opcode, payload, local_, profile, enabled, made);
         error != WireError::None) return error;
     if (const auto error = apply(opcode, payload); error != WireError::None) return error;
+    if (commit) {
+        if (const auto error = commit(); error != WireError::None) return error;
+    }
     frame = std::move(made);
     return WireError::None;
 }
@@ -216,14 +267,36 @@ WireError SessionCodec::receive(std::string_view bytes, const FrameSink& applica
     FrameSink sink;
     sink.header = [&](const Header& header) {
         if (const auto error = allow(header.opcode, peer(local_)); error != WireError::None) return error;
+        if (!transfers_ && (header.opcode == Opcode::Offer || drain_control(header.opcode))) {
+            return WireError::MediaNotAdmitted;
+        }
         return application.header ? application.header(header) : WireError::None;
     };
     sink.frame = [&](const Header& header, std::string_view body) {
         if (const auto error = apply(header.opcode, body); error != WireError::None) return error;
+        if (header.opcode == Opcode::Offer) {
+            if (const auto error = transfers_->offer(body); error != WireError::None) return error;
+        } else if (drain_control(header.opcode)) {
+            if (const auto error = transfers_->control(header.opcode, body); error != WireError::None) return error;
+        }
         return application.frame ? application.frame(header, body) : WireError::None;
     };
-    sink.begin_chunk = application.begin_chunk;
-    sink.chunk_data = application.chunk_data;
+    sink.begin_chunk = [&](const ChunkPrefix& chunk) {
+        const auto error = transfers_->begin_chunk(chunk);
+        if (error != WireError::None || transfers_->discarding(chunk.transfer)) return error;
+        if (!application.begin_chunk || !application.chunk_data) return WireError::MediaNotAdmitted;
+        return application.begin_chunk(chunk);
+    };
+    sink.chunk_data = [&](std::string_view data, bool last) {
+        const auto chunk = *transfers_->selected_;
+        if (!transfers_->discarding(chunk.transfer)) {
+            if (!application.chunk_data) return WireError::MediaNotAdmitted;
+            if (const auto error = application.chunk_data(data, last); error != WireError::None) return error;
+        }
+        if (!last) return WireError::None;
+        if (const auto error = transfers_->complete_chunk(); error != WireError::None) return error;
+        return transfers_->free_staging(chunk.transfer, chunk.offset + chunk.bytes);
+    };
     return reader_.feed(bytes, sink);
 }
 
