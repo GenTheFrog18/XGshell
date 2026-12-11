@@ -5,6 +5,15 @@
 #include <vector>
 
 namespace xgshell::s02 {
+namespace {
+
+bool is_managed_role(WindowRole role) {
+    return role == WindowRole::Normal || role == WindowRole::Dialog ||
+           role == WindowRole::Utility || role == WindowRole::Toolbar ||
+           role == WindowRole::TearOffMenu;
+}
+
+}  // namespace
 
 std::string to_string(RemoteType value) {
     switch (value) {
@@ -132,10 +141,7 @@ WindowState WindowRegistry::state_for(const WindowObservation& observation,
 }
 
 bool WindowRegistry::is_counted(WindowRole role, WindowState state) {
-    const bool eligible = role == WindowRole::Normal || role == WindowRole::Dialog ||
-                          role == WindowRole::Utility || role == WindowRole::Toolbar ||
-                          role == WindowRole::TearOffMenu;
-    return eligible && (state == WindowState::Normal || state == WindowState::Iconic);
+    return is_managed_role(role) && (state == WindowState::Normal || state == WindowState::Iconic);
 }
 
 void WindowRegistry::emit(SemanticEventKind kind, const WindowRecord& record,
@@ -163,10 +169,18 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
         detached_owners_.erase(detached);
     }
     const Xid owner = observation.transient_for;
-    if (owner != 0 &&
-        (detached_owners_.count(observation.xid) || (retired_.count(owner) && !live_.count(owner)))) {
-        detached_owners_[observation.xid] = owner;
-        observation.transient_for = 0;
+    if (owner != 0) {
+        if (detached_owners_.count(observation.xid)) {
+            observation.transient_for = 0;
+        } else if (!live_.count(owner)) {
+            // Discovery can deliver the child first. Publish no owner until
+            // it is observed, and pin a stale hint if we saw that owner die.
+            if (std::find(recent_retirements_.begin(), recent_retirements_.end(), owner) !=
+                recent_retirements_.end()) {
+                detached_owners_[observation.xid] = owner;
+            }
+            observation.transient_for = 0;
+        }
     }
 
     auto it = live_.find(observation.xid);
@@ -199,6 +213,14 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
     const Rect old_geometry = next.observation.geometry;
     next.observation = observation;
     next.role = classify(observation);
+    // Missing list membership alone can be a WM transition. Keep the known
+    // role so explicit WM_STATE withdrawal can still be reconciled.
+    if (next.role == WindowRole::Unknown && is_managed_role(old_role) &&
+        !observation.in_client_list && !observation.override_redirect && !observation.input_only &&
+        observation.type != RemoteType::Dock && observation.type != RemoteType::Desktop &&
+        observation.type != RemoteType::Notification) {
+        next.role = old_role;
+    }
     next.state = state_for(observation, next.role);
     // Missing WM_STATE during a property/reparent race is not proof of
     // withdrawal. Preserve a previously counted live state until a later
@@ -209,12 +231,26 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
         next.state = old_state;
     }
     next.counted = is_counted(next.role, next.state);
-    if (old_geometry != next.observation.geometry) {
+    // A resumed lifetime needs a fresh capture even when its rectangle is
+    // unchanged. A new parent also changes the rectangle's coordinate context.
+    const bool geometry_changed = old_geometry != next.observation.geometry ||
+                                  old_observation.parent != next.observation.parent;
+    const bool role_changed = old_role != next.role;
+    const bool count_changed = old_counted != next.counted;
+    if (geometry_changed || role_changed || count_changed) {
         ++next.geometry_epoch;
     }
     it->second = next;
 
-    if (old_role != next.role) {
+    // Publish events only after both the record and its aggregate count agree.
+    if (count_changed) {
+        if (next.counted) ++managed_count_;
+        else --managed_count_;
+    }
+    if ((old_counted && !next.counted) || role_changed) {
+        emit(SemanticEventKind::CaptureInvalidate, next, "capture eligibility or role changed");
+    }
+    if (role_changed) {
         emit(SemanticEventKind::WindowRoleChanged, next,
              "reconciled X11 role evidence");
     }
@@ -222,30 +258,21 @@ void WindowRegistry::reconcile(const WindowObservation& observed) {
         emit(SemanticEventKind::WindowStateChanged, next,
              "reconciled WM state");
     }
-    if (old_geometry != next.observation.geometry) {
+    if (geometry_changed) {
         emit(SemanticEventKind::WindowGeometry, next,
              "observed geometry changed");
     }
     if (next.role == WindowRole::Popup || next.role == WindowRole::Tooltip) {
-        if (old_role != next.role || old_geometry != next.observation.geometry ||
+        if (role_changed || geometry_changed ||
             old_observation.title != next.observation.title ||
             old_observation.transient_for != next.observation.transient_for ||
             old_observation.modal != next.observation.modal) {
             emit(SemanticEventKind::PopupUpdate, next, "popup metadata changed");
         }
     }
-    if (old_counted != next.counted) {
-        if (next.counted) {
-            ++managed_count_;
-        } else if (managed_count_ > 0) {
-            --managed_count_;
-        }
+    if (count_changed) {
         emit_count_change(next, next.counted ? "window became eligible"
                                              : "window left eligible set");
-    }
-    if (old_counted && !next.counted) {
-        emit(SemanticEventKind::CaptureInvalidate, next,
-             "window no longer has a counted lifecycle role");
     }
     const bool metadata_changed =
         old_observation.title != next.observation.title ||
@@ -266,12 +293,13 @@ void WindowRegistry::destroy(Xid xid, std::string reason) {
     }
     WindowRecord record = it->second;
     const bool was_counted = record.counted;
-    if (was_counted && managed_count_ > 0) {
+    if (was_counted) {
         --managed_count_;
     }
     record.state = WindowState::Destroyed;
     record.counted = false;
-    retired_[xid] = record;
+    recent_retirements_[next_retirement_] = xid;
+    next_retirement_ = (next_retirement_ + 1) % recent_retirements_.size();
     live_.erase(it);
     detached_owners_.erase(xid);
     std::vector<WindowRecord> detached;

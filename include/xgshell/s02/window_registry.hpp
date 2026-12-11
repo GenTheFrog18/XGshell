@@ -2,6 +2,7 @@
 
 #include "xgshell/s02/window_model.hpp"
 
+#include <array>
 #include <cstddef>
 #include <map>
 #include <optional>
@@ -39,7 +40,9 @@ private:
 
     EventSink sink_;
     std::map<Xid, WindowRecord> live_;
-    std::map<Xid, WindowRecord> retired_;
+    // Only recent IDs are needed to reject newly observed dangling hints.
+    std::array<Xid, 256> recent_retirements_{};
+    std::size_t next_retirement_ = 0;
     // A surviving client's unchanged hint must not bind to a recycled XID.
     std::map<Xid, Xid> detached_owners_;
     LifetimeId next_lifetime_id_ = 1;
