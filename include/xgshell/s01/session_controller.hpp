@@ -58,6 +58,7 @@ public:
     const std::optional<PeerError>& peer_error() const { return peer_error_; }
     const std::optional<RemoteExit>& exit() const { return exit_; }
     const std::optional<bool>& local_cleanup_complete() const { return local_cleanup_; }
+    std::uint64_t stop_request() const { return stop_request_; }
 
 private:
     struct Pending {

@@ -229,8 +229,17 @@ struct SshChannel::State {
 SshChannel::SshChannel(std::unique_ptr<State> state) : state_(std::move(state)) {}
 SshChannel::~SshChannel() { if (state_->child.pid > 0) stop(); }
 
+bool valid_ssh_destination(std::string_view destination) { return destination_arg(destination).has_value(); }
+
 std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadline deadline,
-                                             SshResult& result, const std::string& config) {
+                                             SshResult& result, const std::string& config,
+                                             const std::function<bool()>& canceled) {
+    const auto interrupted = [&] {
+        if (!canceled || !canceled()) return false;
+        result = {SshStatus::Canceled, "SSH startup canceled"};
+        return true;
+    };
+    if (interrupted()) return {};
     const auto dest = destination_arg(destination);
     if (!dest) {
         result = {SshStatus::Destination, "invalid SSH destination"};
@@ -246,7 +255,13 @@ std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadl
         if (result.status != SshStatus::Ok) return {};
         inspection->close_write();
         std::string dump, block;
-        while ((result = inspection->read(block, deadline)).status == SshStatus::Ok) {
+        for (;;) {
+            if (interrupted()) return {};
+            const auto slice = canceled
+                ? std::min(deadline, Clock::now() + std::chrono::milliseconds(20)) : deadline;
+            result = inspection->read(block, slice);
+            if (result.status == SshStatus::Timeout && Clock::now() < deadline) continue;
+            if (result.status != SshStatus::Ok) break;
             if (block.size() > max_config - dump.size()) {
                 result = {SshStatus::Configuration, "OpenSSH config inspection exceeded its byte limit"};
                 return {};
@@ -256,6 +271,7 @@ std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadl
         if (result.status != SshStatus::Eof) return {};
         std::optional<int> status;
         while (Clock::now() < deadline) {
+            if (interrupted()) return {};
             if (!child_exit(inspection->state_->child, status, nullptr)) {
                 result = {SshStatus::Cleanup, "observe OpenSSH configuration process"};
                 return {};
@@ -276,6 +292,7 @@ std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadl
         result = verify_config(dump);
         if (result.status != SshStatus::Ok) return {};
     }
+    if (interrupted()) return {};
     if (Clock::now() >= deadline) {
         result = {SshStatus::Timeout, "OpenSSH startup deadline expired"};
         return {};

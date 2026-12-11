@@ -32,6 +32,7 @@ enum class WireError {
 };
 
 const char* describe(WireError error);
+bool valid_wire_text(std::string_view text);
 
 constexpr std::uint64_t core_capabilities = 0x3f;
 constexpr std::uint64_t lz4_capability = 0x40;

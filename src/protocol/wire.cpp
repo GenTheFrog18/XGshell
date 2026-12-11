@@ -434,6 +434,8 @@ WireError check_payload(Opcode opcode, std::string_view payload, const Profile& 
 
 }  // namespace
 
+bool valid_wire_text(std::string_view text) { return valid_text(text); }
+
 const char* describe(WireError error) {
     switch (error) {
     case WireError::None: return "no error";

@@ -175,7 +175,7 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
     if (result != 0) return fail(error, "launch " + child.label, result);
     child.pid = pid;
     child.pgid = private_session ? pid : -1;
-    child.private_group = streams && private_session;
+    child.private_group = (streams || child.kind == ProcessKind::LocalWorker) && private_session;
     child.start_time_ticks = proc_stat("/proc/" + std::to_string(pid)).start;
     return true;
 }

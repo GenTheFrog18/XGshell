@@ -102,6 +102,7 @@ const char* process_kind_name(xgshell::s01::ProcessKind kind) {
     case xgshell::s01::ProcessKind::WindowManager: return "openbox";
     case xgshell::s01::ProcessKind::Xvfb: return "xvfb";
     case xgshell::s01::ProcessKind::Ssh: return "ssh";
+    case xgshell::s01::ProcessKind::LocalWorker: return "local worker";
     }
     return "unknown";
 }

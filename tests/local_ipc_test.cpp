@@ -1,0 +1,380 @@
+#include "s01/local_worker.hpp"
+
+#include "protocol/bytes.hpp"
+#include "s01/child_process.hpp"
+
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+using namespace std::chrono_literals;
+using namespace xgshell::s01;
+using namespace xgshell::s01::local;
+using xgshell::protocol::append;
+using xgshell::protocol::Reader;
+namespace fs = std::filesystem;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+struct Scratch {
+    fs::path dir;
+    Scratch() {
+        auto pattern = (fs::temp_directory_path() / "xgshell-local.XXXXXX").string();
+        check(::mkdtemp(pattern.data()) != nullptr, "create workspace fixture directory");
+        dir = pattern;
+        check(::setenv("XDG_RUNTIME_DIR", dir.c_str(), 1) == 0, "set fixture private runtime");
+    }
+    ~Scratch() {
+        ::unsetenv("XDG_RUNTIME_DIR");
+        std::error_code error;
+        fs::remove_all(dir, error);
+    }
+};
+
+struct Child {
+    OwnedProcess child;
+    explicit Child(const std::vector<std::string>& cmd, int handoff = -1, int log = -1) {
+        child.kind = ProcessKind::LocalWorker;
+        child.label = "local fixture";
+        check(spawn_child(child, cmd, {}, log, handoff, nullptr), "spawn fixture process");
+    }
+    ~Child() { stop_child(child, 250, 1500); }
+    int wait() {
+        std::optional<int> status;
+        for (const auto until = Clock::now() + 3s; !status && Clock::now() < until;) {
+            check(child_exit(child, status, nullptr), "read scoped fixture process result");
+            if (!status) std::this_thread::sleep_for(10ms);
+        }
+        check(status.has_value(), "fixture process failed to stop");
+        check(!stop_child(child, 200, 1000), "reap fixture process");
+        return *status;
+    }
+};
+
+Message receive(Connection& peer, Kind expected) {
+    Message message{};
+    check(receive_until(peer, message, Clock::now() + 2s), "receive IPC fixture response");
+    check(message.kind == expected, "unexpected IPC fixture response type");
+    return message;
+}
+
+Connection request(const Directory& directory, const SessionId& address, const SessionId& id, Kind kind) {
+    auto fd = directory.connect(address, Clock::now() + 1s);
+    check(static_cast<bool>(fd), "connect private status or attach socket");
+    Connection connection(std::move(fd), true);
+    check(connection.send({kind, id_body(id)}) && flush_until(connection, Clock::now() + 1s),
+          "send IPC fixture request");
+    return connection;
+}
+
+bool attached_status(const Message& status, const SessionId& id) {
+    check(matches_id(status.body, id), "returned session identity");
+    Reader fields(std::string_view(status.body).substr(id.size()));
+    check(fields.u16() == 6, "backend must report fixture running stage");
+    return fields.u8() == 1;
+}
+
+LaunchOptions launch(bool detach) {
+    LaunchOptions options;
+    const auto id = make_id();
+    check(id.has_value() && parse_id(id_text(*id)) == id, "generate a canonical session ID");
+    options.id = *id;
+    options.detach = detach;
+    options.destination = "test-alias";
+    options.request.request = 1;
+    options.request.absolute_path = true;
+    options.request.width = 640;
+    options.request.height = 480;
+    options.request.executable = "/fixture/with space";
+    options.request.arguments = {"", "quote'\"", "$(echo literal)", "--detach", "雪"};
+    return options;
+}
+
+class FixtureBackend final : public WorkerBackend {
+public:
+    explicit FixtureBackend(std::string_view mode) : mode_(mode), begin_(Clock::now()) {}
+    WorkerState advance(Deadline now) override {
+        WorkerState state;
+        if (stopped_) {
+            state.ended = state.stopping = true;
+            state.exit = {RemoteExitKind::Stopped, 0, true};
+            return state;
+        }
+        if (mode_ == "fail" && now >= begin_ + 100ms) {
+            state.ended = true;
+            state.error = 9;
+            state.detail = "fixture ended without accepted content";
+            state.exit.cleanup_complete = true;
+            return state;
+        }
+        state.accepted_content = now >= begin_ + 400ms;
+        state.stage = state.accepted_content ? 6 : 5;
+        if (mode_ == "normal" && now >= begin_ + 1500ms) {
+            state.ended = true;
+            state.exit = {RemoteExitKind::Normal, 201, true};
+        }
+        return state;
+    }
+    void stop(unsigned, Deadline) override { stopped_ = true; }
+private:
+    std::string_view mode_;
+    Deadline begin_;
+    bool stopped_ = false;
+};
+
+int fixture(std::string_view mode) {
+    ::umask(0077);
+    Fd fd(3);
+    check(::fcntl(fd.get(), F_SETFD, FD_CLOEXEC) == 0 && trusted_peer(fd.get(), ::geteuid()),
+          "authenticate fixture's inherited channel");
+    LaunchOptions options;
+    check(receive_launch(fd.get(), options, Clock::now() + 1s), "decode inherited structured launch");
+    check(xgshell::protocol::payload_for(options.request) == xgshell::protocol::payload_for(launch(false).request) &&
+          options.destination == "test-alias", "literal argv through inherited private channel");
+    FixtureBackend backend(mode);
+    return serve_worker(Connection(std::move(fd), false), options, backend);
+}
+
+struct Running {
+    std::unique_ptr<Child> child;
+    std::optional<Connection> launcher;
+    LaunchOptions options;
+    Running(const char* test, bool detach, const char* mode) : options(launch(detach)) {
+        int pair[2];
+        check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "create private socket pair");
+        Fd local(pair[0]), inherited(pair[1]);
+        check(trusted_peer(local.get(), ::geteuid()) && !trusted_peer(local.get(), ::geteuid() + 1),
+              "enforce the peer UID");
+        child = std::make_unique<Child>(std::vector<std::string>{test, "--fixture", mode}, inherited.get());
+        inherited.reset();
+        check(send_launch(local.get(), options, Clock::now() + 1s), "write inherited structured launch");
+        launcher.emplace(std::move(local), true);
+    }
+    void ready() {
+        auto message = receive(*launcher, Kind::StartupResult);
+        check(matches_id(message.body, options.id) && message.body[16] == 0, "explicit local acceptance");
+    }
+};
+
+void terminate(Connection& endpoint, const SessionId& id) {
+    Message stop{Kind::Terminate, id_body(id)};
+    append(stop.body, std::uint16_t{1});
+    check(endpoint.send(stop) && flush_until(endpoint, Clock::now() + 1s), "deliver scoped termination");
+    const auto message = receive(endpoint, Kind::SessionEnded);
+    Reader fields(std::string_view(message.body).substr(id.size()));
+    fields.u64();
+    check(matches_id(message.body, id) && fields.u16() == 2 && fields.i32() == 0 &&
+          fields.u8() == 0, "explicitly stopped and cleaned up");
+}
+
+void detach_and_attach(const char* test) {
+    Scratch scratch;
+    Running run(test, true, "hold");
+    const auto& id = run.options.id;
+    Directory directory;
+    check(!directory.open(false), "public endpoint visible before accepted content");
+    run.ready();
+    run.launcher.reset();
+    check(directory.open(false), "published owner-private directory");
+    {
+        auto query = request(directory, id, id, Kind::StatusQuery);
+        check(!attached_status(receive(query, Kind::Status), id), "STATUS acquired the attachment");
+    }
+    {
+        auto stale = request(directory, id, *make_id(), Kind::Attach);
+        receive(stale, Kind::Reject);
+    }
+    auto first = request(directory, id, id, Kind::Attach);
+    auto second = request(directory, id, id, Kind::Attach);
+    check(matches_id(receive(first, Kind::Accept).body, id), "first attachment identity");
+    check(attached_status(receive(first, Kind::Status), id), "accepted attachment status");
+    receive(second, Kind::Reject);
+    auto query = request(directory, id, id, Kind::StatusQuery);
+    check(attached_status(receive(query, Kind::Status), id), "read-only query disturbed the attachment");
+    terminate(first, id);
+    check(run.child->wait() == 0 && !directory.connect(id, Clock::now() + 1s),
+          "worker did not remove its exact socket on termination");
+}
+
+void launcher_loss_and_attach_loss(const char* test) {
+    Scratch scratch;
+    {
+        Running before(test, true, "hold");
+        before.launcher.reset();
+        check(before.child->wait() == 0, "loss of pending launcher failed to stop the worker");
+        check(!fs::exists(scratch.dir / "xgshell" / id_text(before.options.id)), "early launcher loss published socket");
+    }
+    {
+        Running attached(test, false, "hold");
+        attached.ready();
+        Directory lookup;
+        check(lookup.open(false), "locate attached launch");
+        auto reject = request(lookup, attached.options.id, attached.options.id, Kind::Attach);
+        receive(reject, Kind::Reject);
+        attached.launcher.reset();
+        check(attached.child->wait() == 0, "loss of original attachment failed to stop the worker");
+    }
+    {
+        Running detached(test, true, "hold");
+        detached.ready();
+        detached.launcher.reset();
+        Directory lookup;
+        check(lookup.open(false), "locate detached worker");
+        {
+            auto attachment = request(lookup, detached.options.id, detached.options.id, Kind::Attach);
+            receive(attachment, Kind::Accept);
+            receive(attachment, Kind::Status);
+        }
+        check(detached.child->wait() == 0 &&
+              !lookup.connect(detached.options.id, Clock::now() + 1s), "loss of reattachment failed to remove socket");
+    }
+}
+
+void startup_failure_and_cli(const char* test, const char* cli) {
+    Scratch scratch;
+    {
+        Running failure(test, true, "fail");
+        const auto response = receive(*failure.launcher, Kind::StartupResult);
+        check(matches_id(response.body, failure.options.id) && response.body[16] == 1,
+              "a remote stage was treated as detach success");
+        failure.launcher.reset();
+        check(failure.child->wait() == 0 && !fs::exists(scratch.dir / "xgshell"), "failed startup published a socket");
+    }
+    for (const auto* option : {"--help", "--version"}) {
+        Child command({cli, option});
+        check(command.wait() == 0, "CLI help or version");
+    }
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {cli, "status", "../bad"}, {cli, "--detach", "--detach", "host", "--", "xterm"},
+             {cli, "--wait-forever", "--startup-timeout", "2", "host", "--", "xterm"},
+             {cli, "--geometry", "640x480junk", "host", "--", "xterm"},
+             {cli, "--startup-timeout", "86401", "host", "--", "xterm"},
+             {cli, "host", "--", "/bin/true"}}) {
+        Child command(args);
+        check(command.wait() == 2, "CLI rejected malformed usage");
+    }
+    // The internal entry cannot be started from a terminal without fd 3.
+    Child internal({cli, "--worker-v1"});
+    check(internal.wait() == 1, "unbound worker entry must fail");
+    Running detached(test, true, "normal");
+    detached.ready();
+    detached.launcher.reset();
+    const auto id = id_text(detached.options.id);
+    Child status({cli, "status", id});
+    check(status.wait() == 0, "public CLI STATUS");
+    Child attach({cli, "attach", id});
+    check(attach.wait() == 201, "public CLI attachment preserves application status");
+    check(detached.child->wait() == 0, "fixture detached worker shutdown");
+}
+
+void actual_worker_refusal(const char* test) {
+    Scratch scratch;
+    const auto config = scratch.dir / "ssh_config";
+    std::ofstream(config) << "Host *\nRemoteCommand echo conflicting\n";
+    const auto options = launch(true);
+    int pair[2];
+    check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "make actual worker handoff");
+    Fd launcher(pair[0]), inherited(pair[1]);
+    Child worker({test, "--production-worker", config.string()}, inherited.get());
+    inherited.reset();
+    check(send_launch(launcher.get(), options, Clock::now() + 1s), "send real worker launch configuration");
+    Connection endpoint(std::move(launcher), true);
+    const auto result = receive(endpoint, Kind::StartupResult);
+    check(matches_id(result.body, options.id) && result.body[16] == 1 && worker.wait() == 1,
+          "production worker must surface effective SSH configuration failure");
+    check(!fs::exists(scratch.dir / "xgshell"), "production failure must not publish a session");
+}
+
+void actual_cli_interrupt(const char* test, const char* cli) {
+    Scratch scratch;
+    Running detached(test, true, "hold");
+    detached.ready();
+    detached.launcher.reset();
+    const auto& id = detached.options.id;
+    Child cli_process({cli, "attach", id_text(id)});
+    Directory directory;
+    check(directory.open(false), "inspect CLI's attachment");
+    bool attached = false;
+    for (const auto deadline = Clock::now() + 2s; !attached && Clock::now() < deadline;) {
+        auto query = request(directory, id, id, Kind::StatusQuery);
+        attached = attached_status(receive(query, Kind::Status), id);
+    }
+    check(attached && ::kill(cli_process.child.pid, SIGINT) == 0, "interrupt the owned attached CLI");
+    check(cli_process.wait() == 0 && detached.child->wait() == 0,
+          "Ctrl+C should request STOP and wait for its typed cleanup outcome");
+}
+
+void filesystem_fences() {
+    Scratch scratch;
+    fs::create_symlink(scratch.dir, scratch.dir / "xgshell");
+    Directory directory;
+    check(!directory.open(true), "reject symlink at directory boundary");
+    fs::remove(scratch.dir / "xgshell");
+    check(directory.open(true), "open owner-only directory");
+    const auto id = *make_id();
+    const auto target = scratch.dir / "xgshell" / id_text(id);
+    std::ofstream(target) << "keep";
+    check(!directory.listen(id) && fs::is_regular_file(target), "publication cannot overwrite existing path");
+    fs::remove(target);
+    auto listener = directory.listen(id);
+    check(static_cast<bool>(listener), "publish checked socket");
+    struct stat info{};
+    check(::lstat(target.c_str(), &info) == 0 && S_ISSOCK(info.st_mode) && (info.st_mode & 0777) == 0600,
+          "socket mode is 0600");
+    check(::chmod(target.c_str(), 0666) == 0 && !directory.connect(id, Clock::now() + 1s),
+          "client refuses an overly broad socket");
+    fs::remove(target);
+    std::ofstream(target) << "replacement";
+    check(!directory.remove() && fs::is_regular_file(target), "cleanup must preserve replaced socket path");
+}
+
+void frame_bounds() {
+    int pair[2];
+    check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "IPC framing socket pair");
+    Fd sender(pair[0]);
+    Connection receiver(Fd(pair[1]), false);
+    const auto id = *make_id();
+    auto valid = encode({Kind::Attach, id_body(id)});
+    check(valid.size() == 32 && valid.substr(0, 8) == std::string("XGIP\0\1\0\1", 8), "XGIP v1 envelope");
+    for (const char ch : valid) {
+        check(::send(sender.get(), &ch, 1, MSG_NOSIGNAL) == 1, "write split fixture octet");
+    }
+    const auto parsed = receive(receiver, Kind::Attach);
+    check(matches_id(parsed.body, id), "fragmented identity remains exact");
+    valid[14] = '\x40';
+    check(::send(sender.get(), valid.data(), 16, MSG_NOSIGNAL) == 16, "send oversized header without body");
+    Message rejected{};
+    check(receiver.receive(rejected) == Progress::Invalid, "reject oversized IPC body at its header");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc == 3 && std::string_view(argv[1]) == "--fixture") return fixture(argv[2]);
+        if (argc == 3 && std::string_view(argv[1]) == "--production-worker") return worker_main(3, argv[2]);
+        check(argc == 2, "client program required");
+        frame_bounds();
+        filesystem_fences();
+        detach_and_attach(argv[0]);
+        launcher_loss_and_attach_loss(argv[0]);
+        startup_failure_and_cli(argv[0], argv[1]);
+        actual_cli_interrupt(argv[0], argv[1]);
+        actual_worker_refusal(argv[0]);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

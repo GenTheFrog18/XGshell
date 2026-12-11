@@ -147,3 +147,28 @@ Run `ctest --output-on-failure -R session_controller` from the build directory
 for controller checks. With `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON`, the suite also
 launches disposable displays and exercises cancellation, silent peers and a
 full write socket.
+
+## Local launcher and attachment
+
+Builds now include the `xgshell` client. Use `xgshell --help` for launch syntax.
+The launcher starts an independent worker and passes the SSH destination and
+literal arguments over a private inherited socket. The worker owns SSH and
+publishes a session socket only after local presentation accepts its first
+qualifying image. The presentation integration is pending, so the current
+client can exercise startup and report failure but cannot complete a graphical
+launch. Interactive authentication from the worker remains pending. Use an
+already enrolled host key and configured key or authentication agent for
+transport tests. The `--debug` flag can display bounded SSH diagnostics.
+
+After a successful detached launch, `xgshell status SESSION_ID` reads status
+without taking control. `xgshell attach SESSION_ID` takes the single terminal
+attachment. Ctrl+C or loss of that terminal stops the session. The worker checks
+the peer UID as well as the socket's ownership and mode. Sockets live under
+an owner-only `xgshell` directory inside `XDG_RUNTIME_DIR`, or under
+`/tmp/xgshell-UID` if the variable is unset. Failed or stale lookups never
+replace or delete an existing path.
+
+Run `ctest --output-on-failure -R local_ipc_worker` from the build directory to
+exercise ownership, startup publication, terminal attachment and cleanup.
+Positive detach tests use a synthetic presentation event provided only by
+the test executable.

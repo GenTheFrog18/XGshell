@@ -340,6 +340,7 @@ bool SessionController::request_stop(unsigned reason, Deadline now) {
         fail(SessionFailure::Local, true, now);
         return false;
     }
+    stop_request_ = launch_->request + 1;
     arm_stop(now);
     return true;
 }

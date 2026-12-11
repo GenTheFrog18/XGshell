@@ -56,6 +56,16 @@ add_executable(xgshell-server src/server_main.cpp)
 target_link_libraries(xgshell-server PRIVATE xgshell_s02 xgshell_ssh xgshell_remote_session)
 target_compile_options(xgshell-server PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(xgshell_local src/s01/local_ipc.cpp src/s01/local_worker.cpp)
+target_include_directories(xgshell_local PRIVATE src)
+target_link_libraries(xgshell_local PUBLIC xgshell_ssh PRIVATE Threads::Threads)
+target_compile_options(xgshell_local PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(xgshell src/client_main.cpp)
+target_include_directories(xgshell PRIVATE src)
+target_link_libraries(xgshell PRIVATE xgshell_local xgshell_process)
+target_compile_options(xgshell PRIVATE -Wall -Wextra -Wpedantic)
+
 option(XGSHELL_BUILD_DIAGNOSTICS "Build standalone X11 diagnostic tools" ON)
 if(XGSHELL_BUILD_DIAGNOSTICS)
     add_executable(xgshell-s02-observer src/main.cpp)
@@ -95,6 +105,13 @@ if(BUILD_TESTING)
     add_test(NAME session_stalled_display COMMAND xgshell-session-controller-test
              --live "$<TARGET_FILE:xgshell-server>" stall)
     set_tests_properties(session_controller session_stalled_display PROPERTIES TIMEOUT 20)
+
+    add_executable(xgshell-local-ipc-test tests/local_ipc_test.cpp)
+    target_include_directories(xgshell-local-ipc-test PRIVATE src)
+    target_link_libraries(xgshell-local-ipc-test PRIVATE xgshell_local xgshell_process)
+    target_compile_options(xgshell-local-ipc-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME local_ipc_worker COMMAND xgshell-local-ipc-test "$<TARGET_FILE:xgshell>")
+    set_tests_properties(local_ipc_worker PROPERTIES TIMEOUT 25)
 
     add_executable(xgshell-window-registry-test tests/window_registry_test.cpp)
     target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02)

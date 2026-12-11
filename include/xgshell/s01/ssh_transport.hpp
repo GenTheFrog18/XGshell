@@ -9,7 +9,9 @@ namespace xgshell::s01 {
 
 using Deadline = std::chrono::steady_clock::time_point;
 
-enum class SshStatus { Ok, WouldBlock, Destination, Configuration, Trust, Route, Spawn, Io, Timeout, Eof, Cleanup };
+enum class SshStatus {
+    Ok, WouldBlock, Destination, Configuration, Trust, Route, Spawn, Io, Timeout, Eof, Cleanup, Canceled,
+};
 
 struct SshResult {
     SshStatus status = SshStatus::Ok;
@@ -22,7 +24,8 @@ struct SshResult {
 class SshChannel {
 public:
     static std::unique_ptr<SshChannel> open(std::string_view destination, Deadline deadline,
-                                           SshResult& result, const std::string& config = {});
+                                           SshResult& result, const std::string& config = {},
+                                           const std::function<bool()>& canceled = {});
     ~SshChannel();
 
     SshResult read(std::string& bytes, Deadline deadline);
@@ -47,6 +50,8 @@ struct PeerError {
     std::uint16_t stage;
     std::uint16_t code;
 };
+
+bool valid_ssh_destination(std::string_view destination);
 
 struct BootstrapResult {
     SshResult stream;
