@@ -1,4 +1,5 @@
 #include "xgshell/s01/session_supervisor.hpp"
+#include "xgshell/s01/ssh_transport.hpp"
 #include "xgshell/s02/x11_window_observer.hpp"
 
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <chrono>
 #include <sys/stat.h>
@@ -99,6 +101,7 @@ const char* process_kind_name(xgshell::s01::ProcessKind kind) {
     case xgshell::s01::ProcessKind::ApplicationGroup: return "application-group";
     case xgshell::s01::ProcessKind::WindowManager: return "openbox";
     case xgshell::s01::ProcessKind::Xvfb: return "xvfb";
+    case xgshell::s01::ProcessKind::Ssh: return "ssh";
     }
     return "unknown";
 }
@@ -148,6 +151,9 @@ int finish(xgshell::s01::SessionSupervisor* supervisor, bool keep_runtime,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--stdio-v1") {
+        return xgshell::s01::run_stdio_bootstrap();
+    }
     Options options;
     if (!parse(argc, argv, &options)) {
         usage();

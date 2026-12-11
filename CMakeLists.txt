@@ -16,8 +16,21 @@ target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_compile_features(xgshell_protocol PUBLIC cxx_std_17)
 target_compile_options(xgshell_protocol PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(xgshell_s02
+add_library(xgshell_process
     src/s01/child_process.cpp
+)
+target_include_directories(xgshell_process PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(xgshell_process PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(xgshell_ssh
+    src/s01/bootstrap.cpp
+    src/s01/ssh_transport.cpp
+)
+target_include_directories(xgshell_ssh PRIVATE src)
+target_link_libraries(xgshell_ssh PUBLIC xgshell_protocol PRIVATE xgshell_process)
+target_compile_options(xgshell_ssh PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(xgshell_s02
     src/s01/session_runtime.cpp
     src/s01/session_supervisor.cpp
     src/s02/window_registry.cpp
@@ -29,12 +42,12 @@ target_include_directories(xgshell_s02
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_link_libraries(xgshell_s02 PUBLIC X11::X11)
+target_link_libraries(xgshell_s02 PUBLIC X11::X11 PRIVATE xgshell_process)
 target_compile_features(xgshell_s02 PUBLIC cxx_std_17)
 target_compile_options(xgshell_s02 PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(xgshell-server src/server_main.cpp)
-target_link_libraries(xgshell-server PRIVATE xgshell_s02)
+target_link_libraries(xgshell-server PRIVATE xgshell_s02 xgshell_ssh)
 target_compile_options(xgshell-server PRIVATE -Wall -Wextra -Wpedantic)
 
 option(XGSHELL_BUILD_DIAGNOSTICS "Build standalone X11 diagnostic tools" ON)
@@ -59,6 +72,13 @@ if(BUILD_TESTING)
     target_compile_options(xgshell-transfer-test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME protocol_transfer_v1 COMMAND xgshell-transfer-test)
     set_tests_properties(protocol_transfer_v1 PROPERTIES TIMEOUT 30)
+
+    add_executable(xgshell-ssh-test tests/ssh_test.cpp)
+    target_include_directories(xgshell-ssh-test PRIVATE src)
+    target_link_libraries(xgshell-ssh-test PRIVATE xgshell_ssh xgshell_process)
+    target_compile_options(xgshell-ssh-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME ssh_bootstrap COMMAND xgshell-ssh-test "$<TARGET_FILE:xgshell-server>")
+    set_tests_properties(ssh_bootstrap PROPERTIES TIMEOUT 20)
 
     add_executable(xgshell-window-registry-test tests/window_registry_test.cpp)
     target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02)

@@ -244,7 +244,9 @@ WireError SessionCodec::chunk_written() {
 
 WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::string& frame,
                              const std::function<WireError()>& commit) {
-    if (eof_ || !selected_frame_.empty()) return WireError::InvalidState;
+    // A broken read half does not necessarily close the write half. Allow one
+    // best-effort fatal report while the session is still able to send it.
+    if ((eof_ && opcode != Opcode::Error) || !selected_frame_.empty()) return WireError::InvalidState;
     if (reader_.error() != WireError::None && opcode != Opcode::Error) return reader_.error();
     if (const auto error = allow(opcode, local_); error != WireError::None) return error;
     const bool negotiated = phase_ == SessionPhase::Negotiated || phase_ == SessionPhase::Launching ||
@@ -258,6 +260,7 @@ WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::strin
     if (commit) {
         if (const auto error = commit(); error != WireError::None) return error;
     }
+    if (eof_) phase_ = SessionPhase::Ended;
     frame = std::move(made);
     return WireError::None;
 }

@@ -107,3 +107,22 @@ surface charged until it is released.
 Run `ctest --output-on-failure -R protocol_transfer_v1` from the build directory
 to exercise these contracts through two codecs in memory. The foundation
 executables still use the diagnostic X11 entry points.
+
+## OpenSSH bootstrap
+
+The adapter in `src/s01/ssh_transport.cpp` supervises the installed OpenSSH
+client. It checks the effective configuration for a direct, non-PTY connection
+with strict verification against local known-hosts files. Routing, identity,
+port and authentication settings come from trusted OpenSSH configuration.
+Verify the host key or CA before enrolling it. Proxy routes and external host
+verification commands need separate verification before they can be enabled.
+
+The only remote command is `/usr/libexec/xgshell-server --stdio-v1`. Application
+arguments travel in a binary LAUNCH frame after negotiation. `src/s01/bootstrap.cpp`
+hands the validated request to the remote bootstrap boundary. That entry point
+returns a typed failure until the session controller is wired in. An SSH exit
+status alone cannot report successful application startup.
+
+Run `ctest --output-on-failure -R ssh_bootstrap` from the build directory for
+effective-configuration and local stdio regressions. The test uses installed
+OpenSSH and temporary fixture configuration.

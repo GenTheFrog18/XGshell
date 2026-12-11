@@ -6,10 +6,18 @@
 
 namespace xgshell::s01 {
 
+struct ChildStreams {
+    int input;
+    int output;
+    int diagnostics;
+    bool inherit_terminal = false;
+};
+
 bool enable_child_reaping(std::string* error);
 bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
                  const std::vector<std::pair<std::string, std::string>>& environment,
-                 int log_fd, int display_fd, std::string* error);
+                 int log_fd, int display_fd, std::string* error,
+                 const ChildStreams* streams = nullptr);
 
 // Observe exit without releasing the child's PID. The supervisor is its sole reaper.
 bool child_exit(const OwnedProcess& child, std::optional<int>& status, std::string* error);

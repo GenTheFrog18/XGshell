@@ -122,7 +122,7 @@ bool enable_child_reaping(std::string* error) {
 
 bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
                  const std::vector<std::pair<std::string, std::string>>& environment,
-                 int log_fd, int display_fd, std::string* error) {
+                 int log_fd, int display_fd, std::string* error, const ChildStreams* streams) {
     if (argv.empty() || argv.front().empty()) return fail(error, "empty child command", EINVAL);
     SpawnActions actions;
     SpawnAttributes attributes;
@@ -136,13 +136,18 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
     ::sigfillset(&defaults);
     int result = posix_spawnattr_setsigmask(&attr, &mask);
     if (result == 0) result = posix_spawnattr_setsigdefault(&attr, &defaults);
+    const bool private_session = !streams || !streams->inherit_terminal;
     if (result == 0) result = posix_spawnattr_setflags(
-        &attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-    if (result == 0) result = posix_spawn_file_actions_addopen(&file, 0, "/dev/null", O_RDONLY, 0);
-    if (result == 0) result = log_fd < 0
+        &attr, (private_session ? POSIX_SPAWN_SETSID : 0) | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+    if (result == 0) result = streams
+        ? posix_spawn_file_actions_adddup2(&file, streams->input, 0)
+        : posix_spawn_file_actions_addopen(&file, 0, "/dev/null", O_RDONLY, 0);
+    if (result == 0) result = streams
+        ? posix_spawn_file_actions_adddup2(&file, streams->output, 1)
+        : log_fd < 0
         ? posix_spawn_file_actions_addopen(&file, 1, "/dev/null", O_WRONLY, 0)
         : posix_spawn_file_actions_adddup2(&file, log_fd, 1);
-    if (result == 0) result = posix_spawn_file_actions_adddup2(&file, 1, 2);
+    if (result == 0) result = posix_spawn_file_actions_adddup2(&file, streams ? streams->diagnostics : 1, 2);
     if (result == 0 && display_fd >= 0) {
         result = posix_spawn_file_actions_adddup2(&file, display_fd, 3);
     }
@@ -169,7 +174,8 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
     result = posix_spawnp(&pid, args_ptr.front(), &file, &attr, args_ptr.data(), env_ptr.data());
     if (result != 0) return fail(error, "launch " + child.label, result);
     child.pid = pid;
-    child.pgid = pid;
+    child.pgid = private_session ? pid : -1;
+    child.private_group = streams && private_session;
     child.start_time_ticks = proc_stat("/proc/" + std::to_string(pid)).start;
     return true;
 }
@@ -190,8 +196,9 @@ std::optional<StopIssue> stop_child(OwnedProcess& child, unsigned term_ms, unsig
     const auto issue = [&child](StopFailure reason, const std::string& message) {
         return StopIssue{child.kind, reason, child.label + ": " + message};
     };
-    const bool group = child.kind == ProcessKind::ApplicationGroup;
-    if (child.pid <= 0 || child.pgid != child.pid) {
+    const bool group = child.kind == ProcessKind::ApplicationGroup || child.private_group;
+    const bool foreground_ssh = child.kind == ProcessKind::Ssh && !group && child.pgid == -1;
+    if (child.pid <= 0 || (!foreground_ssh && child.pgid != child.pid)) {
         return issue(StopFailure::OwnershipLost, "invalid child identity");
     }
     if (!child.reaped) {

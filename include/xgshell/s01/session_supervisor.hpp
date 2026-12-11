@@ -16,6 +16,7 @@ enum class ProcessKind {
     ApplicationGroup,
     WindowManager,
     Xvfb,
+    Ssh,
 };
 
 struct OwnedProcess {
@@ -26,6 +27,7 @@ struct OwnedProcess {
     std::string label;
     bool reaped = false;
     bool cleanup_complete = false;
+    bool private_group = false;
 };
 
 struct SessionResources {
