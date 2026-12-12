@@ -59,7 +59,8 @@ public:
     bool media_control(const protocol::MediaControl& control, Deadline now);
     bool select_media(std::uint64_t id, Deadline now);
     void media_failure(std::uint16_t code, Deadline now);
-    bool request_window_close(std::uint64_t id, std::uint64_t epoch);
+    std::uint64_t next_request() const { return last_request_ + 1; }
+    bool request(protocol::Opcode opcode, std::string_view body);
 
     unsigned stage() const { return stage_; }
     bool started() const { return first_content_; }

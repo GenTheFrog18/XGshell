@@ -121,6 +121,7 @@ private:
             result_.error_code = 7;
             return;
         }
+        auto next_outcome = Clock::now();
         stage_ = 5; // The protocol owner publishes both ordered stages.
         while (!canceled()) {
             std::optional<ApplicationExit> application;
@@ -129,25 +130,27 @@ private:
                 result_.error_code = 6;
                 return;
             }
-            if (!supervisor.application_outcome(application)) {
-                result_.error_stage = 7;
-                result_.error_code = 12;
+            if (Clock::now() >= next_outcome) {
+                // A surviving child can require a process-group scan. Keep it
+                // independent of the higher-frequency media polling interval.
+                next_outcome = Clock::now() + 100ms;
+                if (!supervisor.application_outcome(application)) {
+                    result_.error_stage = 7;
+                    result_.error_code = 12;
+                    return;
+                }
+            }
+            if (graphics_ && !capture_.step()) {
+                result_.error_stage = 5;
+                result_.error_code = capture_.error_code();
                 return;
             }
-            if (application) {
+            if (application && (!graphics_ || !capture_.managed())) {
                 result_.exit = {RemoteExitKind::Normal,
                                 application->signaled ? -application->status : application->status, true};
                 return;
             }
-            if (graphics_ && !capture_.step()) {
-                if (capture_.retired()) result_.exit = {RemoteExitKind::Stopped, 0, true};
-                else {
-                    result_.error_stage = 5;
-                    result_.error_code = 13;
-                }
-                return;
-            }
-            std::this_thread::sleep_for(20ms);
+            std::this_thread::sleep_for(5ms);
         }
     }
 
@@ -192,109 +195,46 @@ private:
 
 class VisibleSlice {
 public:
-    protocol::WireError receive(RuntimeOwner& runtime, SessionController& peer, protocol::Opcode opcode,
-                                 std::string_view bytes, Deadline now) {
+    protocol::WireError receive(RuntimeOwner& runtime, protocol::Opcode opcode,
+                                 std::string_view bytes) {
         using namespace protocol;
-        if (opcode == Opcode::ResyncRequired) {
-            Reader fields(bytes);
-            const auto id = fields.u64(), epoch = fields.u64(), generation = fields.u64();
-            if (id != source_ || epoch != epoch_ || generation > generation_) return WireError::InvalidState;
-            if (generation == generation_ && accepted_ && !peer.stopping() && !needs_full_) {
-                needs_full_ = true;
-                if (awaiting_update_) {
-                    runtime.capture().request_update(true);
-                    recovery_due_ = now + recovery_budget;
-                }
-            }
-            return WireError::None;
-        }
         if (opcode == Opcode::Settled || opcode == Opcode::Reject) {
             Reader fields(bytes);
             if (fields.u64() != transfer_ || !deadline_) return WireError::None;
-            bool accepted = false;
-            if (opcode == Opcode::Settled) {
-                fields.u32();
-                accepted = fields.u8() == static_cast<unsigned>(MediaOutcome::Accepted);
-            }
-            if (accepted && sequence_) recovery_attempts_ = 0;
-            accepted_ = accepted_ || accepted;
-            needs_full_ = !accepted;
+            if (opcode == Opcode::Settled) fields.u32();
+            const bool accepted = opcode == Opcode::Settled && fields.u8() == static_cast<unsigned>(MediaOutcome::Accepted);
             deadline_.reset();
-            return WireError::None;
+            const char result = accepted ? 1 : 0;
+            if (!runtime.capture().command(Opcode::Settled, {&result, 1})) return WireError::TransferResource;
+        } else if (opcode == Opcode::WindowRequest || opcode == Opcode::RefreshRequest ||
+                   opcode == Opcode::ResyncRequired || opcode == Opcode::Input) {
+            if (!runtime.capture().command(opcode, bytes)) return WireError::TransferResource;
         }
-        if (opcode != Opcode::WindowRequest) return WireError::None;
-        Reader reader(bytes);
-        const auto request = reader.u64(), id = reader.u64(), epoch = reader.u64();
-        const auto action = reader.u8();
-        const bool valid = action == 1 && accepted_ &&
-            !peer.stopping() && !runtime.capture().retired() && id == source_ && epoch == epoch_ && can_close_;
-        if (valid) runtime.capture().request_close();
-        std::string reply;
-        append(reply, request);
-        append(reply, static_cast<std::uint8_t>(valid ? 2 : 3));
-        append(reply, static_cast<std::uint16_t>(valid ? 0 : 4));
-        return peer.publish(Opcode::RequestState, reply, now) ? WireError::None : WireError::InvalidState;
+        return WireError::None;
     }
+
     void advance(RuntimeOwner& runtime, SessionController& peer, Deadline now) {
         using namespace protocol;
         if (!peer.transfers() || peer.stage() < 5 || peer.ended()) return;
-        const bool lost = runtime.capture().retired() || runtime.result();
-        if (!deadline_ && !peer.stopping() && !lost) {
+        if (!peer.stopping() && !runtime.result() && peer.outgoing().empty()) {
             auto window = runtime.capture().take();
-            if (window) {
-                awaiting_update_ = false;
-                if (!source_) {
-                    if (!peer.publish(Opcode::WindowCreate, window_created(*window), now) ||
-                        !peer.publish(Opcode::WindowGeometry, window_geometry(*window), now) ||
-                        !peer.publish(Opcode::ManagedCount, window_count(*window), now)) return;
-                    source_ = window->id;
-                    epoch_ = window->epoch;
-                    can_close_ = window->can_close;
+            if (window && window->event != Opcode::Offer) {
+                if (window->event == Opcode::WindowDestroy || window->event == Opcode::SourceInvalidate) {
+                    Reader fields(window->payload);
+                    fields.u64();
+                    if (fields.u64() == source_) fenced_ = true;
                 }
-                if (needs_full_ && window->region) {
-                    if (!recovery_due_) {
-                        runtime.capture().request_update(true);
-                        recovery_due_ = now + recovery_budget;
-                    }
-                    awaiting_update_ = true;
-                    return;
-                }
-                if (window->region) {
-                    ++sequence_;
-                } else {
-                    sequence_ = 0;
-                    ++generation_;
-                    // Bound consecutive repairs of an unstable baseline.
-                    if (generation_ > 1 && ++recovery_attempts_ > 2) {
-                        peer.media_failure(13, now);
-                        return;
-                    }
-                }
-                const auto descriptor = raw_offer(*window, ++transfer_, generation_, sequence_);
+                if (!peer.publish(window->event, window->payload, now)) return;
+            } else if (window) {
+                source_ = window->cursor ? 0 : window->id;
+                fenced_ = false;
+                const auto descriptor = raw_offer(*window, ++transfer_, window->generation, window->sequence);
                 if (!peer.offer(descriptor, std::move(window->charge), std::move(window->pixels), now)) return;
                 deadline_.emplace(now);
-                if (!window->region) recovery_due_.reset();
-            } else if (accepted_ && !awaiting_update_) {
-                runtime.capture().request_update(needs_full_);
-                awaiting_update_ = true;
-                if (needs_full_) recovery_due_ = now + recovery_budget;
             }
         }
-        if (recovery_due_ && now >= *recovery_due_ && !lost && !peer.stopping()) {
-            peer.media_failure(9, now);
-            return;
-        }
-        if (source_ && lost && !fenced_ && !peer.stopping()) {
-            std::string body;
-            append(body, std::uint64_t{4});
-            append(body, source_);
-            append(body, epoch_);
-            append(body, epoch_ + 1);
-            append(body, std::uint16_t{1});
-            if (!peer.publish(Opcode::SourceInvalidate, body, now)) return;
-            fenced_ = true;
-        }
         if (!deadline_) return;
+        const bool lost = fenced_ || runtime.result();
         auto progress = peer.transfers()->progress(transfer_);
         if (!progress) return;
         const auto deadline = deadline_->observe(*progress, now);
@@ -315,18 +255,9 @@ public:
         }
     }
 private:
-    // The local bridge drains in bounded turns. Allow time for a full image
-    // to cross it before starting the independent wire transfer deadline.
-    static constexpr auto recovery_budget = 30s;
     std::optional<TransferDeadline> deadline_;
-    std::optional<Deadline> recovery_due_;
-    std::uint64_t source_ = 0, epoch_ = 0;
-    std::uint64_t transfer_ = 0, generation_ = 0, sequence_ = 0;
-    unsigned recovery_attempts_ = 0;
-    bool awaiting_update_ = false, needs_full_ = false;
+    std::uint64_t source_ = 0, transfer_ = 0;
     bool fenced_ = false;
-    bool can_close_ = false;
-    bool accepted_ = false;
 };
 
 void publish_progress(RuntimeOwner& runtime, SessionController& peer, Deadline now) {
@@ -354,7 +285,7 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
     if (graphics) {
         protocol::FrameSink sink;
         sink.frame = [&](const protocol::Header& header, std::string_view body) {
-            return slice.receive(runtime, peer, header.opcode, body, Clock::now());
+            return slice.receive(runtime, header.opcode, body);
         };
         peer.enable_media(pool, std::move(sink));
     }

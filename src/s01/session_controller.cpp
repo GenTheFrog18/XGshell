@@ -218,6 +218,8 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
         reader.u64();
         count_windows(reader.u32(), now);
         break;
+    case Opcode::Input:
+    case Opcode::RefreshRequest:
     case Opcode::WindowRequest: {
         const auto request = reader.u64();
         if (!media_sink_.frame || request <= last_request_) return WireError::InvalidState;
@@ -227,11 +229,7 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
     case Opcode::ResyncRequired:
         if (!media_sink_.frame) return WireError::InvalidState;
         break;
-    case Opcode::Input:
-    case Opcode::RefreshRequest:
-        // No target handler exists until the graphical milestones. In
-        // particular, an incoming request cannot stand in for first content.
-        return WireError::InvalidState;
+
     default:
         break;
     }
@@ -362,17 +360,14 @@ void SessionController::media_failure(std::uint16_t code, Deadline now) {
     ended_ = true;
 }
 
-bool SessionController::request_window_close(std::uint64_t id, std::uint64_t epoch) {
-    if (role_ != Role::Client || !started() || stopping() || ended() ||
-        last_request_ == std::numeric_limits<std::uint64_t>::max()) return false;
-    std::string payload;
-    append(payload, last_request_ + 1);
-    append(payload, id);
-    append(payload, epoch);
-    append(payload, std::uint8_t{1});
-    append(payload, std::uint32_t{0});
-    append(payload, std::uint32_t{0});
-    if (!send(Opcode::WindowRequest, payload)) return false;
+bool SessionController::request(protocol::Opcode opcode, std::string_view body) {
+    if (role_ != Role::Client || (opcode != Opcode::WindowRequest && opcode != Opcode::Input &&
+        opcode != Opcode::RefreshRequest)) return false;
+    if (!started() || stopping() || ended_ || last_request_ == std::numeric_limits<std::uint64_t>::max()) return false;
+    std::string bytes;
+    append(bytes, last_request_ + 1);
+    bytes.append(body);
+    if (!send(opcode, bytes)) return false;
     ++last_request_;
     return true;
 }

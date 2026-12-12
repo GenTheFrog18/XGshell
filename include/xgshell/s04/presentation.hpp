@@ -28,6 +28,23 @@ struct Surface {
     Lifetime owner = 0;
     bool counted = false;
     std::string title;
+    std::uint64_t context = 0;
+    int x = 0, y = 0;
+    bool modal = false;
+    bool active = true;
+};
+
+enum class ActionKind {
+    KeyDown = 1, Repeat, KeyUp, Motion, ButtonDown, ButtonUp, Scroll, ReleaseAll,
+    Activate, Resize, Refresh, Close, Minimize, Restore
+};
+
+struct Action {
+    Lifetime id;
+    std::uint64_t epoch, context;
+    ActionKind kind;
+    unsigned code = 0, symbol = 0, mods = 0, space = 0;
+    int x = 0, y = 0, dx = 0, dy = 0;
 };
 
 struct FullFrame {
@@ -87,6 +104,12 @@ public:
     PresentStatus withdraw(Lifetime id, std::uint64_t epoch);
     PresentStatus destroy(Lifetime id);
     PresentStatus expect_refresh(Lifetime id, std::uint64_t epoch, std::uint64_t request);
+    bool prepare_cursor(std::uint64_t shape, unsigned width, unsigned height, unsigned x, unsigned y,
+                        std::string_view bytes, protocol::Reservation charge);
+    void show_cursor(std::uint64_t shape, bool visible);
+    void on_action(std::function<void(Action)> send);
+    void update_surface(const Surface& surface);
+    void refresh_result(Lifetime id, bool accepted);
     void on_close(std::function<void(Lifetime, std::uint64_t)> request);
 
     PreparedFull prepare(const FullFrame& frame);

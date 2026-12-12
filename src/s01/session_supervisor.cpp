@@ -185,7 +185,13 @@ bool SessionSupervisor::application_exit(std::optional<int>& status, std::string
 
 bool SessionSupervisor::application_outcome(std::optional<ApplicationExit>& status, std::string* error) const {
     const auto* app = find_process(ProcessKind::ApplicationGroup);
-    return app && child_outcome(*app, status, error);
+    if (!app || !child_outcome(*app, status, error)) return false;
+    if (!status) return true;
+    // A launcher may have handed off to a child that has yet to map a window.
+    const auto empty = application_group_empty(*app);
+    if (!empty) return false;
+    if (!*empty) status.reset();
+    return true;
 }
 
 OwnedProcess* SessionSupervisor::find_process(ProcessKind kind) {

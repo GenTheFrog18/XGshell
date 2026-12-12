@@ -2,16 +2,19 @@
 
 XGshell is a Linux application for running individual X11 programs on a remote
 Linux host over SSH and displaying each program in windows on the local desktop.
-The current foundation covers private X11 session startup, process supervision
-and window tracking. SSH transport, pixel capture and local presentation are
-planned stages.
+The development build uses OpenSSH, a private Xvfb display with Openbox,
+raw full images and changed regions, and native Qt windows. Integrated
+acceptance, performance qualification and deployment testing remain open.
 
 ## Build and test
 
 The foundation needs Linux with glibc 2.34 or newer, a C++17 compiler,
 CMake 3.16 or newer, a build generator and the Xlib development headers.
 On Debian, the build dependencies are
-`build-essential`, `cmake` and `libx11-dev`.
+`build-essential`, `cmake`, `qt6-base-dev`, `libx11-dev`, `libxcomposite-dev`,
+`libxdamage-dev`, `libxfixes-dev`, `libxrender-dev`, `libxext-dev` and
+`libxtst-dev`. Live checks require Xvfb, Openbox and the Qt xcb plugin.
+The optional GTK menu fixture uses Python 3 with PyGObject and GTK 3.
 
 From the parent directory of the checkout:
 
@@ -25,7 +28,7 @@ cmake --build work/build/xgshell-debug --parallel 2
 )
 ```
 
-The test runs without an X11 display. It checks that a surviving dialog keeps its
+The registry test runs without an X11 display. It checks that a surviving dialog keeps its
 identity and managed status after its owner is destroyed. It also checks that
 reusing the owner's numeric X11 ID cannot attach the dialog to the replacement
 window through an unchanged hint. To rerun this test, add
@@ -140,8 +143,10 @@ peer is unresponsive. The installed SSH client's keepalives run independently.
 The client controller checks separate bootstrap, display preparation, and
 first-content milestones. Only the local presentation owner can report the
 first accepted image. The controller also tracks local SSH child cleanup
-separately from the remote cleanup outcome in EXIT. The GUI presentation and
-local IPC worker are later integration steps.
+separately from the remote cleanup outcome in EXIT. A zero managed-window count after startup starts the three-second grace
+timer. A returning window cancels it. A minimized window still counts.
+The supervisor checks the owned process group when its leader exits, so a
+launcher can hand off to a child before the first window appears.
 
 Run `ctest --output-on-failure -R session_controller` from the build directory
 for controller checks. With `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON`, the suite also
@@ -155,10 +160,8 @@ The launcher starts an independent worker and passes the SSH destination and
 literal arguments over a private inherited socket. The worker owns SSH and
 publishes a session socket only after local presentation accepts its first
 qualifying image. The client requires a local X11 display and the Qt `xcb`
-platform plugin. The graphical path presents one remote window, then sends
-changed regions as the application redraws. A lost update dependency triggers
-a new full capture on the remote display. Resize synchronization, manual
-refresh, multiple windows, and remote input remain pending. Interactive
+platform plugin. The graphical path presents managed windows, dialogs and typed popups.
+A lost update dependency triggers a new full capture on the remote display. Interactive
 authentication from the worker remains pending. Use an
 already enrolled host key and configured key or authentication agent for
 transport tests. The `--debug` flag can display bounded SSH diagnostics.
@@ -218,3 +221,37 @@ application when it supports `WM_DELETE_WINDOW`.
 Run `ctest --output-on-failure -R '^presentation_'` for presentation tests.
 Enable `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON` to include the real `xcb` test
 on a disposable Xvfb/Openbox display.
+
+
+## Following an interaction
+
+Press **Ctrl+Alt+M** in a managed window for the XGshell menu. Choose
+**Refresh Image from Remote** or press **Ctrl+Shift+F5**. The title reports
+progress. A successful refresh requires a new capture for that window and a
+matching request ID at the GUI commit. Resizing requests a new client size
+after a short pause. The window manager decides the actual size. Each change
+of geometry invalidates old image permits before the next full image.
+
+1. In `src/s04/presentation.cpp`, `SurfaceWidget` maps pointer coordinates
+   through the displayed image rectangle. Events outside the image are
+   ignored except for ongoing drags and releases.
+2. In `src/s01/graphical_worker.cpp`, `send_action` assigns request IDs.
+   A release names the original press. Only consecutive unsent motion in
+   the same context can be combined. Focus loss requests release of all
+   held input.
+3. In `src/s01/capture_bridge.cpp`, `DisplaySession` checks the window
+   lifetime, geometry version and event context. `DisplayInput` checks
+   focus ancestry or the topmost pointer target on the private display,
+   then injects through XTest. It retains the actual remote key or button
+   until release, even if the original target becomes stale.
+4. The display helper sends lifecycle events and images through a local
+   packet socket to the server. The client applies full images, regions
+   and XFixes cursor shapes on the GUI thread. A popup is a separate
+   transient window and may extend beyond its owner.
+
+For a missed click, inspect the viewport, the target lifetime and the
+`InputResult` in that order. For a stale image, compare the geometry
+epoch and image generation at capture and commit. Avoid logging typed
+characters or private application pixels. Keyboard coverage currently
+uses matching X11 layouts. Nonmatching layouts, complex input methods,
+ambiguous popup ownership and desktop scaling require further testing.

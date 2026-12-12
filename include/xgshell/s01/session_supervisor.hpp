@@ -71,6 +71,7 @@ public:
 
     // Preserve the group leader's PID until stop_ordered finishes signaling.
     bool application_exit(std::optional<int>& status, std::string* error = nullptr) const;
+    // Report the leader status once the whole owned application group has exited.
     bool application_outcome(std::optional<ApplicationExit>& status, std::string* error = nullptr) const;
 
     // Start only the session-owned infrastructure. These methods never use a

@@ -96,7 +96,8 @@ WireError SessionCodec::allow(Opcode opcode, Role sender) const {
         if (local_ == Role::Client && sender == Role::Server && transfers_ &&
             (opcode == Opcode::Offer || opcode == Opcode::Stage || opcode == Opcode::WindowCreate ||
              opcode == Opcode::WindowGeometry || opcode == Opcode::WindowDestroy ||
-             opcode == Opcode::SourceInvalidate || opcode == Opcode::ManagedCount || opcode == Opcode::RequestState)) {
+             opcode == Opcode::SourceInvalidate || opcode == Opcode::ManagedCount || opcode == Opcode::WindowMeta ||
+             opcode == Opcode::InputResult || opcode == Opcode::CursorState || opcode == Opcode::RequestState)) {
             return WireError::None;
         }
         return opcode == Opcode::Exit || drain_control(opcode) ? WireError::None : invalid;

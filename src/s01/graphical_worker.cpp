@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <map>
 #include <thread>
 #include <utility>
 
@@ -23,9 +24,7 @@ using namespace std::chrono_literals;
 // at the final GUI boundary, after the copy and before widget state changes.
 enum class Gate { Open, Revoked, Committed };
 struct Job {
-    s04::Surface surface;
     s04::FullFrame frame;
-    Profile profile;
     std::uint64_t transfer = 0;
     std::uint32_t length = 0;
     std::atomic<Gate> gate{Gate::Open};
@@ -33,6 +32,9 @@ struct Job {
     bool inspected = false;
     bool prepared = false, accepted = false, first = false;
     std::shared_ptr<const s04::FullPermit> permit;
+    bool cursor = false;
+    unsigned hot_x = 0, hot_y = 0;
+    Reservation cursor_charge;
     Reservation loan;
     std::string bytes;
 };
@@ -47,6 +49,7 @@ public:
     ~GraphicalWorker() override {
         stop_reason_ = 2;
         io_.join();
+        gui_.reset(); // Destroy widgets while their action queue still exists.
     }
 
     WorkerState advance(Deadline) override {
@@ -57,12 +60,36 @@ public:
     }
     void service_gui() {
         std::shared_ptr<Job> job;
+        std::deque<Notice> notices;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             job = job_;
+            notices.swap(notices_);
         }
-        if (job) service_widget(*job);
-        if (const auto epoch = fence_epoch_.exchange(0); epoch && gui_ && gui_id_) gui_->withdraw(gui_id_, epoch);
+        if (!gui_ && !notices.empty()) {
+            s04::PresentStatus status{};
+            gui_ = s04::Presentation::open(identity_, profile_, pool_, status);
+            if (!gui_) {
+                stop_reason_ = 4;
+                return;
+            }
+            gui_->on_action([this](s04::Action action) { enqueue(action); });
+            gui_->on_close([this](auto id, auto epoch) { enqueue({id, epoch, 0, s04::ActionKind::Close}); });
+        }
+        for (const auto& item : notices) {
+            const auto& surface = item.surface;
+            if (item.type == Opcode::CursorState) gui_->show_cursor(surface.id, surface.counted);
+            else if (item.type == Opcode::WindowCreate) {
+                if (gui_->announce(surface) != s04::PresentStatus::Accepted) stop_reason_ = 4;
+            } else if (item.type == Opcode::WindowDestroy) gui_->destroy(surface.id);
+            else if (item.type == Opcode::SourceInvalidate) {
+                if (surface.active) gui_->update_surface(surface);
+                else gui_->withdraw(surface.id, surface.epoch);
+            }
+            else if (item.type == Opcode::WindowMeta || item.type == Opcode::WindowGeometry) gui_->update_surface(surface);
+            else if (item.type == Opcode::RequestState) gui_->refresh_result(surface.id, false);
+        }
+        if (job && gui_) service_widget(*job);
         QApplication::processEvents(QEventLoop::AllEvents, 2);
     }
     void stop(unsigned reason, Deadline) override {
@@ -77,19 +104,28 @@ public:
 
 private:
     void service_widget(Job& job) {
+        if (job.cursor) {
+            if (job.gui_done) return;
+            if (job.gate == Gate::Revoked) job.gui_done = true;
+            else if (job.ready) {
+                auto expected = Gate::Open;
+                job.accepted = job.gate.compare_exchange_strong(expected, Gate::Committed) &&
+                    gui_->prepare_cursor(job.frame.id, job.frame.width, job.frame.height, job.hot_x, job.hot_y,
+                                         job.bytes, job.cursor_charge);
+                job.gui_done = true;
+            }
+            return;
+        }
         if (!job.inspected) {
             job.inspected = true;
-            if (!gui_) {
-                s04::PresentStatus status{};
-                gui_ = s04::Presentation::open(identity_, job.profile, pool_, status);
-                if (gui_) gui_->on_close([this](auto, auto) { close_requested_ = true; });
+            s04::PreparedFull prepared{s04::PresentStatus::Stale, {}};
+            if (job.gate == Gate::Open) {
+                if (gui_->geometry(job.frame.id, job.frame.epoch, job.frame.width, job.frame.height) ==
+                    s04::PresentStatus::Accepted && (!job.frame.request ||
+                    gui_->expect_refresh(job.frame.id, job.frame.epoch, job.frame.request) == s04::PresentStatus::Accepted)) {
+                    prepared = gui_->prepare(job.frame);
+                }
             }
-            if (gui_ && !gui_id_ && gui_->announce(job.surface) == s04::PresentStatus::Accepted &&
-                gui_->geometry(job.frame.id, job.frame.epoch, job.frame.width, job.frame.height) ==
-                    s04::PresentStatus::Accepted) {
-                gui_id_ = job.frame.id;
-            }
-            auto prepared = gui_id_ ? gui_->prepare(job.frame) : s04::PreparedFull{s04::PresentStatus::Invalid, {}};
             std::lock_guard<std::mutex> lock(mutex_);
             job.permit = std::move(prepared.permit);
             job.prepared = true;
@@ -105,6 +141,7 @@ private:
             });
             job.accepted = result.status == s04::PresentStatus::Accepted;
             job.first = result.first.has_value();
+            if (job.frame.request && job.accepted) gui_->refresh_result(job.frame.id, true);
             job.gui_done = true;
         }
     }
@@ -112,7 +149,115 @@ private:
     static s04::SurfaceRole surface_role(unsigned role) {
         if (role == 1) return s04::SurfaceRole::Normal;
         if (role == 2) return s04::SurfaceRole::Dialog;
+        if (role == 6) return s04::SurfaceRole::Popup;
+        if (role == 7) return s04::SurfaceRole::Tooltip;
+        if (role == 8) return s04::SurfaceRole::Splash;
         return s04::SurfaceRole::Tool;
+    }
+
+    struct View {
+        s04::Surface surface;
+        unsigned width = 0, height = 0;
+        bool awaiting = false;
+        std::uint64_t refresh = 0;
+    };
+    struct Notice {
+        Opcode type;
+        s04::Surface surface;
+    };
+
+    WireError notice(Opcode type, const s04::Surface& surface) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (notices_.size() >= 128) return WireError::TransferResource;
+        notices_.push_back({type, surface});
+        return WireError::None;
+    }
+
+    void enqueue(s04::Action action) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Only unpublished consecutive motion may be coalesced.
+        if (!actions_.empty() && action.kind == s04::ActionKind::Motion) {
+            auto& last = actions_.back();
+            if (last.kind == action.kind && last.id == action.id && last.context == action.context) {
+                last = action;
+                return;
+            }
+        }
+        if (actions_.size() >= 128) {
+            stop_reason_ = 4;
+            return;
+        }
+        actions_.push_back(action);
+    }
+
+    void send_action(SessionController& peer, Deadline now) {
+        using Kind = s04::ActionKind;
+        if (!peer.started() || peer.stopping() || !peer.outgoing().empty()) return;
+        s04::Action action{};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (actions_.empty()) return;
+            action = actions_.front();
+            actions_.pop_front();
+        }
+        const auto view = views_.find(action.id);
+        const bool key = action.kind <= Kind::KeyUp;
+        const bool up = action.kind == Kind::KeyUp || action.kind == Kind::ButtonUp;
+        if (!up && action.kind != Kind::ReleaseAll &&
+            (view == views_.end() || view->second.surface.epoch != action.epoch)) return;
+        const auto request = peer.next_request();
+        std::string body;
+        append(body, action.id);
+        append(body, action.epoch);
+        Opcode opcode = Opcode::Input;
+        if (action.kind == Kind::Refresh) {
+            if (view->second.refresh) return;
+            view->second.refresh = request;
+            opcode = Opcode::RefreshRequest;
+        } else if (action.kind >= Kind::Activate) {
+            opcode = Opcode::WindowRequest;
+            const auto& limits = peer.selection()->effective;
+            if (action.kind == Kind::Resize && (action.x <= 0 || action.y <= 0 ||
+                static_cast<unsigned>(action.x) > limits.axis || static_cast<unsigned>(action.y) > limits.axis ||
+                static_cast<std::uint64_t>(action.x) * action.y > limits.area)) return;
+            append(body, static_cast<std::uint8_t>(action.kind == Kind::Close ? 1 : action.kind == Kind::Resize ? 2 :
+                action.kind == Kind::Minimize ? 3 : action.kind == Kind::Restore ? 4 : 5));
+            append(body, static_cast<std::uint32_t>(action.x));
+            append(body, static_cast<std::uint32_t>(action.y));
+        } else {
+            append(body, action.context);
+            append(body, static_cast<std::uint8_t>(action.kind));
+            append(body, static_cast<std::uint8_t>(action.space));
+            append(body, static_cast<std::uint16_t>(action.mods));
+            append(body, static_cast<std::uint32_t>(action.x));
+            append(body, static_cast<std::uint32_t>(action.y));
+            if (key || action.kind == Kind::ButtonDown || up) {
+                const auto device = std::make_pair(key, action.code);
+                if (up || action.kind == Kind::Repeat) {
+                    auto press = held_.find(device);
+                    if (press == held_.end()) return;
+                    append(body, press->second);
+                    if (up) held_.erase(press);
+                } else {
+                    if (!held_.emplace(device, request).second) return;
+                    append(body, request);
+                }
+                if (!key || !up) append(body, static_cast<std::uint16_t>(action.code));
+                if (key && !up) {
+                    append(body, action.symbol);
+                    append(body, std::uint32_t{1});
+                    append(body, std::uint8_t{0});
+                }
+            } else if (action.kind == Kind::Scroll) {
+                append(body, static_cast<std::uint32_t>(action.dx));
+                append(body, static_cast<std::uint32_t>(action.dy));
+            } else if (action.kind == Kind::ReleaseAll) held_.clear();
+        }
+        if (pending_.size() >= 128 || !peer.request(opcode, body)) {
+            peer.media_failure(11, now);
+            return;
+        }
+        pending_.emplace(request, action);
     }
 
     WireError window_fact(Opcode opcode, std::string_view payload) {
@@ -121,54 +266,136 @@ private:
         if (event != last_event_ + 1) return WireError::InvalidState;
         last_event_ = event;
         if (opcode == Opcode::ManagedCount) return WireError::None;
+        if (opcode == Opcode::CursorState) {
+            s04::Surface cursor;
+            cursor.id = reader.u64();
+            reader.u64();
+            cursor.counted = reader.u8();
+            return notice(opcode, cursor);
+        }
         const auto id = reader.u64(), epoch = reader.u64();
         if (opcode == Opcode::WindowCreate) {
-            if (surface_.id) return WireError::InvalidState;
+            if (views_.size() >= 32 || id <= newest_) return WireError::InvalidState;
+            newest_ = id;
+            auto& surface = views_[id].surface;
+            surface.id = id;
+            surface.epoch = epoch;
+        }
+        const auto found = views_.find(id);
+        if (found == views_.end() || epoch != found->second.surface.epoch) return WireError::InvalidState;
+        auto& view = found->second;
+        auto& surface = view.surface;
+        surface.context = event;
+        if (opcode == Opcode::WindowCreate || opcode == Opcode::WindowMeta) {
             const auto role = reader.u8(), state = reader.u8();
             const auto flags = reader.u16();
-            if (role < 1 || role > 5 || state != 1 || !(flags & 4) || !(flags & 1)) return WireError::InvalidPayload;
-            surface_ = {id, epoch, surface_role(role), reader.u64(), true, "XGshell remote window"};
-            return WireError::None;
-        }
-        if (id != surface_.id || epoch != surface_.epoch) return WireError::InvalidState;
-        if (opcode == Opcode::WindowGeometry) {
-            if (geometry_width_) return WireError::InvalidState;
-            reader.take(16);
-            geometry_width_ = reader.u32();
-            geometry_height_ = reader.u32();
-        } else {
-            const auto next = opcode == Opcode::SourceInvalidate ? reader.u64() : epoch + 1;
-            invalidated_ = true;
-            if (job_) {
-                auto expected = Gate::Open;
-                job_->gate.compare_exchange_strong(expected, Gate::Revoked);
+            surface.role = surface_role(role);
+            surface.counted = flags & 4;
+            surface.modal = flags & 2;
+            surface.owner = reader.u64();
+            // Validate remote ownership before making native transient links.
+            for (auto ancestor = surface.owner; ancestor; ) {
+                if (ancestor == id) return WireError::InvalidState;
+                const auto parent = views_.find(ancestor);
+                if (parent == views_.end()) return WireError::InvalidState;
+                ancestor = parent->second.surface.owner;
             }
-            fence_epoch_ = next;
+            reader.take(30);
+            surface.title = reader.counted();
+            surface.active = state == 1;
+            if (!surface.active) view.width = view.height = 0;
+            return notice(opcode, surface);
         }
-        return WireError::None;
+        if (opcode == Opcode::WindowGeometry) {
+            if (view.width) return WireError::InvalidState;
+            surface.x = reader.i32();
+            surface.y = reader.i32();
+            reader.take(8);
+            view.width = reader.u32();
+            view.height = reader.u32();
+            return notice(opcode, surface);
+        }
+        if (job_ && !job_->cursor && job_->frame.id == id) {
+            invalidated_ = true;
+            auto expected = Gate::Open;
+            job_->gate.compare_exchange_strong(expected, Gate::Revoked);
+        }
+        if (opcode == Opcode::SourceInvalidate) {
+            surface.epoch = reader.u64();
+            surface.active = reader.u16() == 1; // Geometry changes invalidate pixels without unmapping the widget.
+            if (surface.epoch <= epoch) return WireError::InvalidState;
+            view.width = view.height = 0;
+            view.refresh = 0;
+            view.awaiting = true;
+        }
+        const auto error = notice(opcode, surface);
+        if (opcode == Opcode::WindowDestroy) {
+            views_.erase(found);
+            for (auto& entry : views_) {
+                if (entry.second.surface.owner == id) entry.second.surface.owner = 0;
+            }
+        }
+        return error;
     }
 
     WireError on_frame(SessionController& peer, Opcode opcode, std::string_view payload) {
         switch (opcode) {
+        case Opcode::InputResult: case Opcode::RequestState: {
+            Reader reader(payload);
+            const auto request = reader.u64();
+            const auto result = reader.u8();
+            const auto it = pending_.find(request);
+            if (it == pending_.end()) return WireError::InvalidState;
+            if ((opcode == Opcode::InputResult) != (it->second.kind <= s04::ActionKind::ReleaseAll))
+                return WireError::InvalidState;
+            if (opcode == Opcode::RequestState && result == 1) return WireError::None;
+            auto view = views_.find(it->second.id);
+            if (view != views_.end() && view->second.refresh == request && result >= 3) {
+                view->second.refresh = 0;
+                notice(Opcode::RequestState, view->second.surface);
+            }
+            pending_.erase(it);
+            return WireError::None;
+        }
+        case Opcode::WindowMeta: case Opcode::CursorState:
         case Opcode::WindowCreate: case Opcode::WindowGeometry: case Opcode::WindowDestroy:
         case Opcode::SourceInvalidate: case Opcode::ManagedCount:
+            if (!last_event_) profile_ = peer.selection()->effective;
             return window_fact(opcode, payload);
         case Opcode::Offer: {
             Reader reader(payload);
             const auto id = reader.u64();
             const auto* info = peer.transfers()->descriptor(id);
-            if (job_ || !info || info->kind == MediaKind::Cursor || info->compressed ||
-                info->request || info->source != surface_.id || info->epoch != surface_.epoch ||
-                info->width != geometry_width_ || info->height != geometry_height_ || !geometry_width_ || invalidated_) {
-                return WireError::InvalidState;
+            if (job_ || !info || info->compressed) return WireError::InvalidState;
+            if (info->kind == MediaKind::Cursor) {
+                auto job = std::make_shared<Job>();
+                job->cursor = true;
+                job->transfer = id;
+                job->length = info->encoded;
+                job->frame.id = info->source;
+                job->frame.width = info->width;
+                job->frame.height = info->height;
+                reader.take(40);
+                job->hot_x = reader.u16();
+                job->hot_y = reader.u16();
+                job->cursor_charge = pool_.reserve(3ULL * info->decoded);
+                job->prepared = true;
+                invalidated_ = false;
+                std::lock_guard<std::mutex> lock(mutex_);
+                job_ = std::move(job);
+                return WireError::None;
             }
+            const auto found = views_.find(info->source);
+            if (found == views_.end()) return WireError::InvalidState;
+            auto& view = found->second;
+            if (info->epoch != view.surface.epoch || (info->request && view.refresh != info->request) ||
+                info->width != view.width || info->height != view.height || !view.width) return WireError::InvalidState;
+            invalidated_ = false;
             const bool region = info->kind == MediaKind::Region;
             reader.take(region ? 60 : 68);
             const auto stride = region ? 0 : reader.u32();
             const auto format = reader.u8();
             auto job = std::make_shared<Job>();
-            job->surface = surface_;
-            job->profile = peer.selection()->effective;
             job->transfer = id;
             job->length = info->encoded;
             job->frame = {identity_, info->source, info->epoch, info->generation, info->sequence,
@@ -198,8 +425,7 @@ private:
                 job_->gate.compare_exchange_strong(expected, Gate::Revoked);
             }
             return WireError::None;
-        case Opcode::WindowMeta: case Opcode::CursorState:
-            return WireError::InvalidState;
+
         default: return WireError::None;
         }
     }
@@ -222,13 +448,13 @@ private:
             job.gate.compare_exchange_strong(expected, Gate::Revoked);
         }
         if (!progress->admitted) {
-            const bool lost_dependency = awaiting_baseline_ && !job.frame.regions.empty();
+            const bool lost_dependency = (!views_.count(job.frame.id) || views_.at(job.frame.id).awaiting) && !job.frame.regions.empty();
             bool prepared = false;
             bool reserved = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 prepared = job.prepared;
-                reserved = static_cast<bool>(job.permit);
+                reserved = job.cursor ? static_cast<bool>(job.cursor_charge) : static_cast<bool>(job.permit);
             }
             if (!prepared && !stop && !lost_dependency) return;
             if (stop || lost_dependency || !reserved || ledger->reserve_receive(job.transfer, 0, [](const MediaOffer&) {
@@ -254,7 +480,7 @@ private:
         }
         if (!progress->barrier || !job.gui_done) return;
         const bool accepted = !progress->canceled && job.accepted &&
-            ledger->present(job.transfer, job.permit->reservation(), [](const MediaOffer&) { return true; }) == WireError::None;
+            ledger->present(job.transfer, job.cursor ? job.cursor_charge : job.permit->reservation(), [](const MediaOffer&) { return true; }) == WireError::None;
         std::string{}.swap(job.bytes);
         job.loan = {};
         if (ledger->release_object(job.transfer) != WireError::None) {
@@ -272,9 +498,16 @@ private:
 
     void finish_transfer(SessionController& peer, const Job& job, bool accepted, Deadline now) {
         const bool region = !job.frame.regions.empty();
-        if (!region && accepted) awaiting_baseline_ = false;
-        if (region && !accepted && !awaiting_baseline_ && !peer.stopping() && !peer.ended() && !invalidated_) {
-            awaiting_baseline_ = true;
+        auto found = views_.find(job.frame.id);
+        if (!job.cursor && found != views_.end() && !invalidated_) {
+            if (!region && accepted) found->second.awaiting = false;
+            if (job.frame.request) {
+                found->second.refresh = 0;
+                if (!accepted) notice(Opcode::RequestState, found->second.surface);
+            }
+        }
+        if (region && !accepted && found != views_.end() && !found->second.awaiting && !peer.stopping() && !peer.ended() && !invalidated_) {
+            found->second.awaiting = true;
             std::string request;
             append(request, job.frame.id);
             append(request, job.frame.epoch);
@@ -340,7 +573,7 @@ private:
             do {
                 const auto now = Clock::now();
                 if (const auto stop = stop_reason_.load()) peer.request_stop(stop, now);
-                if (close_requested_.exchange(false) && surface_.id) peer.request_window_close(surface_.id, surface_.epoch);
+                send_action(peer, now);
                 advance_client(*channel, peer, now);
                 service_transfer(peer, now);
                 // A transfer deadline can end the session after the normal
@@ -364,15 +597,15 @@ private:
     std::shared_ptr<Job> job_;
     WorkerState state_;
     std::atomic<unsigned> stop_reason_{0};
-    std::atomic<bool> close_requested_{false};
     std::unique_ptr<s04::Presentation> gui_;
-    s04::Lifetime gui_id_ = 0;
-    std::atomic<std::uint64_t> fence_epoch_{0};
-    s04::Surface surface_;
-    unsigned geometry_width_ = 0, geometry_height_ = 0;
-    std::uint64_t last_event_ = 0;
+    std::deque<s04::Action> actions_;
+    std::deque<Notice> notices_;
+    std::map<std::pair<bool, unsigned>, std::uint64_t> held_;
+    std::map<std::uint64_t, s04::Action> pending_;
+    std::map<std::uint64_t, View> views_;
+    Profile profile_{};
+    std::uint64_t last_event_ = 0, newest_ = 0;
     bool invalidated_ = false;
-    bool awaiting_baseline_ = false;
     std::size_t read_ = 0;
     std::optional<TransferDeadline> deadline_;
     std::thread io_;

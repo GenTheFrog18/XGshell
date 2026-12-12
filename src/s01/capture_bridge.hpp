@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <deque>
 
 namespace xgshell::s01 {
 
@@ -19,7 +20,14 @@ struct CapturedWindow {
     std::uint32_t width = 0, height = 0, stride = 0, managed = 0;
     std::int32_t x = 0, y = 0;
     std::uint8_t format = 0, role = 0;
-    bool can_close = false;
+    bool can_close = false, cursor = false;
+    std::uint64_t refresh = 0;
+    std::uint64_t generation = 0, sequence = 0;
+    std::uint64_t owner = 0;
+    std::string title;
+    bool active = true, counted = true, modal = false;
+    protocol::Opcode event = protocol::Opcode::Offer;
+    std::string payload;
     std::optional<DamageRect> region;
 };
 
@@ -33,21 +41,20 @@ public:
     bool step();
     bool stop();
     std::optional<CapturedWindow> take();
-    bool retired() const;
-    void request_close() { close_ = true; }
-    void request_update(bool full) { update_ = full ? 'F' : 'U'; }
+    bool command(protocol::Opcode opcode, std::string_view bytes);
+    unsigned error_code() const { return error_code_; }
+    unsigned managed() const { return managed_.load(); }
 private:
     protocol::ReservationPool pool_;
     OwnedProcess child_;
     int pipe_ = -1;
-    std::string header_;
+    unsigned error_code_ = 13;
     std::optional<CapturedWindow> incoming_;
     std::size_t received_ = 0;
-    mutable std::mutex mutex_;
-    std::optional<CapturedWindow> completed_;
-    bool retired_ = false;
-    std::atomic<bool> close_{false};
-    std::atomic<char> update_{0};
+    std::mutex mutex_;
+    std::deque<CapturedWindow> completed_;
+    std::deque<std::string> commands_;
+    std::atomic<unsigned> managed_{0};
 };
 
 int run_capture_source();

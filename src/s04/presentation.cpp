@@ -1,6 +1,12 @@
 #include "xgshell/s04/presentation.hpp"
 
 #include <QApplication>
+#include <QMenu>
+#include <QPointer>
+#include <QShortcut>
+#include <QTimer>
+#include <QMouseEvent>
+#include <QKeyEvent>
 #include <QCloseEvent>
 #include <QImage>
 #include <QPainter>
@@ -30,7 +36,6 @@ Qt::WindowFlags flags(SurfaceRole role) {
     case SurfaceRole::Normal: return Qt::Window;
     case SurfaceRole::Dialog: return Qt::Dialog;
     case SurfaceRole::Tool: return Qt::Tool;
-    // These surfaces have no local input routing or implicit popup grab yet.
     case SurfaceRole::Popup:
     case SurfaceRole::Tooltip:
     case SurfaceRole::Splash: return Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus;
@@ -53,7 +58,8 @@ public:
         if (!ordinary(role)) setAttribute(Qt::WA_TranslucentBackground);
     }
     void clear(bool suppress) {
-        if (suppress) hide();
+        if (refreshing_) refresh_status("refresh canceled", false);
+        if (suppress && !isMinimized()) hide();
         Backing previous;
         std::swap(backing_, previous);
         update();
@@ -63,6 +69,7 @@ public:
         // Qt storage has actually been destroyed.
         std::swap(backing_, content);
         if (!initial_size_) {
+            remote_size_ = backing_.image.size();
             resize(backing_.image.size());
             initial_size_ = true;
         }
@@ -80,6 +87,131 @@ public:
         }
         update();
     }
+    void anchor_to(QWidget* owner, QPoint offset) {
+        if (anchor_) anchor_->removeEventFilter(this);
+        anchor_ = owner;
+        offset_ = offset;
+        if (anchor_) {
+            anchor_->installEventFilter(this);
+            move(anchor_->mapToGlobal(offset_));
+        }
+    }
+    bool eventFilter(QObject* object, QEvent* event) override {
+        if (object == anchor_ && event->type() == QEvent::Move) move(anchor_->mapToGlobal(offset_));
+        return QWidget::eventFilter(object, event);
+    }
+    void set_target(const Surface& surface, std::function<void(Action)> send) {
+        target_ = surface;
+        send_ = std::move(send);
+        setMouseTracking(true);
+        setFocusPolicy(Qt::StrongFocus);
+        if (!ordinary(surface.role)) setWindowFlag(Qt::WindowDoesNotAcceptFocus);
+        if (menu_ || !ordinary(surface.role)) return;
+        menu_ = new QMenu(this);
+        auto* refresh = menu_->addAction("Refresh Image from Remote");
+        refresh->setAutoRepeat(false);
+        refresh->setShortcut(QKeySequence("Ctrl+Shift+F5"));
+        addAction(refresh);
+        connect(refresh, &QAction::triggered, this, [this] {
+            if (refreshing_) return;
+            refresh_status("refresh pending", true);
+            post(ActionKind::Refresh);
+        });
+        auto* open = new QShortcut(QKeySequence("Ctrl+Alt+M"), this);
+        connect(open, &QShortcut::activated, this, [this] { menu_->popup(mapToGlobal(QPoint(0, 0))); });
+    }
+    void refresh_status(const QString& message, bool pending) {
+        refreshing_ = pending;
+        setWindowTitle(QString::fromStdString(target_.title) + " - " + message);
+    }
+    void fit_remote(unsigned width, unsigned height) {
+        if (!initial_size_) return;
+        remote_size_ = QSize(width, height);
+        resize(remote_size_);
+    }
+    void post(ActionKind kind) {
+        if (send_) send_({target_.id, target_.epoch, target_.context, kind});
+    }
+    QRect viewport() const {
+        const auto fitted = backing_.image.size().scaled(size(), Qt::KeepAspectRatio);
+        return QRect(QPoint((width() - fitted.width()) / 2, (height() - fitted.height()) / 2), fitted);
+    }
+    void key(QKeyEvent* event, ActionKind kind) {
+        if (!send_ || !event->nativeScanCode() || !event->nativeVirtualKey()) return;
+        if (event->isAutoRepeat()) {
+            if (kind == ActionKind::KeyUp) return;
+            kind = ActionKind::Repeat;
+        }
+        Action action{target_.id, target_.epoch, target_.context, kind};
+        action.code = event->nativeScanCode();
+        action.symbol = event->nativeVirtualKey();
+        action.mods = modifiers(event);
+        send_(action);
+    }
+    static unsigned modifiers(QInputEvent* event) {
+        const auto mods = event->modifiers();
+        return (mods.testFlag(Qt::ShiftModifier) ? 1 : 0) | (mods.testFlag(Qt::ControlModifier) ? 2 : 0) |
+               (mods.testFlag(Qt::AltModifier) ? 4 : 0) | (mods.testFlag(Qt::MetaModifier) ? 8 : 0) |
+               (mods.testFlag(Qt::GroupSwitchModifier) ? 64 : 0);
+    }
+    void pointer(QSinglePointEvent* event, ActionKind kind, QPoint wheel = {}) {
+        if (!send_ || backing_.image.isNull()) return;
+        const auto box = viewport();
+        if (box.isEmpty()) return;
+        const auto pos = event->position() - box.topLeft();
+        const bool inside = pos.x() >= 0 && pos.y() >= 0 && pos.x() < box.width() && pos.y() < box.height();
+        if (!inside && kind != ActionKind::ButtonUp && !(kind == ActionKind::Motion && event->buttons())) return;
+        Action action{target_.id, target_.epoch, target_.context, kind};
+        action.space = ordinary(target_.role) ? 2 : 3;
+        action.x = static_cast<int>(std::clamp(pos.x() * backing_.image.width() / box.width(), -32767., 32767.) * 65536);
+        action.y = static_cast<int>(std::clamp(pos.y() * backing_.image.height() / box.height(), -32767., 32767.) * 65536);
+        action.mods = modifiers(event);
+        if (kind == ActionKind::ButtonDown || kind == ActionKind::ButtonUp) {
+            switch (event->button()) {
+            case Qt::LeftButton: action.code = 1; break;
+            case Qt::MiddleButton: action.code = 2; break;
+            case Qt::RightButton: action.code = 3; break;
+            case Qt::BackButton: action.code = 8; break;
+            case Qt::ForwardButton: action.code = 9; break;
+            default: return;
+            }
+        }
+        action.dx = std::clamp(wheel.x(), -1920, 1920) * 65536 / 120;
+        action.dy = std::clamp(wheel.y(), -1920, 1920) * 65536 / 120;
+        send_(action);
+    }
+    void keyPressEvent(QKeyEvent* event) override { key(event, ActionKind::KeyDown); }
+    void keyReleaseEvent(QKeyEvent* event) override { key(event, ActionKind::KeyUp); }
+    void mousePressEvent(QMouseEvent* event) override { pointer(event, ActionKind::ButtonDown); }
+    void mouseDoubleClickEvent(QMouseEvent* event) override { pointer(event, ActionKind::ButtonDown); }
+    void mouseReleaseEvent(QMouseEvent* event) override { pointer(event, ActionKind::ButtonUp); }
+    void mouseMoveEvent(QMouseEvent* event) override { pointer(event, ActionKind::Motion); }
+    void wheelEvent(QWheelEvent* event) override { pointer(event, ActionKind::Scroll, event->angleDelta()); }
+    void focusOutEvent(QFocusEvent*) override { post(ActionKind::ReleaseAll); }
+    void focusInEvent(QFocusEvent*) override { if (ordinary(target_.role)) post(ActionKind::Activate); }
+    void changeEvent(QEvent* event) override {
+        QWidget::changeEvent(event);
+        if (event->type() != QEvent::WindowStateChange || !ordinary(target_.role)) return;
+        const auto previous = static_cast<QWindowStateChangeEvent*>(event)->oldState();
+        if (previous.testFlag(Qt::WindowMinimized) != isMinimized()) {
+            post(isMinimized() ? ActionKind::Minimize : ActionKind::Restore);
+        }
+    }
+    void resizeEvent(QResizeEvent* event) override {
+        if (!send_ || !initial_size_ || !ordinary(target_.role) || event->size() == remote_size_) return;
+        if (!resize_timer_) {
+            resize_timer_ = new QTimer(this);
+            resize_timer_->setSingleShot(true);
+            connect(resize_timer_, &QTimer::timeout, this, [this] {
+                if (size() == remote_size_ || !isVisible() || isMinimized()) return;
+                Action request{target_.id, target_.epoch, target_.context, ActionKind::Resize};
+                request.x = width();
+                request.y = height();
+                send_(request);
+            });
+        }
+        resize_timer_->start(100);
+    }
 protected:
     void closeEvent(QCloseEvent* event) override {
         // The remote application decides whether to close, including prompts.
@@ -96,6 +228,14 @@ protected:
         painter.drawImage(viewport, backing_.image);
     }
 private:
+    QPointer<QWidget> anchor_;
+    QPoint offset_;
+    Surface target_;
+    std::function<void(Action)> send_;
+    QMenu* menu_ = nullptr;
+    QTimer* resize_timer_ = nullptr;
+    QSize remote_size_;
+    bool refreshing_ = false;
     Backing backing_;
     bool initial_size_ = false;
     std::function<void()> close_;
@@ -181,7 +321,14 @@ struct Presentation::State {
     protocol::ReservationPool pool;
     std::map<Lifetime, Entry> entries;
     Lifetime newest = 0;
+    struct Cursor {
+        protocol::Reservation charge;
+        std::uint64_t shape = 0;
+        QCursor cursor;
+    };
+    Cursor pending_cursor, active_cursor;
     bool first_reported = false;
+    std::function<void(Action)> send;
     std::function<void(Lifetime, std::uint64_t)> close;
 };
 
@@ -230,6 +377,8 @@ PresentStatus Presentation::announce(const Surface& surface) {
             state_->close(id, found->second.surface.epoch);
         }
     });
+    entry.widget->set_target(surface, state_->send);
+    entry.widget->setCursor(state_->active_cursor.cursor);
     entry.widget->setWindowTitle(QString::fromUtf8(surface.title.data(), static_cast<qsizetype>(surface.title.size())));
     if (!entry.widget->winId() || !entry.widget->windowHandle()) return PresentStatus::Platform;
     if (const auto owner = state_->entries.find(surface.owner); owner != state_->entries.end()) {
@@ -238,6 +387,68 @@ PresentStatus Presentation::announce(const Surface& surface) {
     state_->entries.emplace(surface.id, std::move(entry));
     state_->newest = surface.id;
     return PresentStatus::Accepted;
+}
+
+bool Presentation::prepare_cursor(std::uint64_t shape, unsigned width, unsigned height, unsigned x, unsigned y,
+                                  std::string_view bytes, protocol::Reservation charge) {
+    if (!gui_owner() || !shape || shape <= state_->active_cursor.shape || width > 256 || height > 256 ||
+        x >= width || y >= height || bytes.size() != width * height * 4 || !premultiplied(bytes) ||
+        !state_->pool.owns(charge) || charge.bytes() < bytes.size()) return false;
+    const QImage image(reinterpret_cast<const uchar*>(bytes.data()), width, height,
+                       QImage::Format_RGBA8888_Premultiplied);
+    auto pixmap = QPixmap::fromImage(image.copy());
+    if (pixmap.isNull()) return false;
+    state_->pending_cursor = {std::move(charge), shape, QCursor(pixmap, x, y)};
+    return true;
+}
+
+void Presentation::show_cursor(std::uint64_t shape, bool visible) {
+    if (!gui_owner()) return;
+    if (shape && shape == state_->pending_cursor.shape) {
+        state_->active_cursor = std::exchange(state_->pending_cursor, State::Cursor{});
+    } else if (!shape || shape != state_->active_cursor.shape) {
+        state_->active_cursor = {};
+    }
+    for (auto& item : state_->entries) {
+        item.second.widget->setCursor(visible ? state_->active_cursor.cursor : QCursor(Qt::BlankCursor));
+    }
+}
+
+void Presentation::on_action(std::function<void(Action)> send) {
+    if (gui_owner()) state_->send = std::move(send);
+}
+
+void Presentation::update_surface(const Surface& surface) {
+    if (!gui_owner()) return;
+    auto found = state_->entries.find(surface.id);
+    if (found == state_->entries.end()) return;
+    auto& entry = found->second;
+    if (surface.epoch < entry.surface.epoch) return;
+    if (surface.epoch > entry.surface.epoch) state_->fence(entry, surface.epoch, true);
+    entry.active = surface.active;
+    entry.surface = surface;
+    entry.widget->set_target(surface, state_->send);
+    entry.widget->setWindowTitle(QString::fromStdString(surface.title));
+    auto owner = state_->entries.find(surface.owner);
+    if (owner != state_->entries.end() && surface.owner != surface.id) {
+        auto& parent = *owner->second.widget;
+        entry.widget->windowHandle()->setTransientParent(parent.windowHandle());
+        if (!ordinary(surface.role)) {
+            const auto& anchor = owner->second.surface;
+            entry.widget->anchor_to(&parent, QPoint(surface.x - anchor.x, surface.y - anchor.y));
+        }
+    } else {
+        entry.widget->anchor_to(nullptr, {});
+        entry.widget->windowHandle()->setTransientParent(nullptr);
+    }
+}
+
+void Presentation::refresh_result(Lifetime id, bool accepted) {
+    if (!gui_owner()) return;
+    auto it = state_->entries.find(id);
+    if (it == state_->entries.end()) return;
+    it->second.refresh = 0;
+    it->second.widget->refresh_status(accepted ? "image refreshed" : "refresh failed", false);
 }
 
 void Presentation::on_close(std::function<void(Lifetime, std::uint64_t)> request) {
@@ -255,6 +466,7 @@ PresentStatus Presentation::geometry(Lifetime id, std::uint64_t epoch, unsigned 
     if (epoch == entry.surface.epoch && !entry.active) return PresentStatus::Stale;
     if (epoch > entry.surface.epoch) state_->fence(entry, epoch, true);
     if (entry.width && (entry.width != width || entry.height != height)) return PresentStatus::Invalid;
+    if (entry.width != width || entry.height != height) entry.widget->fit_remote(width, height);
     entry.width = width;
     entry.height = height;
     return PresentStatus::Accepted;

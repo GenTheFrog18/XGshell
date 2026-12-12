@@ -5,7 +5,11 @@
 #include "protocol/bytes.hpp"
 
 #include <X11/Xutil.h>
+#include <X11/extensions/XTest.h>
+#include <X11/extensions/Xfixes.h>
+#include <X11/keysym.h>
 #undef None // Xlib's macro collides with the typed protocol result below.
+#undef Status
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
@@ -73,7 +77,7 @@ void paint_update(Display* display, Window window, const fs::path& directory, un
     fs::rename(directory / (name + ".pending"), directory / name);
 }
 
-int paint(const char* updates = nullptr) {
+int paint(const char* updates = nullptr, bool interactive = false, bool grace = false) {
     auto* display = XOpenDisplay(nullptr);
     check(display != nullptr, "open the remote X11 display");
     const auto root = DefaultRootWindow(display);
@@ -82,12 +86,24 @@ int paint(const char* updates = nullptr) {
     const auto protocol = XInternAtom(display, "WM_PROTOCOLS", False);
     auto close = XInternAtom(display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(display, window, &close, 1);
-    XSelectInput(display, window, ExposureMask);
+    XSelectInput(display, window, ExposureMask | KeyPressMask | KeyReleaseMask | ButtonPressMask |
+                 ButtonReleaseMask | StructureNotifyMask);
+    std::ofstream events;
+    if (interactive) {
+        events.open(fs::path(updates) / "events");
+        const char pattern[8] = {1, 2, 4, 8, 16, 32, 64, 1};
+        auto bits = XCreateBitmapFromData(display, window, pattern, 8, 8);
+        XColor color{};
+        auto cursor = XCreatePixmapCursor(display, bits, bits, &color, &color, 3, 5);
+        XDefineCursor(display, window, cursor);
+        XFreeCursor(display, cursor);
+        XFreePixmap(display, bits);
+    }
     XMapWindow(display, window);
     XFlush(display);
-    unsigned step = 1;
+    unsigned step = 1, maps = 0;
     for (;;) {
-        if (updates && XPending(display) == 0) {
+        if (updates && !grace && XPending(display) == 0) {
             if (step <= 2 && fs::exists(fs::path(updates) / ("paint-" + std::to_string(step)))) {
                 paint_update(display, window, updates, step++);
             }
@@ -96,18 +112,51 @@ int paint(const char* updates = nullptr) {
         }
         XEvent event{};
         XNextEvent(display, &event);
+        if (interactive) {
+            if (event.type == KeyPress || event.type == KeyRelease) {
+                events << (event.type == KeyPress ? "down " : "up ") << XLookupKeysym(&event.xkey, 0) << std::endl;
+            }
+            if (event.type == ButtonPress || event.type == ButtonRelease) {
+                events << (event.type == ButtonPress ? "press " : "release ") << event.xbutton.button
+                       << " " << event.xbutton.x << " " << event.xbutton.y << std::endl;
+            }
+            if (event.type == UnmapNotify) events << "iconic" << std::endl;
+            if (event.type == MapNotify) events << "mapped " << ++maps << std::endl;
+            if (event.type == ConfigureNotify) events << "size " << event.xconfigure.width << " " << event.xconfigure.height << std::endl;
+        }
         if (event.type == ClientMessage && event.xclient.message_type == protocol &&
-            static_cast<Atom>(event.xclient.data.l[0]) == close) break;
+            static_cast<Atom>(event.xclient.data.l[0]) == close) {
+            if (!grace) break;
+            XDestroyWindow(display, window);
+            XSync(display, False);
+            if (!updates) {
+                std::this_thread::sleep_for(600ms);
+                return paint("second", false, true);
+            }
+            // Stay alive without a window until the session sends STOP.
+            for (;;) pause();
+        }
     }
     XCloseDisplay(display);
     return 42; // Exact cooperative close outcome, distinct from forced termination.
 }
 
-Window find_local(Display* display, Window node, unsigned depth = 0) {
+Window find_local(Display* display, Window node, unsigned depth = 0, Window exclude = 0,
+                  std::string_view name = "Test source") {
+    // Keep the fixture tree stable while a menu or dialog is being dismissed.
+    struct Snapshot {
+        Display* connection;
+        ~Snapshot() { if (connection) { XUngrabServer(connection); XFlush(connection); } }
+    } snapshot{depth == 0 ? display : nullptr};
+    if (depth == 0) XGrabServer(display);
     if (depth > 8) return 0;
     char* title = nullptr;
     if (XFetchName(display, node, &title) && title) {
-        const bool found = std::string_view(title) == "XGshell remote window";
+        XWindowAttributes info{};
+        Window owner;
+        const bool found = node != exclude && XGetWindowAttributes(display, node, &info) &&
+            info.map_state == IsViewable && (name.empty() ? XGetTransientForHint(display, node, &owner) &&
+            info.height < 90 : std::string_view(title) == name);
         XFree(title);
         if (found) return node;
     }
@@ -115,7 +164,7 @@ Window find_local(Display* display, Window node, unsigned depth = 0) {
     unsigned count = 0;
     if (!XQueryTree(display, node, &root, &parent, &children, &count)) return 0;
     Window found = 0;
-    for (unsigned i = 0; i < count && !found; ++i) found = find_local(display, children[i], depth + 1);
+    for (unsigned i = 0; i < count && !found; ++i) found = find_local(display, children[i], depth + 1, exclude, name);
     if (children) XFree(children);
     return found;
 }
@@ -175,6 +224,179 @@ struct FixtureWorker {
     }
 };
 
+void exercise_input(Display* display, Window window, const fs::path& runtime) {
+    auto wait_for = [&](std::string_view expected) {
+        std::string observed;
+        const auto end = Clock::now() + 5s;
+        do {
+            std::ifstream events(runtime / "events");
+            observed.assign(std::istreambuf_iterator<char>(events), {});
+            if (observed.find(expected) != std::string::npos) return;
+            std::this_thread::sleep_for(20ms);
+        } while (Clock::now() < end);
+        std::cerr << "expected " << expected << " in " << observed << std::endl;
+        throw std::runtime_error("missing remote input");
+    };
+    const auto root = DefaultRootWindow(display);
+    int x, y;
+    Window child;
+    XTranslateCoordinates(display, window, root, 120, 90, &x, &y, &child);
+    XSetInputFocus(display, window, RevertToParent, CurrentTime);
+    XTestFakeMotionEvent(display, DefaultScreen(display), x, y, CurrentTime);
+    XTestFakeButtonEvent(display, 1, True, CurrentTime);
+    XTestFakeButtonEvent(display, 1, False, CurrentTime);
+    XSync(display, False);
+    wait_for("press 1 120 90\nrelease 1 120 90");
+    XTestFakeButtonEvent(display, 4, True, CurrentTime);
+    XTestFakeButtonEvent(display, 4, False, CurrentTime);
+    XSync(display, False);
+    wait_for("press 4 120 90\nrelease 4 120 90");
+    bool hotspot = false;
+    for (const auto end = Clock::now() + 3s; Clock::now() < end && !hotspot;) {
+        auto* image = XFixesGetCursorImage(display);
+        hotspot = image && image->xhot == 3 && image->yhot == 5;
+        if (image) XFree(image);
+        std::this_thread::sleep_for(20ms);
+    }
+    check(hotspot, "remote cursor hotspot on local desktop");
+    const auto key = [&](KeySym symbol, bool down) {
+        XTestFakeKeyEvent(display, XKeysymToKeycode(display, symbol), down, CurrentTime);
+        XSync(display, False);
+    };
+    key(XK_a, true);
+    key(XK_a, false);
+    wait_for("down 97\nup 97");
+    key(XK_b, true);
+    wait_for("down 98");
+    XSetInputFocus(display, root, RevertToParent, CurrentTime);
+    XSync(display, False);
+    wait_for("up 98");
+    key(XK_b, false);
+    XSetInputFocus(display, window, RevertToParent, CurrentTime);
+    key(XK_Control_L, true);
+    key(XK_Shift_L, true);
+    key(XK_F5, true);
+    key(XK_F5, false);
+    key(XK_Shift_L, false);
+    key(XK_Control_L, false);
+    bool refreshed = false;
+    for (const auto end = Clock::now() + 6s; Clock::now() < end;) {
+        char* title = nullptr;
+        if (XFetchName(display, window, &title) && title) {
+            refreshed = std::string_view(title).find("image refreshed") != std::string_view::npos;
+            XFree(title);
+        }
+        if (refreshed) break;
+        std::this_thread::sleep_for(25ms);
+    }
+    check(refreshed, "manual refresh reached GUI commit");
+    XResizeWindow(display, window, 601, 401);
+    XSync(display, False);
+    wait_for("size 601 401");
+    std::this_thread::sleep_for(400ms);
+    XIconifyWindow(display, window, DefaultScreen(display));
+    XSync(display, False);
+    wait_for("iconic");
+    std::this_thread::sleep_for(3200ms); // Longer than the managed-window grace period.
+    XMapRaised(display, window);
+    XSync(display, False);
+    wait_for("mapped 2");
+    bool restored = false;
+    // The WM may briefly park a restored window offscreen while reparenting it.
+    auto stable_since = Clock::now();
+    for (auto end = Clock::now() + 4s; Clock::now() < end && !restored;) {
+        XGrabServer(display); // Do not race a WM unmap between the attribute and pixel reads.
+        XWindowAttributes info{};
+        XGetWindowAttributes(display, window, &info);
+        XTranslateCoordinates(display, window, root, 0, 0, &x, &y, &child);
+        if (info.map_state == IsViewable && info.width == 601 && info.height == 401 &&
+            x >= 0 && y >= 0 && x + 601 <= 1280 && y + 401 <= 920) {
+            auto* image = XGetImage(display, root, x, y, 601, 401, AllPlanes, ZPixmap);
+            restored = image != nullptr;
+            for (int y = 0; y < 401 && restored; ++y) {
+                for (int x = 0; x < 601; ++x) {
+                    if (XGetPixel(image, x, y) != 0x1234de) { restored = false; break; }
+                }
+            }
+            if (image) XDestroyImage(image);
+        }
+        if (!restored) stable_since = Clock::now();
+        if (Clock::now() - stable_since < 250ms) restored = false;
+        XUngrabServer(display);
+        XFlush(display);
+        std::this_thread::sleep_for(20ms);
+    }
+    check(restored, "exact resized pixels after restore");
+    XSetInputFocus(display, window, RevertToParent, CurrentTime);
+    key(XK_c, true);
+    key(XK_c, false);
+    wait_for("down 99\nup 99");
+}
+
+void exercise_menu(Display* display, Window owner) {
+    const Window root = DefaultRootWindow(display);
+    auto wait_window = [&](Window exclude, bool dialog) {
+        for (auto end = Clock::now() + 3s; Clock::now() < end;) {
+            auto candidate = find_local(display, root, 0, exclude, dialog ? "Selected" : "");
+            if (candidate) return candidate;
+            std::this_thread::sleep_for(30ms);
+        }
+        throw std::runtime_error(dialog ? "nested action did not open dialog" :
+                                 exclude ? "missing nested popup" : "missing overflow popup");
+    };
+    auto point = [&](Window target, bool click) {
+        XWindowAttributes info{};
+        check(XGetWindowAttributes(display, target, &info), "popup geometry");
+        int x, y;
+        Window child;
+        XTranslateCoordinates(display, target, root, info.width / 2, info.height / 2, &x, &y, &child);
+        XTestFakeMotionEvent(display, DefaultScreen(display), x, y, CurrentTime);
+        if (click) {
+            XTestFakeButtonEvent(display, 1, True, CurrentTime);
+            XTestFakeButtonEvent(display, 1, False, CurrentTime);
+        }
+        XSync(display, False);
+    };
+    XSetInputFocus(display, owner, RevertToParent, CurrentTime);
+    point(owner, true);
+    auto menu = wait_window(0, false);
+    auto tap = [&](KeySym symbol) {
+        const auto code = XKeysymToKeycode(display, symbol);
+        XTestFakeKeyEvent(display, code, True, CurrentTime);
+        XTestFakeKeyEvent(display, code, False, CurrentTime);
+        XSync(display, False);
+        std::this_thread::sleep_for(100ms);
+    };
+    tap(XK_Down);
+    tap(XK_Right);
+    wait_window(menu, false);
+    tap(XK_Escape);
+    tap(XK_Escape);
+    for (const auto end = Clock::now() + 3s; Clock::now() < end;) {
+        if (!find_local(display, root, 0, 0, "")) break;
+        std::this_thread::sleep_for(30ms);
+    }
+    check(!find_local(display, root, 0, 0, ""), "Escape dismissed both menu levels");
+    point(owner, true);
+    menu = wait_window(0, false);
+    int x, y;
+    Window child;
+    XTranslateCoordinates(display, menu, owner, 0, 0, &x, &y, &child);
+    check(x >= 300 && x <= 325, "popup extends past owner at remote anchor");
+    point(menu, false);
+    auto nested = wait_window(menu, false);
+    point(nested, true);
+    const auto dialog = wait_window(0, true);
+    Window parent;
+    check(XGetTransientForHint(display, dialog, &parent) && parent == owner, "transient dialog owner");
+    send_close(display, dialog);
+    for (const auto end = Clock::now() + 3s; Clock::now() < end;) {
+        if (!find_local(display, root, 0, 0, "Selected") && !find_local(display, root, 0, 0, "")) return;
+        std::this_thread::sleep_for(30ms);
+    }
+    throw std::runtime_error("dialog or popup was not dismissed");
+}
+
 void loopback(const char* self, const char* config, const char* runtime, std::string_view mode) {
     Runtime local(runtime);
     const auto& resources = local.supervisor.resources();
@@ -187,13 +409,24 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
 
     LaunchOptions launch;
     const bool updates = mode == "updates" || mode == "recovery";
+    const bool menu = mode == "qtmenu" || mode == "gtkmenu";
+    const bool grace = mode == "grace";
+    launch.detach = grace;
     launch.id = *make_id();
     launch.destination = mode;
     launch.request.request = 1;
     launch.request.absolute_path = true;
     launch.request.executable = mode == "no-image" ? "/bin/sleep" : self;
     if (mode == "positive" || updates) launch.request.arguments = {"--paint"};
+    const auto build = fs::path(self).parent_path();
+    if (mode == "qtmenu") launch.request.executable = build / "xgshell-menu-fixture";
+    if (mode == "gtkmenu") {
+        launch.request.executable = "/usr/bin/python3";
+        launch.request.arguments = {(build / "menu_fixture.py").string()};
+    }
+    if (grace) launch.request.arguments = {"--grace"};
     if (updates) launch.request.arguments.emplace_back(runtime);
+    if (mode == "interactive") launch.request.arguments = {"--interactive", runtime};
     // Keep the windowless process alive through launch supervision, then let it exit normally.
     if (mode == "no-image") launch.request.arguments = {"0.5"};
     launch.request.width = 1280;
@@ -204,7 +437,7 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
         Message event{};
         check(receive_until(*worker.terminal, event, Clock::now() + 12s) && event.kind == Kind::StartupResult &&
               matches_id(event.body, launch.id), "read typed startup verdict");
-        if (mode == "positive" || updates) {
+        if (menu || grace || mode == "positive" || updates || mode == "interactive") {
             if (event.body[16] != 0) {
                 Reader details(std::string_view(event.body).substr(17));
                 const auto code = details.u16();
@@ -217,10 +450,11 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
             bool exact = false;
             for (const auto until = Clock::now() + 3s; Clock::now() < until && !exact;) {
                 found = find_local(draw.get(), DefaultRootWindow(draw.get()));
-                exact = found && pixels_match(draw.get(), found);
+                exact = found && (menu || pixels_match(draw.get(), found));
                 if (!exact) std::this_thread::sleep_for(25ms);
             }
-            check(exact, "exact 1100x720 pixels across SSH");
+            check(exact, menu ? "mapped toolkit window" : "exact 1100x720 pixels across SSH");
+            if (menu) exercise_menu(draw.get(), found);
             if (updates) {
                 for (const auto* step : {"1", "2"}) {
                     const auto fixture = fs::path(runtime);
@@ -237,12 +471,43 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
                     check(pixels_match(draw.get(), found, remote), "visible damage converged to the remote reference");
                 }
             }
+            if (mode == "interactive") exercise_input(draw.get(), found, runtime);
+            if (grace) {
+                worker.terminal.reset();
+                Directory directory;
+                check(directory.open(false), "detached worker published its endpoint");
+                worker.terminal.emplace(directory.connect(launch.id, Clock::now() + 2s), true);
+                auto& link = *worker.terminal;
+                check(link.send({Kind::Attach, id_body(launch.id)}) && flush_until(link, Clock::now() + 2s),
+                      "request attachment after real GUI startup");
+                for (auto kind : {Kind::Accept, Kind::Status}) {
+                    check(receive_until(link, event, Clock::now() + 2s) && event.kind == kind &&
+                          matches_id(event.body, launch.id), "accepted attachment and status");
+                }
+                send_close(draw.get(), found);
+                const auto old = found;
+                for (const auto end = Clock::now() + 3s; Clock::now() < end;) {
+                    std::this_thread::sleep_for(50ms);
+                    found = find_local(draw.get(), DefaultRootWindow(draw.get()));
+                    if (found && found != old && pixels_match(draw.get(), found)) break;
+                }
+                check(found && found != old && pixels_match(draw.get(), found), "new window during grace");
+                std::this_thread::sleep_for(3100ms);
+                check(pixels_match(draw.get(), found), "new window canceled previous grace");
+            }
+            const auto closed = Clock::now();
             send_close(draw.get(), found);
             check(receive_until(*worker.terminal, event, Clock::now() + 7s) && event.kind == Kind::SessionEnded,
                   "native close led to typed remote outcome");
             Reader body(std::string_view(event.body).substr(16));
             body.u64();
-            check(body.u16() == 1 && body.i32() == 42 && body.u8() == 0, "cooperative close result and cleanup");
+            if (grace) check(Clock::now() - closed >= 3s, "last window preserved full grace");
+            const auto kind = body.u16();
+            const auto status = body.i32();
+            const auto cleanup = body.u8();
+            std::cerr << "exit kind=" << kind << " status=" << status << " cleanup=" << +cleanup << std::endl;
+            check(kind == (grace ? 2 : 1) && status == (grace || menu ? 0 : 42) && cleanup == 0,
+                  "cooperative close result and cleanup");
         } else {
             check(event.body[16] == 1, "missing or invalid pixels cannot satisfy startup");
             // The invalid-image peer sends EXIT only after receiving a rejected settlement.
@@ -330,6 +595,18 @@ int invalid_server() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--grace") {
+            const auto child = fork();
+            check(child >= 0, "launch fixture window owner");
+            if (child > 0) {
+                std::this_thread::sleep_for(150ms);
+                return 17;
+            }
+            // The first window appears well after the original launcher exits.
+            std::this_thread::sleep_for(750ms);
+            return paint(nullptr, false, true);
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--interactive") return paint(argv[2], true);
         if (argc == 2 && std::string_view(argv[1]) == "--paint") return paint();
         if (argc == 3 && std::string_view(argv[1]) == "--paint") return paint(argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--invalid-server") return invalid_server();

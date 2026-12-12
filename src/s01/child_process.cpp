@@ -188,6 +188,15 @@ bool child_exit(const OwnedProcess& child, std::optional<int>& status, std::stri
     return true;
 }
 
+std::optional<bool> application_group_empty(const OwnedProcess& leader) {
+    if (leader.kind != ProcessKind::ApplicationGroup || leader.reaped ||
+        leader.pid <= 0 || leader.pgid != leader.pid) return {};
+    std::error_code error;
+    const bool living = group_has_live_members(leader.pgid, error);
+    if (error) return {};
+    return !living;
+}
+
 bool child_outcome(const OwnedProcess& child, std::optional<ApplicationExit>& status, std::string* error) {
     siginfo_t info{};
     status.reset();
