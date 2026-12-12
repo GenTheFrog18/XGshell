@@ -17,7 +17,7 @@ public:
     WireError send_hello(std::string& frame);
     WireError send_selection(std::string& frame);
     WireError send_ack(std::string& frame);
-    WireError send(Opcode opcode, std::string_view payload, std::string& frame);
+    WireError send(Opcode opcode, std::string_view payload, std::string& frame, bool queued = false);
     WireError enable_transfers(ReservationPool pool);
     TransferLedger* transfers() { return transfers_.get(); }
     WireError send_offer(std::string_view descriptor, Reservation object, std::string bytes,
@@ -41,7 +41,7 @@ public:
 
 private:
     WireError emit(Opcode opcode, std::string_view payload, std::string& frame,
-                   const std::function<WireError()>& commit = {});
+                   const std::function<WireError()>& commit = {}, bool queued = false);
     WireError allow(Opcode opcode, Role sender) const;
     WireError apply(Opcode opcode, std::string_view payload);
 

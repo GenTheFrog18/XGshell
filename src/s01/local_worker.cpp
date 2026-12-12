@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -92,53 +93,6 @@ std::optional<Stop> read_stop(Connection& connection, const SessionId& id) {
     return Stop{reader.u16(), false};
 }
 
-class SshWorker final : public WorkerBackend {
-public:
-    SshWorker(std::unique_ptr<SshChannel> channel, Deadline start, const LaunchOptions& launch)
-        : channel_(std::move(channel)), session_(protocol::Role::Client, start, launch.timing, launch.request),
-          debug_(launch.request.debug) {}
-    WorkerState advance(Deadline now) override {
-        advance_client(*channel_, session_, now);
-        WorkerState state;
-        state.stage = session_.stopping() ? 7 : session_.started() ? 6 : std::max(1U, session_.stage());
-        state.accepted_content = session_.started();
-        state.ended = session_.ended();
-        state.stopping = session_.stopping();
-        state.stop_request = session_.stop_request();
-        if (debug_) state.diagnostic = channel_->take_diagnostics();
-        if (session_.exit()) state.exit = *session_.exit();
-        if (state.ended && session_.failure() != SessionFailure::None) {
-            state.exit.kind = RemoteExitKind::Failure;
-            state.exit.result = 0;
-        }
-        if (state.ended && session_.local_cleanup_complete() != true) state.exit.cleanup_complete = false;
-        if (session_.peer_error()) {
-            state.error = session_.peer_error()->code;
-            state.detail = "remote session reported a failure";
-        } else if (session_.failure() == SessionFailure::FirstContentTimeout) {
-            state.error = 9;
-            state.detail = "timed out waiting for the first locally accepted image";
-        } else if (session_.failure() == SessionFailure::DisplayTimeout) {
-            state.error = 9;
-            state.detail = "remote display preparation timed out";
-        } else if (session_.failure() == SessionFailure::PeerTimeout ||
-                   session_.failure() == SessionFailure::Bootstrap) {
-            state.error = 9;
-            state.detail = "SSH bootstrap or peer deadline expired";
-        } else if (session_.failure() == SessionFailure::Transport) {
-            state.error = 8;
-            state.detail = "SSH stream closed; check destination, host trust and authentication";
-        } else if (session_.exit() && !session_.started()) {
-            state.detail = "remote application exited before locally accepted content";
-        }
-        return state;
-    }
-    void stop(unsigned reason, Deadline now) override { session_.request_stop(reason, now); }
-private:
-    std::unique_ptr<SshChannel> channel_;
-    SessionController session_;
-    bool debug_;
-};
 
 }  // namespace
 
@@ -321,8 +275,12 @@ int worker_main(int fd, const std::string& config) {
         flush_until(launcher, Clock::now() + 500ms);
         return 1;
     }
-    SshWorker backend(std::move(channel), begin, launch);
-    return serve_worker(std::move(launcher), launch, backend);
+    if (!std::getenv("DISPLAY")) {
+        launcher.send(startup(launch.id, false, 6, "local X11 DISPLAY is unavailable"));
+        flush_until(launcher, Clock::now() + 500ms);
+        return 1;
+    }
+    return run_graphical_worker(std::move(launcher), launch, std::move(channel), begin);
 }
 
 }  // namespace xgshell::s01::local

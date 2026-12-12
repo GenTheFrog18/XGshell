@@ -56,21 +56,22 @@ SessionController::SessionController(Role role, Deadline now, SessionTiming timi
     }
 }
 
-bool SessionController::queue(Opcode opcode, std::string frame, WireError error) {
+bool SessionController::queue(Opcode opcode, std::string frame, WireError error, std::uint64_t release) {
     if (error != WireError::None || output_.size() >= control_frames ||
         frame.size() > control_bytes - queued_bytes_) return false;
     queued_bytes_ += frame.size();
-    output_.push_back({opcode, std::move(frame)});
+    output_.push_back({opcode, std::move(frame), 0, release});
     return true;
 }
 
 bool SessionController::send(Opcode opcode, std::string_view payload) {
     std::string frame;
-    const auto error = codec_.send(opcode, payload, frame);
+    const auto error = codec_.send(opcode, payload, frame, true);
     return queue(opcode, std::move(frame), error);
 }
 
 std::string_view SessionController::outgoing() const {
+    if (!selected_media_.empty()) return selected_media_;
     if (output_.empty()) return {};
     const auto& item = output_.front();
     return std::string_view(item.frame).substr(item.written);
@@ -82,16 +83,24 @@ void SessionController::written(std::size_t bytes, Deadline now) {
         fail(SessionFailure::Local, false, now);
         return;
     }
+    if (!selected_media_.empty()) {
+        selected_media_.remove_prefix(bytes);
+        if (selected_media_.empty() && codec_.chunk_written() != WireError::None) media_failure(10, now);
+        return;
+    }
     auto& item = output_.front();
     item.written += bytes;
     if (item.written != item.frame.size()) return;
     const auto opcode = item.opcode;
+    const auto release = item.release_on_write;
     queued_bytes_ -= item.frame.size();
     output_.pop_front();
+    if (release && codec_.transfers()->release_object(release) != WireError::None) media_failure(10, now);
     if (opcode == Opcode::HelloAck) arm_peer(now);
     if (opcode == Opcode::Ping && challenge_) challenge_->published = true;
     if (opcode == Opcode::Launch) {
         launch_written_ = true;
+        last_request_ = launch_->request;
         if (!timing_.wait_forever) startup_due_ = now + timing_.display_start;
     }
 }
@@ -107,10 +116,14 @@ void SessionController::after_input(Deadline now) {
         if (!queue(Opcode::Select, std::move(frame), error)) fail(SessionFailure::Bootstrap, true, now);
     } else if (role_ == Role::Server && codec_.phase() == SessionPhase::Confirmation) {
         const auto error = codec_.send_ack(frame);
-        if (!queue(Opcode::HelloAck, std::move(frame), error)) fail(SessionFailure::Bootstrap, true, now);
+        if (!queue(Opcode::HelloAck, std::move(frame), error) ||
+            (media_pool_ && codec_.enable_transfers(*media_pool_) != WireError::None)) {
+            fail(SessionFailure::Bootstrap, true, now);
+        }
     } else if (role_ == Role::Client && codec_.phase() == SessionPhase::Negotiated) {
         arm_peer(now);
-        if (!send(Opcode::Launch, payload_for(*launch_))) fail(SessionFailure::Bootstrap, true, now);
+        if ((media_pool_ && codec_.enable_transfers(*media_pool_) != WireError::None) ||
+            !send(Opcode::Launch, payload_for(*launch_))) fail(SessionFailure::Bootstrap, true, now);
     }
 }
 
@@ -126,7 +139,12 @@ void SessionController::receive(std::string_view bytes, Deadline now) {
         }
         return WireError::None;
     };
-    sink.frame = [&](const Header& header, std::string_view payload) { return handle(header, payload, now); };
+    sink.frame = [&](const Header& header, std::string_view payload) {
+        const auto status = handle(header, payload, now);
+        return status == WireError::None && media_sink_.frame ? media_sink_.frame(header, payload) : status;
+    };
+    sink.begin_chunk = media_sink_.begin_chunk;
+    sink.chunk_data = media_sink_.chunk_data;
     if (const auto error = codec_.receive(bytes, sink); error != WireError::None) {
         fail(SessionFailure::Protocol, true, now, protocol_code(error));
         return;
@@ -143,6 +161,7 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
         if (error == WireError::None) {
             launch_ = std::move(request);
             launch_written_ = true;
+            last_request_ = launch_->request;
         }
         return error;
     }
@@ -171,6 +190,8 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
     }
     case Opcode::Stop:
         stop_request_ = reader.u64();
+        if (stop_request_ <= last_request_) return WireError::InvalidState;
+        last_request_ = stop_request_;
         arm_stop(now);
         break;
     case Opcode::Error:
@@ -197,8 +218,13 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
         reader.u64();
         count_windows(reader.u32(), now);
         break;
+    case Opcode::WindowRequest: {
+        const auto request = reader.u64();
+        if (!media_sink_.frame || request <= last_request_) return WireError::InvalidState;
+        last_request_ = request;
+        break;
+    }
     case Opcode::Input:
-    case Opcode::WindowRequest:
     case Opcode::RefreshRequest:
     case Opcode::ResyncRequired:
         // No target handler exists until the graphical milestones. In
@@ -284,10 +310,69 @@ void SessionController::transport_lost(bool can_report, Deadline now) {
     fail(wire == WireError::Truncated ? SessionFailure::Protocol : SessionFailure::Transport,
          can_report, now);
     if (!can_report) {
+        selected_media_ = {};
         output_.clear();
         queued_bytes_ = 0;
     }
     if (role_ == Role::Client || !launch_) ended_ = true;
+}
+
+void SessionController::enable_media(protocol::ReservationPool pool, protocol::FrameSink sink) {
+    media_pool_ = std::move(pool);
+    media_sink_ = std::move(sink);
+}
+
+bool SessionController::publish(Opcode opcode, std::string_view payload, Deadline now) {
+    if (send(opcode, payload)) return true;
+    media_failure(5, now);
+    return false;
+}
+
+bool SessionController::offer(std::string_view descriptor, Reservation charge, std::string bytes, Deadline now) {
+    std::string frame;
+    const auto error = codec_.send_offer(descriptor, std::move(charge), std::move(bytes), frame);
+    if (queue(Opcode::Offer, std::move(frame), error)) return true;
+    media_failure(5, now);
+    return false;
+}
+
+bool SessionController::media_control(const MediaControl& control, Deadline now) {
+    std::string frame;
+    const auto error = codec_.send_transfer(control, frame);
+    const auto release = role_ == Role::Server && (control.opcode == Opcode::End || control.opcode == Opcode::Abort)
+        ? control.id : 0;
+    if (queue(control.opcode, std::move(frame), error, release)) return true;
+    media_failure(10, now);
+    return false;
+}
+
+bool SessionController::select_media(std::uint64_t id, Deadline now) {
+    if (!outgoing().empty() || stopping() || !transfers() || !transfers()->next_chunk(id)) return false;
+    if (codec_.select_chunk(id, selected_media_) == WireError::None) return true;
+    media_failure(10, now);
+    return false;
+}
+
+void SessionController::media_failure(std::uint16_t code, Deadline now) {
+    fail(SessionFailure::Protocol, true, now, code);
+    // Unsettled media cannot be followed by a clean EXIT. Close the stream
+    // after best effort ERROR while the runtime owner performs local cleanup.
+    ended_ = true;
+}
+
+bool SessionController::request_window_close(std::uint64_t id, std::uint64_t epoch) {
+    if (role_ != Role::Client || !started() || stopping() || ended() ||
+        last_request_ == std::numeric_limits<std::uint64_t>::max()) return false;
+    std::string payload;
+    append(payload, last_request_ + 1);
+    append(payload, id);
+    append(payload, epoch);
+    append(payload, std::uint8_t{1});
+    append(payload, std::uint32_t{0});
+    append(payload, std::uint32_t{0});
+    if (!send(Opcode::WindowRequest, payload)) return false;
+    ++last_request_;
+    return true;
 }
 
 bool SessionController::report_stage(unsigned stage, Deadline now) {
@@ -331,16 +416,16 @@ bool SessionController::request_stop(unsigned reason, Deadline now) {
         ended_ = true;
         return true;
     }
-    if (launch_->request == std::numeric_limits<std::uint64_t>::max()) return false;
+    if (last_request_ == std::numeric_limits<std::uint64_t>::max()) return false;
     std::string payload;
-    append(payload, launch_->request + 1);
+    append(payload, last_request_ + 1);
     append(payload, static_cast<std::uint16_t>(reason));
     append(payload, std::uint16_t{0});
     if (!send(Opcode::Stop, payload)) {
         fail(SessionFailure::Local, true, now);
         return false;
     }
-    stop_request_ = launch_->request + 1;
+    stop_request_ = ++last_request_;
     arm_stop(now);
     return true;
 }

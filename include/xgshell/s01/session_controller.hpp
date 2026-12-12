@@ -49,6 +49,17 @@ public:
     bool request_stop(unsigned reason, Deadline now);
     void report_error(std::uint16_t stage, std::uint16_t code, Deadline now);
     void report_exit(RemoteExit result, Deadline now);
+    // Configure before negotiation. Control frames remain ahead of each new
+    // chunk, while a chunk already selected keeps its indivisible wire order.
+    void enable_media(protocol::ReservationPool pool, protocol::FrameSink sink = {});
+    const std::optional<protocol::Selection>& selection() const { return codec_.selection(); }
+    protocol::TransferLedger* transfers() { return codec_.transfers(); }
+    bool publish(protocol::Opcode opcode, std::string_view payload, Deadline now);
+    bool offer(std::string_view descriptor, protocol::Reservation charge, std::string bytes, Deadline now);
+    bool media_control(const protocol::MediaControl& control, Deadline now);
+    bool select_media(std::uint64_t id, Deadline now);
+    void media_failure(std::uint16_t code, Deadline now);
+    bool request_window_close(std::uint64_t id, std::uint64_t epoch);
 
     unsigned stage() const { return stage_; }
     bool started() const { return first_content_; }
@@ -65,10 +76,11 @@ private:
         protocol::Opcode opcode;
         std::string frame;
         std::size_t written = 0;
+        std::uint64_t release_on_write = 0;
     };
     struct Challenge { std::uint64_t id; std::uint64_t nonce; Deadline due; bool published = false; };
 
-    bool queue(protocol::Opcode opcode, std::string frame, protocol::WireError error);
+    bool queue(protocol::Opcode opcode, std::string frame, protocol::WireError error, std::uint64_t release = 0);
     bool send(protocol::Opcode opcode, std::string_view payload);
     protocol::WireError handle(const protocol::Header& header, std::string_view payload, Deadline now);
     void arm_peer(Deadline now);
@@ -83,6 +95,9 @@ private:
     std::optional<protocol::LaunchRequest> launch_;
     std::deque<Pending> output_;
     std::size_t queued_bytes_ = 0;
+    std::string_view selected_media_;
+    std::optional<protocol::ReservationPool> media_pool_;
+    protocol::FrameSink media_sink_;
     Deadline bootstrap_due_;
     std::optional<Deadline> startup_due_, ping_due_, stop_due_, grace_due_;
     std::optional<Challenge> challenge_;
@@ -90,6 +105,7 @@ private:
     std::optional<RemoteExit> exit_;
     std::optional<bool> local_cleanup_;
     std::uint64_t serial_ = 0, peer_serial_ = 0, stop_request_ = 0;
+    std::uint64_t last_request_ = 0;
     unsigned stage_ = 0;
     bool launch_written_ = false, first_content_ = false, positive_count_ = false, ended_ = false;
     SessionFailure failure_ = SessionFailure::None;
@@ -101,7 +117,8 @@ private:
 // On a terminal outcome it performs the channel's bounded local child cleanup.
 void advance_client(SshChannel& channel, SessionController& controller, Deadline now);
 
-int run_controlled_stdio_session(SessionTiming timing = {});
+int run_controlled_stdio_session(SessionTiming timing = {}, bool graphics = false);
 int run_readiness_probe(const char* mode);
+int run_capture_source();
 
 }  // namespace xgshell::s01

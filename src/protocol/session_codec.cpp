@@ -91,6 +91,14 @@ WireError SessionCodec::allow(Opcode opcode, Role sender) const {
             ? WireError::None : invalid;
     }
     if (phase_ == SessionPhase::Stopping) {
+        // The peer may have published lifecycle or an offer before seeing our
+        // STOP. A client can drain/reject those without opening new media.
+        if (local_ == Role::Client && sender == Role::Server && transfers_ &&
+            (opcode == Opcode::Offer || opcode == Opcode::Stage || opcode == Opcode::WindowCreate ||
+             opcode == Opcode::WindowGeometry || opcode == Opcode::WindowDestroy ||
+             opcode == Opcode::SourceInvalidate || opcode == Opcode::ManagedCount || opcode == Opcode::RequestState)) {
+            return WireError::None;
+        }
         return opcode == Opcode::Exit || drain_control(opcode) ? WireError::None : invalid;
     }
     if (opcode == Opcode::Hello || opcode == Opcode::Select || opcode == Opcode::HelloAck ||
@@ -187,12 +195,12 @@ WireError SessionCodec::apply(Opcode opcode, std::string_view payload) {
     return WireError::None;
 }
 
-WireError SessionCodec::send(Opcode opcode, std::string_view payload, std::string& frame) {
+WireError SessionCodec::send(Opcode opcode, std::string_view payload, std::string& frame, bool queued) {
     if (opcode == Opcode::Hello || opcode == Opcode::Select || opcode == Opcode::HelloAck) {
         return WireError::InvalidState;
     }
     if (opcode == Opcode::Offer || drain_control(opcode)) return WireError::MediaNotAdmitted;
-    return emit(opcode, payload, frame);
+    return emit(opcode, payload, frame, {}, queued);
 }
 
 WireError SessionCodec::enable_transfers(ReservationPool pool) {
@@ -243,10 +251,10 @@ WireError SessionCodec::chunk_written() {
 }
 
 WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::string& frame,
-                             const std::function<WireError()>& commit) {
+                             const std::function<WireError()>& commit, bool queued) {
     // A broken read half does not necessarily close the write half. Allow one
     // best-effort fatal report while the session is still able to send it.
-    if ((eof_ && opcode != Opcode::Error) || !selected_frame_.empty()) return WireError::InvalidState;
+    if ((eof_ && opcode != Opcode::Error) || (!queued && !selected_frame_.empty())) return WireError::InvalidState;
     if (reader_.error() != WireError::None && opcode != Opcode::Error) return reader_.error();
     if (const auto error = allow(opcode, local_); error != WireError::None) return error;
     const bool negotiated = phase_ == SessionPhase::Negotiated || phase_ == SessionPhase::Launching ||

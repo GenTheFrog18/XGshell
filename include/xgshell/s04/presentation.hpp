@@ -4,6 +4,7 @@
 
 #include <array>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -80,12 +81,14 @@ public:
     PresentStatus withdraw(Lifetime id, std::uint64_t epoch);
     PresentStatus destroy(Lifetime id);
     PresentStatus expect_refresh(Lifetime id, std::uint64_t epoch, std::uint64_t request);
+    void on_close(std::function<void(Lifetime, std::uint64_t)> request);
 
     PreparedFull prepare(const FullFrame& frame);
     PresentStatus cancel(const std::shared_ptr<const FullPermit>& permit);
     // Bytes remain immutable for the duration of the call. A successful
     // commit owns a separate QImage and reports first content at most once.
-    CommittedFull commit(const std::shared_ptr<const FullPermit>& permit, std::string_view bytes);
+    CommittedFull commit(const std::shared_ptr<const FullPermit>& permit, std::string_view bytes,
+                         const std::function<bool()>& still_current = {});
     std::optional<std::uintptr_t> native_window(Lifetime id) const;
 
 private:

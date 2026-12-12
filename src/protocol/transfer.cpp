@@ -272,6 +272,14 @@ bool TransferLedger::discarding(std::uint64_t id) const {
     return item != active_.end() && item->second.canceled;
 }
 
+std::optional<TransferProgress> TransferLedger::progress(std::uint64_t id) const {
+    const auto found = active_.find(id);
+    if (found == active_.end()) return {};
+    const auto& transfer = found->second;
+    return TransferProgress{transfer.complete, transfer.credited, transfer.admitted,
+                            transfer.canceled, transfer.barrier.has_value()};
+}
+
 WireError TransferLedger::present(std::uint64_t id, const Reservation& consumer,
                                   const std::function<bool(const MediaOffer&)>& commit) {
     const auto item = active_.find(id);

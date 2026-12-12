@@ -154,9 +154,10 @@ Builds now include the `xgshell` client. Use `xgshell --help` for launch syntax.
 The launcher starts an independent worker and passes the SSH destination and
 literal arguments over a private inherited socket. The worker owns SSH and
 publishes a session socket only after local presentation accepts its first
-qualifying image. The presentation integration is pending, so the current
-client can exercise startup and report failure but cannot complete a graphical
-launch. Interactive authentication from the worker remains pending. Use an
+qualifying image. The client requires a local X11 display and the Qt `xcb`
+platform plugin. The first graphical slice shows one complete image from a
+remote window. Live updates, resize synchronization, and remote input are
+outside this slice. Interactive authentication from the worker remains pending. Use an
 already enrolled host key and configured key or authentication agent for
 transport tests. The `--debug` flag can display bounded SSH diagnostics.
 
@@ -202,7 +203,9 @@ pixels. Post the completed data to the GUI thread and call `commit` there.
 The owner checks the permit, lifetime, epoch, generation, capture serial,
 request correlation and image layout before replacing the backing. Only the
 first qualifying native window with accepted full content returns a
-first-content event. SSH integration will consume that event in M3-03.
+first-content event. The client worker uses that event to finish launch.
+Closing the local window requests cooperative closure from the remote
+application when it supports `WM_DELETE_WINDOW`.
 
 Run `ctest --output-on-failure -R '^presentation_'` for presentation tests.
 Enable `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON` to include the real `xcb` test

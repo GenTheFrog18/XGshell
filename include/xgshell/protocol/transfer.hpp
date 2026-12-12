@@ -64,6 +64,14 @@ struct MediaControl {
     MediaOutcome outcome = MediaOutcome::None;
 };
 
+struct TransferProgress {
+    std::uint32_t complete;
+    std::uint32_t credited;
+    bool admitted;
+    bool canceled;
+    bool barrier;
+};
+
 // Only the connection owner mutates a ledger. Retained reservations can be
 // released by worker threads. The pool must also charge active consumer owners.
 class TransferLedger {
@@ -96,6 +104,7 @@ public:
     // Receiver calls this only after copying to reserved assembly or discarding.
     WireError free_staging(std::uint64_t id, std::uint32_t prefix);
     bool discarding(std::uint64_t id) const;
+    std::optional<TransferProgress> progress(std::uint64_t id) const;
 
     // The consumer owner supplies a separate charge for retained pixels and one
     // synchronous recheck-and-commit operation. Callbacks must not reenter the ledger.

@@ -153,7 +153,10 @@ int finish(xgshell::s01::SessionSupervisor* supervisor, bool keep_runtime,
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--stdio-v1") {
-        return xgshell::s01::run_controlled_stdio_session();
+        return xgshell::s01::run_controlled_stdio_session({}, true);
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--capture-first-v1") {
+        return xgshell::s01::run_capture_source();
     }
     if (argc == 3 && std::string_view(argv[1]) == "--readiness-probe-v1") {
         return xgshell::s01::run_readiness_probe(argv[2]);

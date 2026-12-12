@@ -45,7 +45,7 @@ struct Backing {
 
 class SurfaceWidget final : public QWidget {
 public:
-    explicit SurfaceWidget(SurfaceRole role) : QWidget(nullptr, flags(role)) {
+    SurfaceWidget(SurfaceRole role, std::function<void()> close) : QWidget(nullptr, flags(role)), close_(std::move(close)) {
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_ShowWithoutActivating);
         // Set before native creation so an alpha-bearing image can be used
@@ -71,9 +71,9 @@ public:
     }
 protected:
     void closeEvent(QCloseEvent* event) override {
-        // M4 will route close through the remote WM. A local close must
-        // not manufacture remote withdrawal or kill the application.
+        // The remote application decides whether to close, including prompts.
         event->ignore();
+        if (close_) close_();
     }
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
@@ -87,6 +87,7 @@ protected:
 private:
     Backing backing_;
     bool initial_size_ = false;
+    std::function<void()> close_;
 };
 
 unsigned channels(FullFrame::Format format) {
@@ -151,6 +152,7 @@ struct Presentation::State {
     std::map<Lifetime, Entry> entries;
     Lifetime newest = 0;
     bool first_reported = false;
+    std::function<void(Lifetime, std::uint64_t)> close;
 };
 
 FullPermit::FullPermit(FullFrame frame, protocol::Reservation reservation)
@@ -192,7 +194,12 @@ PresentStatus Presentation::announce(const Surface& surface) {
 
     State::Entry entry;
     entry.surface = surface;
-    entry.widget = std::make_unique<SurfaceWidget>(surface.role);
+    entry.widget = std::make_unique<SurfaceWidget>(surface.role, [this, id = surface.id] {
+        const auto found = state_->entries.find(id);
+        if (found != state_->entries.end() && found->second.active && found->second.generation && state_->close) {
+            state_->close(id, found->second.surface.epoch);
+        }
+    });
     entry.widget->setWindowTitle(QString::fromUtf8(surface.title.data(), static_cast<qsizetype>(surface.title.size())));
     if (!entry.widget->winId() || !entry.widget->windowHandle()) return PresentStatus::Platform;
     if (const auto owner = state_->entries.find(surface.owner); owner != state_->entries.end()) {
@@ -201,6 +208,10 @@ PresentStatus Presentation::announce(const Surface& surface) {
     state_->entries.emplace(surface.id, std::move(entry));
     state_->newest = surface.id;
     return PresentStatus::Accepted;
+}
+
+void Presentation::on_close(std::function<void(Lifetime, std::uint64_t)> request) {
+    if (gui_owner()) state_->close = std::move(request);
 }
 
 PresentStatus Presentation::geometry(Lifetime id, std::uint64_t epoch, unsigned width, unsigned height) {
@@ -291,7 +302,8 @@ PresentStatus Presentation::cancel(const std::shared_ptr<const FullPermit>& perm
     return PresentStatus::Accepted;
 }
 
-CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& permit, std::string_view bytes) {
+CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& permit, std::string_view bytes,
+                                   const std::function<bool()>& still_current) {
     if (!gui_owner()) return {PresentStatus::WrongThread, {}};
     if (!permit) return {PresentStatus::Invalid, {}};
     const auto& frame = permit->frame();
@@ -319,6 +331,7 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
 
     // The GUI thread owns this whole commit. No event loop is entered between
     // validating the permit and replacing the authoritative image.
+    if (still_current && !still_current()) return {PresentStatus::Stale, {}};
     entry.generation = frame.generation;
     entry.capture = frame.capture;
     entry.refresh = 0;
