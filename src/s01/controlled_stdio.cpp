@@ -1,6 +1,7 @@
 #include "xgshell/s01/session_controller.hpp"
 #include "xgshell/s01/session_supervisor.hpp"
 #include "s01/capture_bridge.hpp"
+#include "s01/host_quota.hpp"
 #include "s01/transfer_deadline.hpp"
 #include "protocol/bytes.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
@@ -110,7 +111,7 @@ private:
         }
         stage_ = 3;
         if (canceled()) return;
-        if (graphics_ && !capture_.start(supervisor.resources(), compression_limit)) {
+        if (graphics_ && !capture_.start(supervisor.resources(), compression_limit, quota_->descriptor())) {
             result_.error_stage = 3;
             result_.error_code = 13;
             return;
@@ -158,6 +159,15 @@ private:
     void run(const protocol::LaunchRequest& launch, std::uint32_t compression_limit) {
         std::unique_ptr<SessionSupervisor> supervisor;
         try {
+            if (graphics_) {
+                quota_.emplace(remote_quota_mib);
+                if (!*quota_) {
+                    result_.error_stage = 3;
+                    result_.error_code = 5;
+                    finished_ = true;
+                    return;
+                }
+            }
             auto resources = private_resources();
             if (resources) {
                 supervisor = std::make_unique<SessionSupervisor>(std::move(*resources));
@@ -190,6 +200,7 @@ private:
     std::atomic<unsigned> stage_{2};
     RuntimeResult result_;
     bool graphics_;
+    std::optional<HostQuota> quota_;
     CaptureBridge capture_;
     std::thread worker_;
 };
@@ -280,7 +291,7 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
     protocol::Hello capabilities;
     if (graphics && protocol::lz4_available()) capabilities.supported |= protocol::lz4_capability;
     SessionController peer(protocol::Role::Server, Clock::now(), timing, std::nullopt, capabilities);
-    protocol::ReservationPool pool(128U * 1024U * 1024U);
+    protocol::ReservationPool pool(remote_media_mib * 1024U * 1024U);
     RuntimeOwner runtime(graphics, pool);
     VisibleSlice slice;
     if (graphics) {

@@ -38,7 +38,7 @@ class CaptureBridge {
 public:
     explicit CaptureBridge(protocol::ReservationPool pool) : pool_(std::move(pool)) {}
     ~CaptureBridge();
-    bool start(const SessionResources& resources, std::uint32_t compression_limit);
+    bool start(const SessionResources& resources, std::uint32_t compression_limit, int quota_fd);
     bool step();
     bool stop();
     std::optional<CapturedWindow> take();

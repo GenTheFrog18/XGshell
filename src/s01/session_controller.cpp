@@ -13,6 +13,21 @@ namespace {
 using namespace protocol;
 constexpr std::size_t control_bytes = 256 * 1024;
 constexpr std::size_t control_frames = 64;
+constexpr std::size_t critical_bytes = 64 * 1024;
+constexpr std::size_t critical_frames = 8;
+
+bool critical_control(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::Hello: case Opcode::Select: case Opcode::HelloAck: case Opcode::Launch:
+    case Opcode::Ping: case Opcode::Pong: case Opcode::Error: case Opcode::Stop: case Opcode::Exit:
+    case Opcode::Admit: case Opcode::Reject: case Opcode::End:
+    case Opcode::Cancel: case Opcode::Abort: case Opcode::CreditReturn: case Opcode::Settled:
+    case Opcode::SourceInvalidate: case Opcode::WindowDestroy:
+        return true;
+    default:
+        return false;
+    }
+}
 
 bool needs_publication(Opcode pending, Opcode received) {
     return (pending == Opcode::Hello && received == Opcode::Select) ||
@@ -57,8 +72,12 @@ SessionController::SessionController(Role role, Deadline now, SessionTiming timi
 }
 
 bool SessionController::queue(Opcode opcode, std::string frame, WireError error, std::uint64_t release) {
-    if (error != WireError::None || output_.size() >= control_frames ||
-        frame.size() > control_bytes - queued_bytes_) return false;
+    const bool critical = critical_control(opcode);
+    const auto frames = critical ? control_frames : control_frames - critical_frames;
+    const auto bytes = critical ? control_bytes : control_bytes - critical_bytes;
+    // Reserve room for essential frames without reordering anything already queued.
+    if (error != WireError::None || output_.size() >= frames || queued_bytes_ > bytes ||
+        frame.size() > bytes - queued_bytes_) return false;
     queued_bytes_ += frame.size();
     output_.push_back({opcode, std::move(frame), 0, release});
     return true;

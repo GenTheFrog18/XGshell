@@ -1,4 +1,5 @@
 #include "s01/local_worker.hpp"
+#include "s01/host_quota.hpp"
 #include "s01/transfer_deadline.hpp"
 
 #include "protocol/bytes.hpp"
@@ -51,7 +52,7 @@ struct Job {
 class GraphicalWorker final : public WorkerBackend {
 public:
     GraphicalWorker(std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start)
-        : pool_(160U * 1024U * 1024U), identity_(launch.id),
+        : pool_(local_media_mib * 1024U * 1024U), identity_(launch.id),
           io_([this, link = std::move(channel), launch, start]() mutable {
               run(std::move(link), launch, start);
           }) {}

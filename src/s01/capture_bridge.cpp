@@ -1,4 +1,5 @@
 #include "s01/capture_bridge.hpp"
+#include "s01/host_quota.hpp"
 
 #include "protocol/bytes.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
@@ -460,7 +461,7 @@ int run_capture_source() {
     auto observer = s02::X11WindowObserver::open(std::getenv("DISPLAY"));
     if (!observer) return 6;
     s03::CaptureStatus status{};
-    auto capture = s03::FullCapture::open(*observer, ReservationPool(80U * 1024U * 1024U), status);
+    auto capture = s03::FullCapture::open(*observer, ReservationPool(capture_media_mib * 1024U * 1024U), status);
     if (!capture) return 13;
     const auto result = DisplaySession(*observer, *capture).run();
     // Preserve an unsafe input failure across the private helper boundary.
@@ -470,7 +471,7 @@ int run_capture_source() {
 
 CaptureBridge::~CaptureBridge() { stop(); }
 
-bool CaptureBridge::start(const SessionResources& resources, std::uint32_t compression_limit) {
+bool CaptureBridge::start(const SessionResources& resources, std::uint32_t compression_limit, int quota_fd) {
     compression_limit_ = compression_limit;
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return false;
@@ -478,7 +479,7 @@ bool CaptureBridge::start(const SessionResources& resources, std::uint32_t compr
     child_.label = "capture helper";
     const ChildStreams streams{fds[1], fds[1], STDERR_FILENO};
     const bool started = spawn_child(child_, {"/proc/self/exe", "--capture-first-v1"},
-        {{"DISPLAY", resources.display}, {"XAUTHORITY", resources.xauthority}}, -1, -1, nullptr, &streams);
+        {{"DISPLAY", resources.display}, {"XAUTHORITY", resources.xauthority}}, -1, quota_fd, nullptr, &streams);
     ::close(fds[1]);
     if (started) pipe_ = fds[0];
     else ::close(fds[0]);

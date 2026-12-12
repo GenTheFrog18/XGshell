@@ -98,6 +98,48 @@ void local_timers() {
     check(display.failure() == SessionFailure::DisplayTimeout, "display startup deadline did not fire");
 }
 
+void terminal_controls_keep_queue_capacity() {
+    const Deadline zero{};
+    SessionController server(Role::Server, zero, quick_timing());
+    SessionController client(Role::Client, zero, quick_timing(), request());
+    server.enable_media(ReservationPool(8 * 1024 * 1024));
+    client.enable_media(ReservationPool(8 * 1024 * 1024));
+    handshake(server, client, zero);
+    for (unsigned stage : {3, 4, 5}) {
+        check(server.report_stage(stage, zero), "stage before control backlog");
+        deliver(server, client, zero);
+    }
+    check(client.first_content_accepted(zero), "fixture startup accepted");
+    std::string body;
+    append(body, std::uint64_t{1});
+    append(body, std::uint64_t{1});
+    append(body, std::uint8_t{1});
+    append(body, std::uint32_t{0});
+    append(body, std::uint32_t{0});
+    unsigned count = 0;
+    while (count < 65 && client.request(Opcode::WindowRequest, body)) ++count;
+    check(count == 56, "ordinary frames stop before consuming the reserve");
+    client.tick(zero + 50ms); // Queue a scheduled heartbeat into the reserve.
+    check(client.failure() == SessionFailure::None && client.request_stop(1, zero + 50ms),
+          "heartbeat and STOP fit despite ordinary backlog");
+    const auto time = zero + 50ms;
+    for (unsigned i = 0; i < count; ++i) {
+        Reader header(client.outgoing());
+        header.u32();
+        header.u16();
+        check(header.u16() == static_cast<unsigned>(Opcode::WindowRequest), "FIFO keeps ordinary requests intact");
+        client.written(client.outgoing().size(), time);
+    }
+    for (const auto expected : {Opcode::Ping, Opcode::Stop}) {
+        Reader header(client.outgoing());
+        header.u32();
+        header.u16();
+        check(header.u16() == static_cast<unsigned>(expected), "essential order preserved");
+        client.written(client.outgoing().size(), time);
+    }
+    check(client.outgoing().empty(), "all essential frames written");
+}
+
 void watchdogs() {
     const Deadline zero{};
     auto timing = quick_timing();
@@ -403,6 +445,7 @@ int main(int argc, char** argv) {
         } else {
             local_timers();
             watchdogs();
+            terminal_controls_keep_queue_capacity();
             terminal_results();
             grace_after_accepted_content();
         }

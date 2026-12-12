@@ -34,8 +34,9 @@ endif()
 
 add_library(xgshell_process
     src/s01/child_process.cpp
+    src/s01/host_quota.cpp
 )
-target_include_directories(xgshell_process PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(xgshell_process PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
 target_compile_options(xgshell_process PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(xgshell_ssh
@@ -100,6 +101,13 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(xgshell-host-quota-test tests/host_quota_test.cpp)
+    target_include_directories(xgshell-host-quota-test PRIVATE src)
+    target_link_libraries(xgshell-host-quota-test PRIVATE xgshell_process)
+    target_compile_options(xgshell-host-quota-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME host_quota_leases COMMAND xgshell-host-quota-test)
+    set_tests_properties(host_quota_leases PROPERTIES TIMEOUT 15)
+
     add_executable(xgshell-lz4-blocks-test tests/lz4_blocks_test.cpp)
     target_link_libraries(xgshell-lz4-blocks-test PRIVATE xgshell_protocol)
     target_compile_options(xgshell-lz4-blocks-test PRIVATE -Wall -Wextra -Wpedantic)

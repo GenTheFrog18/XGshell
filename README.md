@@ -272,3 +272,21 @@ before sending another frame. At that boundary the scheduler serves queued
 controls before selecting media. Eligible transfers rotate by transfer ID.
 The live capture path currently offers one graphics object at a time. Its
 capture loop rotates through windows after settlement.
+
+## Host resource budget
+
+Each graphical worker reserves its tracked memory budget before starting SSH
+or preparing a private display. Workers under the same Linux user share a
+provisional 2 GiB allowance on a host. A colocated client and server count
+against the same allowance. A local client reserves 176 MiB and a remote
+server reserves 224 MiB, including their media pools and an allowance for
+control data. If the budget cannot be acquired, the new session reports a
+resource error. Existing sessions retain their reservations.
+
+The owner-private registry uses `/run/user/<uid>/xgshell-quota/quota`, with
+`/tmp/xgshell-<uid>/quota` as the fallback if the user runtime directory is
+absent. Linux releases byte-range locks when the last descriptor closes,
+including on process exit. The capture helper holds the server lease while
+it owns charged pixels. Keep the registry file in place while sessions may
+be active. The allowance governs XGshell's tracked allocations. Inspect host
+PSS and CPU separately for the application, Xvfb, SSH and desktop dependencies.

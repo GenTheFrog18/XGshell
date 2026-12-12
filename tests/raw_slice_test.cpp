@@ -411,13 +411,15 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
     const bool updates = mode == "updates" || mode == "recovery";
     const bool menu = mode == "qtmenu" || mode == "gtkmenu";
     const bool grace = mode == "grace";
+    const bool concurrent = mode.substr(0, 7) == "cohort-";
+    const bool fault = mode.substr(0, 6) == "fault-";
     launch.detach = grace;
     launch.id = *make_id();
     launch.destination = mode;
     launch.request.request = 1;
     launch.request.absolute_path = true;
     launch.request.executable = mode == "no-image" ? "/bin/sleep" : self;
-    if (mode == "positive" || updates) launch.request.arguments = {"--paint"};
+    if (mode == "positive" || updates || concurrent || fault) launch.request.arguments = {"--paint"};
     const auto build = fs::path(self).parent_path();
     if (mode == "qtmenu") launch.request.executable = build / "xgshell-menu-fixture";
     if (mode == "gtkmenu") {
@@ -425,7 +427,7 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
         launch.request.arguments = {(build / "menu_fixture.py").string()};
     }
     if (grace) launch.request.arguments = {"--grace"};
-    if (updates) launch.request.arguments.emplace_back(runtime);
+    if (updates || concurrent) launch.request.arguments.emplace_back(runtime);
     if (mode == "interactive") launch.request.arguments = {"--interactive", runtime};
     // Keep the windowless process alive through launch supervision, then let it exit normally.
     if (mode == "no-image") launch.request.arguments = {"0.5"};
@@ -437,7 +439,7 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
         Message event{};
         check(receive_until(*worker.terminal, event, Clock::now() + 12s) && event.kind == Kind::StartupResult &&
               matches_id(event.body, launch.id), "read typed startup verdict");
-        if (menu || grace || mode == "positive" || updates || mode == "interactive") {
+        if (menu || grace || concurrent || fault || mode == "positive" || updates || mode == "interactive") {
             if (event.body[16] != 0) {
                 Reader details(std::string_view(event.body).substr(17));
                 const auto code = details.u16();
@@ -506,9 +508,29 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
                 std::this_thread::sleep_for(3100ms);
                 check(pixels_match(draw.get(), found), "new window canceled previous grace");
             }
+            if (concurrent) {
+                const fs::path path(runtime);
+                std::ofstream(path / "ready").put('\n');
+                const auto until = Clock::now() + 15s;
+                while (!fs::exists(path.parent_path() / "release-cohort") && Clock::now() < until) {
+                    std::this_thread::sleep_for(20ms);
+                }
+                check(fs::exists(path.parent_path() / "release-cohort"), "cohort barrier released");
+                const auto reference = path / "reference-1";
+                const auto convergence = Clock::now() + 6s;
+                while (!fs::exists(reference) && Clock::now() < convergence) std::this_thread::sleep_for(20ms);
+                std::ifstream input(reference, std::ios::binary);
+                const std::string expected{std::istreambuf_iterator<char>(input), {}};
+                check(expected.size() == 1100U * 720U * 3U, "cohort received independent reference");
+                while (Clock::now() < convergence && !pixels_match(draw.get(), found, expected)) {
+                    std::this_thread::sleep_for(20ms);
+                }
+                check(pixels_match(draw.get(), found, expected), "cohort session converged to its own damage");
+            }
             const auto closed = Clock::now();
-            send_close(draw.get(), found);
-            check(receive_until(*worker.terminal, event, Clock::now() + 7s) && event.kind == Kind::SessionEnded,
+            if (fault) std::ofstream(fs::path(runtime) / "cut").put('\n');
+            else send_close(draw.get(), found);
+            check(receive_until(*worker.terminal, event, Clock::now() + (fault ? 110s : 7s)) && event.kind == Kind::SessionEnded,
                   "native close led to typed remote outcome");
             Reader body(std::string_view(event.body).substr(16));
             body.u64();
@@ -517,8 +539,15 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
             const auto status = body.i32();
             const auto cleanup = body.u8();
             std::cerr << "exit kind=" << kind << " status=" << status << " cleanup=" << +cleanup << std::endl;
-            check(kind == (grace ? 2 : 1) && status == (grace || menu ? 0 : 42) && cleanup == 0,
-                  "cooperative close result and cleanup");
+            if (fault) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - closed);
+                check(kind == 3 && status == 0, "interruption ends in typed failure");
+                check(elapsed >= 50s && elapsed <= 105s, "application watchdog ran within fixture window");
+                std::cerr << mode << " terminal after " << elapsed.count() << "ms" << std::endl;
+            } else {
+                check(kind == (grace ? 2 : 1) && status == (grace || menu ? 0 : 42) && cleanup == 0,
+                      "cooperative close result and cleanup");
+            }
         } else {
             check(event.body[16] == 1, "missing or invalid pixels cannot satisfy startup");
             // The invalid-image peer sends EXIT only after receiving a rejected settlement.
@@ -526,8 +555,9 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
             Reader details(std::string_view(event.body).substr(17));
             const auto code = details.u16();
             const auto detail = details.counted();
-            const bool confirmed = details.done() &&
-                detail == "remote application exited before locally accepted content";
+            const bool confirmed = details.done() && (mode == "quota-refusal"
+                ? code == 5 && detail == "local host resource budget unavailable"
+                : detail == "remote application exited before locally accepted content");
             if (!confirmed) std::cerr << mode << " startup failed code=" << code << " detail=" << detail << '\n';
             check(confirmed,
                   "refusal confirms a protocol EXIT before content");

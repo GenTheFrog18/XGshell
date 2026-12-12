@@ -1,4 +1,5 @@
 #include "s01/local_worker.hpp"
+#include "s01/host_quota.hpp"
 
 #include "protocol/bytes.hpp"
 
@@ -263,6 +264,12 @@ int worker_main(int fd, const std::string& config) {
     LaunchOptions launch;
     if (!receive_launch(fd, launch, begin + 5s)) return 1;
     Connection launcher(std::move(inherited), false);
+    const HostQuota quota(local_quota_mib);
+    if (!quota) {
+        launcher.send(startup(launch.id, false, 5, "local host resource budget unavailable"));
+        flush_until(launcher, Clock::now() + 500ms);
+        return 1;
+    }
     SshResult ssh;
     const auto canceled = [&] {
         pollfd watch{fd, POLLIN, 0};
