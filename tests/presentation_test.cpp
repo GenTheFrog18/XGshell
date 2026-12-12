@@ -183,6 +183,21 @@ void verify_native() {
     auto refreshed = rgb(2, 2, 2, 4);
     refreshed.request = 17;
     check(put(*client, refreshed, rgb_bytes(5, 10, 15)).status == PresentStatus::Accepted, "commit matching refresh");
+    auto region = rgb(2, 2, 2, 5);
+    region.stride = 0;
+    region.sequence = 2;
+    region.regions = {{2, 1, 1, 1, 3}};
+    check(client->prepare(region).status == PresentStatus::Stale, "region sequence gap is rejected before admission");
+    region.sequence = 1;
+    check(put(*client, region, std::string("\x31\x23\x12", 3)).status == PresentStatus::Accepted &&
+          painted(*dialog).pixelColor(2, 1) == QColor(0x31, 0x23, 0x12) &&
+          painted(*dialog).pixelColor(0, 0) == QColor(5, 10, 15), "apply only the accepted rectangle");
+    check(put(*client, rgb(2, 2, 3, 6), rgb_bytes(40, 50, 60)).status == PresentStatus::Accepted,
+          "new full replaces the old generation");
+    region.capture = 7;
+    region.sequence = 2;
+    check(client->prepare(region).status == PresentStatus::Stale &&
+          painted(*dialog).pixelColor(2, 1) == QColor(40, 50, 60), "old-generation region cannot repaint");
     check(client->withdraw(3, 2) == PresentStatus::Accepted && !popup->isVisible() &&
           client->prepare(alpha).status == PresentStatus::Stale, "withdrawn source is fenced");
     check(client->destroy(1) == PresentStatus::Accepted && !client->native_window(1) &&

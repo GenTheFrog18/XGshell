@@ -9,7 +9,7 @@
 namespace xgshell::s03 {
 
 enum class CaptureStatus {
-    Captured, Unavailable, Stale, Busy, ResourceLimit, Unsupported, X11Failure, Disconnected,
+    Captured, Unavailable, Stale, Busy, ResourceLimit, Unsupported, X11Failure, Disconnected, Unchanged,
 };
 enum class PixelFormat { Rgb24, PremultipliedRgba32 };
 enum class ReadMethod { SharedMemory, GetImage };
@@ -38,6 +38,7 @@ public:
     unsigned width() const { return width_; }
     unsigned height() const { return height_; }
     unsigned stride() const { return stride_; }
+    const std::optional<s02::Rect>& region() const { return region_; }
     PixelFormat format() const { return format_; }
     ReadMethod method() const { return method_; }
     bool fell_back() const { return fallback_; }
@@ -52,6 +53,7 @@ private:
     PixelFormat format_ = PixelFormat::Rgb24;
     ReadMethod method_ = ReadMethod::GetImage;
     bool fallback_ = false;
+    std::optional<s02::Rect> region_;
 };
 
 struct CaptureResult {
@@ -71,20 +73,31 @@ public:
 
     const CaptureCapabilities& capabilities() const { return capabilities_; }
     CaptureStatus track(s02::LifetimeId id, std::uint64_t epoch);
+    CaptureStatus track_damage(s02::LifetimeId id, std::uint64_t epoch);
     void forget(s02::LifetimeId id);
     CaptureResult capture(s02::LifetimeId id, std::uint64_t epoch,
                           ReadPreference preference = ReadPreference::PreferSharedMemory);
+    CaptureResult capture_changes(s02::LifetimeId id, std::uint64_t epoch);
 
 private:
     FullCapture(s02::X11WindowObserver& observer, protocol::ReservationPool pool, CaptureLimits limits);
     CaptureStatus current(s02::LifetimeId id, std::uint64_t epoch, s02::WindowRecord& record);
     CaptureStatus redirect(const s02::WindowRecord& record);
+    CaptureResult read(s02::LifetimeId id, std::uint64_t epoch, ReadPreference preference, bool changed_only);
+
+    struct Source {
+        s02::Xid xid;
+        unsigned long damage = 0;
+        bool changed = false;
+    };
 
     s02::X11WindowObserver& observer_;
     protocol::ReservationPool pool_;
     CaptureLimits limits_;
     CaptureCapabilities capabilities_;
-    std::map<s02::LifetimeId, s02::Xid> redirected_;
+    std::map<s02::LifetimeId, Source> redirected_;
+    int damage_event_ = 0;
+    bool watching_damage_ = false;
     std::uint64_t serial_ = 0;
 };
 

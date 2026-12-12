@@ -29,8 +29,8 @@ struct Job {
     std::uint64_t transfer = 0;
     std::uint32_t length = 0;
     std::atomic<Gate> gate{Gate::Open};
-    std::atomic<bool> ready{false}, gui_done{false}, fenced{false};
-    std::atomic<std::uint64_t> fence_epoch{0};
+    std::atomic<bool> ready{false}, gui_done{false};
+    bool inspected = false;
     bool prepared = false, accepted = false, first = false;
     std::shared_ptr<const s04::FullPermit> permit;
     Reservation loan;
@@ -62,6 +62,7 @@ public:
             job = job_;
         }
         if (job) service_widget(*job);
+        if (const auto epoch = fence_epoch_.exchange(0); epoch && gui_ && gui_id_) gui_->withdraw(gui_id_, epoch);
         QApplication::processEvents(QEventLoop::AllEvents, 2);
     }
     void stop(unsigned reason, Deadline) override {
@@ -76,24 +77,22 @@ public:
 
 private:
     void service_widget(Job& job) {
-        if (!gui_started_) {
-            gui_started_ = true;
-            s04::PresentStatus status{};
-            gui_ = s04::Presentation::open(identity_, job.profile, pool_, status);
-            if (gui_) gui_->on_close([this](auto, auto) { close_requested_ = true; });
-            s04::PreparedFull prepared{s04::PresentStatus::Invalid, {}};
-            if (gui_ && gui_->announce(job.surface) == s04::PresentStatus::Accepted &&
+        if (!job.inspected) {
+            job.inspected = true;
+            if (!gui_) {
+                s04::PresentStatus status{};
+                gui_ = s04::Presentation::open(identity_, job.profile, pool_, status);
+                if (gui_) gui_->on_close([this](auto, auto) { close_requested_ = true; });
+            }
+            if (gui_ && !gui_id_ && gui_->announce(job.surface) == s04::PresentStatus::Accepted &&
                 gui_->geometry(job.frame.id, job.frame.epoch, job.frame.width, job.frame.height) ==
                     s04::PresentStatus::Accepted) {
-                prepared = gui_->prepare(job.frame);
+                gui_id_ = job.frame.id;
             }
+            auto prepared = gui_id_ ? gui_->prepare(job.frame) : s04::PreparedFull{s04::PresentStatus::Invalid, {}};
             std::lock_guard<std::mutex> lock(mutex_);
             job.permit = std::move(prepared.permit);
             job.prepared = true;
-        }
-        if (job.fenced && !gui_fenced_) {
-            gui_fenced_ = true;
-            if (gui_) gui_->withdraw(job.frame.id, job.fence_epoch);
         }
         if (job.gui_done) return;
         if (job.gate == Gate::Revoked) {
@@ -141,11 +140,10 @@ private:
             const auto next = opcode == Opcode::SourceInvalidate ? reader.u64() : epoch + 1;
             invalidated_ = true;
             if (job_) {
-                job_->fence_epoch = next;
-                job_->fenced = true;
                 auto expected = Gate::Open;
                 job_->gate.compare_exchange_strong(expected, Gate::Revoked);
             }
+            fence_epoch_ = next;
         }
         return WireError::None;
     }
@@ -159,15 +157,15 @@ private:
             Reader reader(payload);
             const auto id = reader.u64();
             const auto* info = peer.transfers()->descriptor(id);
-            if (job_ || !info || info->kind != MediaKind::Full || info->compressed ||
+            if (job_ || !info || info->kind == MediaKind::Cursor || info->compressed ||
                 info->request || info->source != surface_.id || info->epoch != surface_.epoch ||
                 info->width != geometry_width_ || info->height != geometry_height_ || !geometry_width_ || invalidated_) {
                 return WireError::InvalidState;
             }
-            reader.take(68);
-            const auto stride = reader.u32();
+            const bool region = info->kind == MediaKind::Region;
+            reader.take(region ? 60 : 68);
+            const auto stride = region ? 0 : reader.u32();
             const auto format = reader.u8();
-            if (!reader.done()) return WireError::InvalidPayload;
             auto job = std::make_shared<Job>();
             job->surface = surface_;
             job->profile = peer.selection()->effective;
@@ -176,6 +174,14 @@ private:
             job->frame = {identity_, info->source, info->epoch, info->generation, info->sequence,
                           info->capture, info->request, info->width, info->height, stride,
                           format == 2 ? s04::FullFrame::Format::PremultipliedRgba32 : s04::FullFrame::Format::Rgb24};
+            if (region) {
+                const auto count = reader.u16(); // Already bounded by the wire validator.
+                job->frame.regions.reserve(count);
+                for (unsigned i = 0; i < count; ++i) {
+                    job->frame.regions.push_back({reader.u32(), reader.u32(), reader.u32(), reader.u32(), reader.u32()});
+                }
+            }
+            if (!reader.done()) return WireError::InvalidPayload;
             std::lock_guard<std::mutex> lock(mutex_);
             job_ = std::move(job);
             return WireError::None;
@@ -216,6 +222,7 @@ private:
             job.gate.compare_exchange_strong(expected, Gate::Revoked);
         }
         if (!progress->admitted) {
+            const bool lost_dependency = awaiting_baseline_ && !job.frame.regions.empty();
             bool prepared = false;
             bool reserved = false;
             {
@@ -223,13 +230,15 @@ private:
                 prepared = job.prepared;
                 reserved = static_cast<bool>(job.permit);
             }
-            if (!prepared && !stop) return;
-            if (stop || !reserved || ledger->reserve_receive(job.transfer, 0, [](const MediaOffer&) {
+            if (!prepared && !stop && !lost_dependency) return;
+            if (stop || lost_dependency || !reserved || ledger->reserve_receive(job.transfer, 0, [](const MediaOffer&) {
                     return true; // The GUI already checked this exact offer's identity and geometry.
                 }) != WireError::None) {
                 peer.media_control({Opcode::Reject, job.transfer, 0,
-                                    stop ? MediaReason::Canceled : MediaReason::Resource}, now);
+                                    stop ? MediaReason::Canceled : job.frame.regions.empty() ? MediaReason::Resource
+                                                                                           : MediaReason::Dependency}, now);
                 job.gate = Gate::Revoked;
+                finish_transfer(peer, job, false, now);
                 return;
             }
             job.loan = ledger->hold_object(job.transfer);
@@ -258,6 +267,25 @@ private:
         const bool settled = peer.media_control({Opcode::Settled, job.transfer, progress->complete, reason, outcome}, now);
         job.permit.reset(); // Persistent Qt backing keeps its own copy of the charge.
         if (settled && accepted && job.first) peer.first_content_accepted(now);
+        finish_transfer(peer, job, accepted, now);
+    }
+
+    void finish_transfer(SessionController& peer, const Job& job, bool accepted, Deadline now) {
+        const bool region = !job.frame.regions.empty();
+        if (!region && accepted) awaiting_baseline_ = false;
+        if (region && !accepted && !awaiting_baseline_ && !peer.stopping() && !peer.ended() && !invalidated_) {
+            awaiting_baseline_ = true;
+            std::string request;
+            append(request, job.frame.id);
+            append(request, job.frame.epoch);
+            append(request, job.frame.generation);
+            append(request, std::uint16_t{3}); // Lost update dependency.
+            peer.publish(Opcode::ResyncRequired, request, now);
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        job_.reset();
+        read_ = 0;
+        deadline_.reset();
     }
 
     void snapshot(SshChannel& channel, SessionController& peer, bool debug) {
@@ -312,7 +340,7 @@ private:
             do {
                 const auto now = Clock::now();
                 if (const auto stop = stop_reason_.load()) peer.request_stop(stop, now);
-                if (close_requested_.exchange(false) && job_) peer.request_window_close(job_->frame.id, job_->frame.epoch);
+                if (close_requested_.exchange(false) && surface_.id) peer.request_window_close(surface_.id, surface_.epoch);
                 advance_client(*channel, peer, now);
                 service_transfer(peer, now);
                 // A transfer deadline can end the session after the normal
@@ -338,11 +366,13 @@ private:
     std::atomic<unsigned> stop_reason_{0};
     std::atomic<bool> close_requested_{false};
     std::unique_ptr<s04::Presentation> gui_;
-    bool gui_started_ = false, gui_fenced_ = false;
+    s04::Lifetime gui_id_ = 0;
+    std::atomic<std::uint64_t> fence_epoch_{0};
     s04::Surface surface_;
     unsigned geometry_width_ = 0, geometry_height_ = 0;
     std::uint64_t last_event_ = 0;
     bool invalidated_ = false;
+    bool awaiting_baseline_ = false;
     std::size_t read_ = 0;
     std::optional<TransferDeadline> deadline_;
     std::thread io_;

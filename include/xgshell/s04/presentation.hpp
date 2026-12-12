@@ -7,8 +7,13 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace xgshell::s04 {
+
+struct RegionRect {
+    unsigned x, y, width, height, stride;
+};
 
 using SessionIdentity = std::array<std::uint8_t, 16>;
 using Lifetime = std::uint64_t;
@@ -36,6 +41,7 @@ struct FullFrame {
     unsigned width = 0, height = 0, stride = 0;
     // The v1 full-frame formats are packed RGB24 and premultiplied RGBA32.
     enum class Format { Rgb24, PremultipliedRgba32 } format = Format::Rgb24;
+    std::vector<RegionRect> regions{};
 };
 
 struct FirstContent {

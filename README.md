@@ -155,9 +155,11 @@ The launcher starts an independent worker and passes the SSH destination and
 literal arguments over a private inherited socket. The worker owns SSH and
 publishes a session socket only after local presentation accepts its first
 qualifying image. The client requires a local X11 display and the Qt `xcb`
-platform plugin. The first graphical slice shows one complete image from a
-remote window. Live updates, resize synchronization, and remote input are
-outside this slice. Interactive authentication from the worker remains pending. Use an
+platform plugin. The graphical path presents one remote window, then sends
+changed regions as the application redraws. A lost update dependency triggers
+a new full capture on the remote display. Resize synchronization, manual
+refresh, multiple windows, and remote input remain pending. Interactive
+authentication from the worker remains pending. Use an
 already enrolled host key and configured key or authentication agent for
 transport tests. The `--debug` flag can display bounded SSH diagnostics.
 
@@ -182,6 +184,12 @@ epoch before returning an owned image. Opaque pixels use packed RGB24. An
 alpha-bearing XRender visual uses packed premultiplied RGBA32. Capture prefers
 MIT-SHM and falls back to XGetImage. Local allocation limits apply to scratch
 storage and to images retained by callers.
+
+The live path starts XDamage tracking before the initial full read. It extracts
+and clears accumulated damage before reading its bounding rectangle from the
+current backing pixmap. The transfer owner pulls one image at a time, so paint
+can accumulate while the previous transfer settles. The Qt owner checks the
+generation and sequence before applying each region to its owned backing.
 
 Build dependencies for capture include the X11 Composite, Damage, Fixes, Render
 and Xext development libraries. With `-DXGSHELL_TEST_PRIVATE_DISPLAY=ON`, run

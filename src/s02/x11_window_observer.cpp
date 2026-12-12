@@ -402,6 +402,7 @@ bool X11WindowObserver::discover_root_children() {
 }
 
 void X11WindowObserver::process_event(const XEvent& event) {
+    if (event.type >= LASTEvent && extension_event_) extension_event_(event);
     if (event.type == DestroyNotify) {
         if (event.xdestroywindow.send_event) return;
         const auto xid = static_cast<Xid>(event.xdestroywindow.window);

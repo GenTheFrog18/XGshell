@@ -195,19 +195,38 @@ public:
     protocol::WireError receive(RuntimeOwner& runtime, SessionController& peer, protocol::Opcode opcode,
                                  std::string_view bytes, Deadline now) {
         using namespace protocol;
-        if (opcode == Opcode::Settled) {
+        if (opcode == Opcode::ResyncRequired) {
             Reader fields(bytes);
-            if (fields.u64() == 1) {
-                fields.u32();
-                accepted_ = fields.u8() == static_cast<unsigned>(MediaOutcome::Accepted);
+            const auto id = fields.u64(), epoch = fields.u64(), generation = fields.u64();
+            if (id != source_ || epoch != epoch_ || generation > generation_) return WireError::InvalidState;
+            if (generation == generation_ && accepted_ && !peer.stopping() && !needs_full_) {
+                needs_full_ = true;
+                if (awaiting_update_) {
+                    runtime.capture().request_update(true);
+                    recovery_due_ = now + recovery_budget;
+                }
             }
+            return WireError::None;
+        }
+        if (opcode == Opcode::Settled || opcode == Opcode::Reject) {
+            Reader fields(bytes);
+            if (fields.u64() != transfer_ || !deadline_) return WireError::None;
+            bool accepted = false;
+            if (opcode == Opcode::Settled) {
+                fields.u32();
+                accepted = fields.u8() == static_cast<unsigned>(MediaOutcome::Accepted);
+            }
+            if (accepted && sequence_) recovery_attempts_ = 0;
+            accepted_ = accepted_ || accepted;
+            needs_full_ = !accepted;
+            deadline_.reset();
             return WireError::None;
         }
         if (opcode != Opcode::WindowRequest) return WireError::None;
         Reader reader(bytes);
         const auto request = reader.u64(), id = reader.u64(), epoch = reader.u64();
         const auto action = reader.u8();
-        const bool valid = action == 1 && accepted_ && !peer.transfers()->has_active() &&
+        const bool valid = action == 1 && accepted_ &&
             !peer.stopping() && !runtime.capture().retired() && id == source_ && epoch == epoch_ && can_close_;
         if (valid) runtime.capture().request_close();
         std::string reply;
@@ -219,23 +238,53 @@ public:
     void advance(RuntimeOwner& runtime, SessionController& peer, Deadline now) {
         using namespace protocol;
         if (!peer.transfers() || peer.stage() < 5 || peer.ended()) return;
-        if (!deadline_ && !peer.stopping() && !runtime.result() && !runtime.capture().retired()) {
+        const bool lost = runtime.capture().retired() || runtime.result();
+        if (!deadline_ && !peer.stopping() && !lost) {
             auto window = runtime.capture().take();
             if (window) {
-                if (!peer.publish(Opcode::WindowCreate, window_created(*window), now) ||
-                    !peer.publish(Opcode::WindowGeometry, window_geometry(*window), now) ||
-                    !peer.publish(Opcode::ManagedCount, window_count(*window), now)) return;
-                const auto descriptor = full_offer(*window);
-                source_ = window->id;
-                epoch_ = window->epoch;
-                can_close_ = window->can_close;
+                awaiting_update_ = false;
+                if (!source_) {
+                    if (!peer.publish(Opcode::WindowCreate, window_created(*window), now) ||
+                        !peer.publish(Opcode::WindowGeometry, window_geometry(*window), now) ||
+                        !peer.publish(Opcode::ManagedCount, window_count(*window), now)) return;
+                    source_ = window->id;
+                    epoch_ = window->epoch;
+                    can_close_ = window->can_close;
+                }
+                if (needs_full_ && window->region) {
+                    if (!recovery_due_) {
+                        runtime.capture().request_update(true);
+                        recovery_due_ = now + recovery_budget;
+                    }
+                    awaiting_update_ = true;
+                    return;
+                }
+                if (window->region) {
+                    ++sequence_;
+                } else {
+                    sequence_ = 0;
+                    ++generation_;
+                    // Bound consecutive repairs of an unstable baseline.
+                    if (generation_ > 1 && ++recovery_attempts_ > 2) {
+                        peer.media_failure(13, now);
+                        return;
+                    }
+                }
+                const auto descriptor = raw_offer(*window, ++transfer_, generation_, sequence_);
                 if (!peer.offer(descriptor, std::move(window->charge), std::move(window->pixels), now)) return;
                 deadline_.emplace(now);
+                if (!window->region) recovery_due_.reset();
+            } else if (accepted_ && !awaiting_update_) {
+                runtime.capture().request_update(needs_full_);
+                awaiting_update_ = true;
+                if (needs_full_) recovery_due_ = now + recovery_budget;
             }
         }
-        if (!deadline_) return;
-        const bool lost = runtime.capture().retired() || runtime.result();
-        if (lost && !fenced_ && !peer.stopping()) {
+        if (recovery_due_ && now >= *recovery_due_ && !lost && !peer.stopping()) {
+            peer.media_failure(9, now);
+            return;
+        }
+        if (source_ && lost && !fenced_ && !peer.stopping()) {
             std::string body;
             append(body, std::uint64_t{4});
             append(body, source_);
@@ -245,7 +294,8 @@ public:
             if (!peer.publish(Opcode::SourceInvalidate, body, now)) return;
             fenced_ = true;
         }
-        auto progress = peer.transfers()->progress(1);
+        if (!deadline_) return;
+        auto progress = peer.transfers()->progress(transfer_);
         if (!progress) return;
         const auto deadline = deadline_->observe(*progress, now);
         if (deadline == MediaDeadline::Timeout || deadline == MediaDeadline::Settlement) {
@@ -253,20 +303,27 @@ public:
             return;
         }
         if (!progress->barrier && !progress->canceled &&
-            (deadline == MediaDeadline::Cancel || peer.stopping() || lost)) peer.transfers()->cancel_send(1);
-        progress = peer.transfers()->progress(1);
+            (deadline == MediaDeadline::Cancel || peer.stopping() || lost)) peer.transfers()->cancel_send(transfer_);
+        progress = peer.transfers()->progress(transfer_);
         if (!peer.outgoing().empty() || !progress->admitted || progress->barrier) return;
         if (progress->canceled) {
-            peer.media_control({Opcode::Abort, 1, progress->complete, MediaReason::Canceled}, now);
-        } else if (progress->complete == peer.transfers()->descriptor(1)->encoded) {
-            peer.media_control({Opcode::End, 1, progress->complete}, now);
+            peer.media_control({Opcode::Abort, transfer_, progress->complete, MediaReason::Canceled}, now);
+        } else if (progress->complete == peer.transfers()->descriptor(transfer_)->encoded) {
+            peer.media_control({Opcode::End, transfer_, progress->complete}, now);
         } else {
-            peer.select_media(1, now);
+            peer.select_media(transfer_, now);
         }
     }
 private:
+    // The local bridge drains in bounded turns. Allow time for a full image
+    // to cross it before starting the independent wire transfer deadline.
+    static constexpr auto recovery_budget = 30s;
     std::optional<TransferDeadline> deadline_;
+    std::optional<Deadline> recovery_due_;
     std::uint64_t source_ = 0, epoch_ = 0;
+    std::uint64_t transfer_ = 0, generation_ = 0, sequence_ = 0;
+    unsigned recovery_attempts_ = 0;
+    bool awaiting_update_ = false, needs_full_ = false;
     bool fenced_ = false;
     bool can_close_ = false;
     bool accepted_ = false;

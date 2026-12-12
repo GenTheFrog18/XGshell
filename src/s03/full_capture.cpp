@@ -8,6 +8,7 @@
 #include <X11/extensions/Xrender.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <sys/shm.h>
 
@@ -94,7 +95,7 @@ struct Layout {
     std::size_t stride = 0;
 };
 
-std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr) {
+std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr, unsigned width) {
     if (!attr.visual || attr.visual->c_class != TrueColor || (attr.depth != 24 && attr.depth != 32)) return {};
     const auto* format = XRenderFindVisualFormat(display, attr.visual);
     if (!format || format->type != PictTypeDirect || format->depth != attr.depth) return {};
@@ -127,7 +128,7 @@ std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr
         if ((bits != 24 && bits != 32) || (pad != 8 && pad != 16 && pad != 32) ||
             (bits == 24 && occupied > 0xffffffU)) return {};
         layout.bpp = static_cast<unsigned>(bits);
-        const auto row_bits = static_cast<std::uint64_t>(attr.width) * bits;
+        const auto row_bits = static_cast<std::uint64_t>(width) * bits;
         layout.stride = static_cast<std::size_t>(((row_bits + pad - 1) / pad) * pad / 8);
         return layout;
     }
@@ -176,7 +177,7 @@ std::unique_ptr<FullCapture> FullCapture::open(X11WindowObserver& observer, prot
         required = XCompositeQueryExtension(d, &event, &error) &&
             XCompositeQueryVersion(d, &caps.composite_major, &caps.composite_minor) &&
             (caps.composite_major > 0 || caps.composite_minor >= 2) &&
-            XDamageQueryExtension(d, &event, &error) &&
+            XDamageQueryExtension(d, &owner->damage_event_, &error) &&
             XDamageQueryVersion(d, &caps.damage_major, &caps.damage_minor) && caps.damage_major >= 1 &&
             XFixesQueryExtension(d, &event, &error) &&
             XFixesQueryVersion(d, &caps.fixes_major, &caps.fixes_minor) && caps.fixes_major >= 2 &&
@@ -190,14 +191,17 @@ std::unique_ptr<FullCapture> FullCapture::open(X11WindowObserver& observer, prot
 }
 
 FullCapture::~FullCapture() {
+    if (watching_damage_) observer_.on_extension_event({});
     while (!redirected_.empty()) forget(redirected_.begin()->first);
 }
 
 void FullCapture::forget(s02::LifetimeId id) {
     const auto found = redirected_.find(id);
     if (found == redirected_.end()) return;
-    const auto xid = found->second;
+    const auto source = found->second;
+    const auto xid = source.xid;
     redirected_.erase(found);
+    if (source.damage) observer_.checked_request(source.damage, [&](Display* d) { XDamageDestroy(d, source.damage); });
     const auto current = observer_.registry().find(xid);
     // Destroying a window also releases its redirection. Do not touch a
     // replacement window that acquired the same numeric XID.
@@ -210,9 +214,9 @@ CaptureStatus FullCapture::current(s02::LifetimeId id, std::uint64_t epoch, s02:
     if (!observer_.poll()) return CaptureStatus::X11Failure;
     if (observer_.has_pending_updates()) return CaptureStatus::Busy;
     for (auto it = redirected_.begin(); it != redirected_.end();) {
-        const auto current = observer_.registry().find(it->second);
-        if (!current || current->lifetime_id != it->first) it = redirected_.erase(it);
-        else ++it;
+        const auto current = observer_.registry().find(it->second.xid);
+        const auto id_to_check = (it++)->first;
+        if (!current || current->lifetime_id != id_to_check) forget(id_to_check);
     }
     const auto latest = observer_.registry().find_lifetime(id);
     if (!latest || latest->geometry_epoch != epoch) return CaptureStatus::Stale;
@@ -230,7 +234,7 @@ CaptureStatus FullCapture::redirect(const s02::WindowRecord& record) {
     if (redirected_.count(id)) return CaptureStatus::Captured;
     if (redirected_.size() >= limits_.sources) return CaptureStatus::ResourceLimit;
     const auto xid = record.observation.xid;
-    auto tracked = redirected_.emplace(id, xid);
+    auto tracked = redirected_.emplace(id, Source{xid});
     const auto result = observer_.checked_request(xid, [&](Display* d) {
         XCompositeRedirectWindow(d, xid, CompositeRedirectAutomatic);
     });
@@ -244,7 +248,42 @@ CaptureStatus FullCapture::track(s02::LifetimeId id, std::uint64_t epoch) {
     return state == CaptureStatus::Captured ? redirect(record) : state;
 }
 
-CaptureResult FullCapture::capture(s02::LifetimeId id, std::uint64_t epoch, ReadPreference preference) try {
+CaptureStatus FullCapture::track_damage(s02::LifetimeId id, std::uint64_t epoch) {
+    const auto status = track(id, epoch);
+    if (status != CaptureStatus::Captured) return status;
+    auto& source = redirected_.at(id);
+    if (source.damage) return CaptureStatus::Captured;
+    const auto result = observer_.checked_request(source.xid, [&](Display* d) {
+        source.damage = XDamageCreate(d, source.xid, XDamageReportNonEmpty);
+    });
+    if (result != X11Request::Complete) {
+        source.damage = 0;
+        return status_for(result);
+    }
+    if (watching_damage_) return CaptureStatus::Captured;
+    observer_.on_extension_event([this](const XEvent& event) {
+        if (event.type != damage_event_ + XDamageNotify) return;
+        XDamageNotifyEvent notification{};
+        static_assert(sizeof(notification) <= sizeof(event));
+        std::memcpy(&notification, &event, sizeof(notification));
+        for (auto& item : redirected_) {
+            if (item.second.damage == notification.damage) item.second.changed = true;
+        }
+    });
+    watching_damage_ = true;
+    return CaptureStatus::Captured;
+}
+
+CaptureResult FullCapture::capture(s02::LifetimeId id, std::uint64_t epoch, ReadPreference preference) {
+    return read(id, epoch, preference, false);
+}
+
+CaptureResult FullCapture::capture_changes(s02::LifetimeId id, std::uint64_t epoch) {
+    return read(id, epoch, ReadPreference::PreferSharedMemory, true);
+}
+
+CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPreference preference,
+                                bool changed_only) try {
     s02::WindowRecord record;
     auto state = current(id, epoch, record);
     if (state != CaptureStatus::Captured) return {state, {}};
@@ -257,12 +296,48 @@ CaptureResult FullCapture::capture(s02::LifetimeId id, std::uint64_t epoch, Read
     const auto& geometry = record.observation.geometry;
     if (attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
         geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return {CaptureStatus::Stale, {}};
-    const auto width = geometry.width, height = geometry.height;
+    s02::Rect area_to_read{0, 0, geometry.width, geometry.height};
+    const auto tracked = redirected_.find(id);
+    if (tracked != redirected_.end() && tracked->second.damage) {
+        auto& source = tracked->second;
+        if (changed_only && !source.changed) return {CaptureStatus::Unchanged, {}};
+        source.changed = false;
+        XRectangle extent{};
+        int count = 0;
+        request = observer_.checked_request(source.xid, [&](Display* d) {
+            if (!changed_only) {
+                XDamageSubtract(d, source.damage, 0, 0);
+                return;
+            }
+            const auto region = XFixesCreateRegion(d, nullptr, 0);
+            // Clear before reading. New drawing will be reported again.
+            // Fetch only the bounding rectangle, even for fragmented paint.
+            XDamageSubtract(d, source.damage, 0, region);
+            XFixesRegionExtents(d, region, region);
+            auto rects = std::unique_ptr<XRectangle, decltype(&XFree)>(
+                XFixesFetchRegion(d, region, &count), XFree);
+            XFixesDestroyRegion(d, region);
+            if (rects && count == 1) extent = *rects;
+        });
+        if (request != X11Request::Complete) return {status_for(request), {}};
+        if (changed_only) {
+            if (count == 0) return {CaptureStatus::Unchanged, {}};
+            if (count != 1 || !extent.width || !extent.height) return {CaptureStatus::X11Failure, {}};
+            const auto left = std::max<int>(0, extent.x), top = std::max<int>(0, extent.y);
+            const auto right = std::min<int>(geometry.width, extent.x + extent.width);
+            const auto bottom = std::min<int>(geometry.height, extent.y + extent.height);
+            if (left >= right || top >= bottom) return {CaptureStatus::Unchanged, {}};
+            area_to_read = {left, top, static_cast<unsigned>(right - left), static_cast<unsigned>(bottom - top)};
+        }
+    } else if (changed_only) {
+        return {CaptureStatus::Unavailable, {}};
+    }
+    const auto width = area_to_read.width, height = area_to_read.height;
     const auto area = static_cast<std::uint64_t>(width) * height;
     if (attr.border_width > 32767) return {CaptureStatus::ResourceLimit, {}};
 
     std::optional<Layout> layout;
-    request = observer_.checked_request(xid, [&](Display* d) { layout = layout_for(d, attr); });
+    request = observer_.checked_request(xid, [&](Display* d) { layout = layout_for(d, attr, width); });
     if (request != X11Request::Complete) return {status_for(request), {}};
     if (!layout) return {CaptureStatus::Unsupported, {}};
     const auto bytes = area * layout->channels;
@@ -293,7 +368,10 @@ CaptureResult FullCapture::capture(s02::LifetimeId id, std::uint64_t epoch, Read
     if (request != X11Request::Complete) return {status_for(request), {}};
     const auto inset = static_cast<unsigned>(attr.border_width);
     if (!got || root != observer_.root() || depth != static_cast<unsigned>(attr.depth) ||
-        pw != width + 2 * inset || ph != height + 2 * inset) return {CaptureStatus::Stale, {}};
+        pw != geometry.width + 2 * inset || ph != geometry.height + 2 * inset) return {CaptureStatus::Stale, {}};
+
+    const auto offset_x = area_to_read.x + inset;
+    const auto offset_y = area_to_read.y + inset;
 
     auto image = std::make_shared<FullImage>();
     image->reservation_ = std::move(output_charge);
@@ -304,7 +382,7 @@ CaptureResult FullCapture::capture(s02::LifetimeId id, std::uint64_t epoch, Read
         SharedImage shared(observer_);
         if (shared.allocate(attr.visual, depth, width, height, layout->stride, scratch_bytes)) {
             request = observer_.checked_request(pixmap.value, [&](Display* d) {
-                got = XShmGetImage(d, pixmap.value, shared.image.value, inset, inset, AllPlanes);
+                got = XShmGetImage(d, pixmap.value, shared.image.value, offset_x, offset_y, AllPlanes);
             });
             if (request == X11Request::Complete && got) {
                 copied = normalize(*shared.image.value, *layout, width, height, image->pixels_);
@@ -318,7 +396,7 @@ CaptureResult FullCapture::capture(s02::LifetimeId id, std::uint64_t epoch, Read
         // scratch reservation covers either path, never both at once.
         ImageOwner raw;
         request = observer_.checked_request(pixmap.value, [&](Display* d) {
-            raw.value = XGetImage(d, pixmap.value, inset, inset, width, height, AllPlanes, ZPixmap);
+            raw.value = XGetImage(d, pixmap.value, offset_x, offset_y, width, height, AllPlanes, ZPixmap);
         });
         if (request != X11Request::Complete) return {status_for(request), {}};
         if (!raw.value) return {CaptureStatus::X11Failure, {}};
@@ -334,9 +412,10 @@ CaptureResult FullCapture::capture(s02::LifetimeId id, std::uint64_t epoch, Read
     image->lifetime_ = id;
     image->epoch_ = epoch;
     image->serial_ = ++serial_;
-    image->width_ = width;
-    image->height_ = height;
+    image->width_ = geometry.width;
+    image->height_ = geometry.height;
     image->stride_ = width * layout->channels;
+    if (changed_only) image->region_ = area_to_read;
     image->format_ = layout->channels == 4 ? PixelFormat::PremultipliedRgba32 : PixelFormat::Rgb24;
     return {CaptureStatus::Captured, std::move(image)};
 } catch (const std::bad_alloc&) {

@@ -69,6 +69,17 @@ public:
         if (!isVisible()) show();
         update();
     }
+    const protocol::Reservation& charge() const { return backing_.charge; }
+    void apply(const FullFrame& frame, std::string_view bytes, unsigned channels) {
+        for (const auto& rect : frame.regions) {
+            for (unsigned row = 0; row < rect.height; ++row) {
+                auto* target = backing_.image.scanLine(static_cast<int>(rect.y + row)) + rect.x * channels;
+                std::memcpy(target, bytes.data(), rect.stride);
+                bytes.remove_prefix(rect.stride);
+            }
+        }
+        update();
+    }
 protected:
     void closeEvent(QCloseEvent* event) override {
         // The remote application decides whether to close, including prompts.
@@ -106,6 +117,13 @@ bool premultiplied(std::string_view data) {
     return true;
 }
 
+std::uint64_t payload_size(const FullFrame& frame) {
+    if (frame.regions.empty()) return static_cast<std::uint64_t>(frame.stride) * frame.height;
+    std::uint64_t bytes = 0;
+    for (const auto& rect : frame.regions) bytes += static_cast<std::uint64_t>(rect.stride) * rect.height;
+    return bytes;
+}
+
 }  // namespace
 
 struct Presentation::State {
@@ -114,7 +132,8 @@ struct Presentation::State {
         std::unique_ptr<SurfaceWidget> widget;
         std::weak_ptr<const FullPermit> pending;
         unsigned width = 0, height = 0;
-        std::uint64_t generation = 0, capture = 0, refresh = 0;
+        std::uint64_t generation = 0, sequence = 0, capture = 0, refresh = 0;
+        FullFrame::Format format{};
         bool active = true;
     };
 
@@ -125,24 +144,35 @@ struct Presentation::State {
         entry.surface.epoch = epoch;
         entry.active = active;
         entry.width = entry.height = 0;
-        entry.generation = entry.refresh = 0;
+        entry.generation = entry.sequence = entry.refresh = 0;
         entry.pending.reset();
         entry.widget->clear(!active);
     }
 
     PresentStatus check(const FullFrame& frame, const Entry& entry) const {
         if (frame.session != session) return PresentStatus::WrongSession;
-        if (!entry.active || entry.surface.epoch != frame.epoch ||
-            frame.generation <= entry.generation || frame.capture <= entry.capture ||
+        const bool region = !frame.regions.empty();
+        if (!entry.active || entry.surface.epoch != frame.epoch || frame.capture <= entry.capture ||
             frame.request != entry.refresh) return PresentStatus::Stale;
+        if (region ? (!entry.generation || frame.generation != entry.generation || frame.format != entry.format ||
+                      frame.request || !frame.sequence || frame.sequence - 1 != entry.sequence)
+                   : frame.generation <= entry.generation) return PresentStatus::Stale;
         if (entry.surface.role == SurfaceRole::Popup || entry.surface.role == SurfaceRole::Tooltip) {
             const auto owner = entries.find(entry.surface.owner);
             if (owner == entries.end() || !owner->second.active) return PresentStatus::Stale;
         }
         const auto members = channels(frame.format);
-        if (!members || frame.sequence != 0 || !entry.width || frame.width != entry.width ||
-            frame.height != entry.height || frame.stride != frame.width * members ||
-            static_cast<std::uint64_t>(frame.stride) * frame.height > profile.decoded) return PresentStatus::Invalid;
+        if (!members || !entry.width || frame.width != entry.width || frame.height != entry.height) {
+            return PresentStatus::Invalid;
+        }
+        if (!region && (frame.sequence || frame.stride != frame.width * members)) return PresentStatus::Invalid;
+        if (frame.regions.size() > profile.regions) return PresentStatus::Invalid;
+        for (const auto& rect : frame.regions) {
+            if (!rect.width || !rect.height || rect.x >= frame.width || rect.y >= frame.height ||
+                rect.width > frame.width - rect.x || rect.height > frame.height - rect.y ||
+                rect.stride != rect.width * members) return PresentStatus::Invalid;
+        }
+        if (payload_size(frame) > profile.decoded) return PresentStatus::Invalid;
         return PresentStatus::Accepted;
     }
 
@@ -283,7 +313,7 @@ PreparedFull Presentation::prepare(const FullFrame& frame) try {
 
     // Qt aligns each scanline even when the incoming RGB24 rows are tight.
     const auto padded = (static_cast<std::uint64_t>(frame.stride) + 3U) & ~std::uint64_t{3};
-    auto charge = state_->pool.reserve(padded * frame.height);
+    auto charge = frame.regions.empty() ? state_->pool.reserve(padded * frame.height) : entry.widget->charge();
     if (!charge) return {PresentStatus::Resource, {}};
     auto permit = std::shared_ptr<const FullPermit>(new FullPermit(frame, std::move(charge)));
     entry.pending = permit;
@@ -315,8 +345,18 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
     if (status != PresentStatus::Accepted) return {status, {}};
     entry.pending.reset();
     const bool alpha = frame.format == FullFrame::Format::PremultipliedRgba32;
-    if (bytes.size() != static_cast<std::size_t>(frame.stride) * frame.height ||
+    if (bytes.size() != payload_size(frame) ||
         (alpha && !premultiplied(bytes))) return {PresentStatus::Invalid, {}};
+
+    if (!frame.regions.empty()) {
+        // The GUI owns the backing exclusively. Validate the whole update
+        // before changing any pixels, and never process events mid-copy.
+        if (still_current && !still_current()) return {PresentStatus::Stale, {}};
+        entry.widget->apply(frame, bytes, channels(frame.format));
+        entry.sequence = frame.sequence;
+        entry.capture = frame.capture;
+        return {PresentStatus::Accepted, {}};
+    }
 
     Backing next{permit->reservation(), QImage(static_cast<int>(frame.width), static_cast<int>(frame.height),
          alpha ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGB888)};
@@ -333,6 +373,8 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
     // validating the permit and replacing the authoritative image.
     if (still_current && !still_current()) return {PresentStatus::Stale, {}};
     entry.generation = frame.generation;
+    entry.sequence = 0;
+    entry.format = frame.format;
     entry.capture = frame.capture;
     entry.refresh = 0;
     entry.widget->accept(std::move(next));

@@ -224,9 +224,11 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
         last_request_ = request;
         break;
     }
+    case Opcode::ResyncRequired:
+        if (!media_sink_.frame) return WireError::InvalidState;
+        break;
     case Opcode::Input:
     case Opcode::RefreshRequest:
-    case Opcode::ResyncRequired:
         // No target handler exists until the graphical milestones. In
         // particular, an incoming request cannot stand in for first content.
         return WireError::InvalidState;

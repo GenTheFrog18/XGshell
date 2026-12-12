@@ -142,7 +142,8 @@ void capture_pixels(X11WindowObserver& observer, FullCapture& capturer, Reservat
     XSync(draw, False);
     const auto normal = [](const WindowRecord& entry) { return entry.state == WindowState::Normal; };
     auto record = wait_window(observer, window, normal);
-    check(capturer.track(record.lifetime_id, record.geometry_epoch) == CaptureStatus::Captured, "redirect S02 target");
+    check(capturer.track_damage(record.lifetime_id, record.geometry_epoch) == CaptureStatus::Captured,
+          "register damage before the initial snapshot");
 
     const std::array<std::uint8_t, 4> red{166, 32, 16, 255}, blue{22, 58, 225, 255};
     painter.blocks(window, 131, 93, 0xa62010, 0x163ae1);
@@ -154,6 +155,31 @@ void capture_pixels(X11WindowObserver& observer, FullCapture& capturer, Reservat
                  : first.image->method() == ReadMethod::SharedMemory && !first.image->fell_back(),
           "exercise the expected actual X11 image path");
     verify_pixels(*first.image, red, blue, 3);
+
+    // Both odd-width reads touch the client edge on a window with a border.
+    // The second draw must still arrive after the first damage clear.
+    for (const auto& rect : {xgshell::s02::Rect{126, 90, 5, 3}, xgshell::s02::Rect{0, 0, 3, 7}}) {
+        const GC gc = XCreateGC(draw, window, 0, nullptr);
+        XSetForeground(draw, gc, 0x3f206e);
+        XFillRectangle(draw, window, gc, rect.x, rect.y, rect.width, rect.height);
+        XFreeGC(draw, gc);
+        XSync(draw, False);
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        CaptureResult changed{CaptureStatus::Unchanged, {}};
+        do {
+            changed = capturer.capture_changes(record.lifetime_id, record.geometry_epoch);
+            if (changed.image) break;
+            check(changed.status == CaptureStatus::Unchanged || changed.status == CaptureStatus::Busy,
+                  "damage capture reported a failure");
+            std::this_thread::sleep_for(10ms);
+        } while (std::chrono::steady_clock::now() < until);
+        check(changed.image && changed.image->region() == rect && changed.image->stride() == rect.width * 3 &&
+              changed.image->pixels().size() == rect.width * rect.height * 3, "sparse bounds in client coordinates");
+        const std::array<std::uint8_t, 3> expected{0x3f, 0x20, 0x6e};
+        for (std::size_t i = 0; i < changed.image->pixels().size(); ++i) {
+            check(changed.image->pixels()[i] == expected[i % expected.size()], "sparse normalized pixels");
+        }
+    }
 
     XSetWindowAttributes cover_attrs{};
     cover_attrs.override_redirect = True;

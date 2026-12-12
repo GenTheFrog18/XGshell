@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -44,7 +45,35 @@ struct Runtime {
     }
 };
 
-int paint() {
+void paint_update(Display* display, Window window, const fs::path& directory, unsigned step) {
+    const auto gc = XCreateGC(display, window, 0, nullptr);
+    for (unsigned i = 0; i < (step == 1 ? 1U : 32U); ++i) {
+        XSetForeground(display, gc, 0x701500 + i * 11);
+        XFillRectangle(display, window, gc, step == 1 ? 1090 : 43 + i, step == 1 ? 710 : 51 + i, 10, 10);
+        XFlush(display);
+        if (step == 2) std::this_thread::sleep_for(3ms);
+    }
+    XFreeGC(display, gc);
+    XSync(display, False);
+    // The fixture reference comes from the application's X server, outside XGshell's capture path.
+    auto* image = XGetImage(display, window, 0, 0, 1100, 720, AllPlanes, ZPixmap);
+    check(image != nullptr, "read independent reference from the remote window");
+    const auto name = "reference-" + std::to_string(step);
+    std::ofstream reference(directory / (name + ".pending"), std::ios::binary);
+    for (int y = 0; y < 720; ++y) {
+        for (int x = 0; x < 1100; ++x) {
+            const auto pixel = XGetPixel(image, x, y);
+            const char rgb[] = {static_cast<char>(pixel >> 16), static_cast<char>(pixel >> 8), static_cast<char>(pixel)};
+            reference.write(rgb, sizeof(rgb));
+        }
+    }
+    XDestroyImage(image);
+    reference.close();
+    check(static_cast<bool>(reference), "write the remote reference");
+    fs::rename(directory / (name + ".pending"), directory / name);
+}
+
+int paint(const char* updates = nullptr) {
     auto* display = XOpenDisplay(nullptr);
     check(display != nullptr, "open the remote X11 display");
     const auto root = DefaultRootWindow(display);
@@ -56,7 +85,15 @@ int paint() {
     XSelectInput(display, window, ExposureMask);
     XMapWindow(display, window);
     XFlush(display);
+    unsigned step = 1;
     for (;;) {
+        if (updates && XPending(display) == 0) {
+            if (step <= 2 && fs::exists(fs::path(updates) / ("paint-" + std::to_string(step)))) {
+                paint_update(display, window, updates, step++);
+            }
+            std::this_thread::sleep_for(5ms);
+            continue;
+        }
         XEvent event{};
         XNextEvent(display, &event);
         if (event.type == ClientMessage && event.xclient.message_type == protocol &&
@@ -83,7 +120,7 @@ Window find_local(Display* display, Window node, unsigned depth = 0) {
     return found;
 }
 
-bool pixels_match(Display* display, Window window) {
+bool pixels_match(Display* display, Window window, std::string_view reference = {}) {
     XWindowAttributes attributes{};
     if (!XGetWindowAttributes(display, window, &attributes) || attributes.map_state != IsViewable ||
         attributes.width != 1100 || attributes.height != 720) return false;
@@ -92,7 +129,10 @@ bool pixels_match(Display* display, Window window) {
     bool match = true;
     for (int y = 0; y < 720 && match; ++y) {
         for (int x = 0; x < 1100; ++x) {
-            if ((XGetPixel(pixels, x, y) & 0xffffffUL) != 0x1234de) {
+            const auto offset = (static_cast<std::size_t>(y) * 1100 + x) * 3;
+            const auto* rgb = reference.empty() ? nullptr : reinterpret_cast<const unsigned char*>(reference.data() + offset);
+            const auto expected = rgb ? rgb[0] * 65536UL + rgb[1] * 256UL + rgb[2] : 0x1234deUL;
+            if ((XGetPixel(pixels, x, y) & 0xffffffUL) != expected) {
                 match = false;
                 break;
             }
@@ -146,12 +186,14 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
           ::setenv("HOME", runtime, 1) == 0, "use local fixture display");
 
     LaunchOptions launch;
+    const bool updates = mode == "updates" || mode == "recovery";
     launch.id = *make_id();
     launch.destination = mode;
     launch.request.request = 1;
     launch.request.absolute_path = true;
     launch.request.executable = mode == "no-image" ? "/bin/sleep" : self;
-    if (mode == "positive") launch.request.arguments = {"--paint"};
+    if (mode == "positive" || updates) launch.request.arguments = {"--paint"};
+    if (updates) launch.request.arguments.emplace_back(runtime);
     // Keep the windowless process alive through launch supervision, then let it exit normally.
     if (mode == "no-image") launch.request.arguments = {"0.5"};
     launch.request.width = 1280;
@@ -162,7 +204,7 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
         Message event{};
         check(receive_until(*worker.terminal, event, Clock::now() + 12s) && event.kind == Kind::StartupResult &&
               matches_id(event.body, launch.id), "read typed startup verdict");
-        if (mode == "positive") {
+        if (mode == "positive" || updates) {
             if (event.body[16] != 0) {
                 Reader details(std::string_view(event.body).substr(17));
                 const auto code = details.u16();
@@ -179,6 +221,22 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
                 if (!exact) std::this_thread::sleep_for(25ms);
             }
             check(exact, "exact 1100x720 pixels across SSH");
+            if (updates) {
+                for (const auto* step : {"1", "2"}) {
+                    const auto fixture = fs::path(runtime);
+                    const auto source = fixture / (std::string("reference-") + step);
+                    std::ofstream(fixture / (std::string("paint-") + step)).put('\n');
+                    const auto until = Clock::now() + 6s;
+                    while (!fs::exists(source) && Clock::now() < until) std::this_thread::sleep_for(15ms);
+                    std::ifstream read(source, std::ios::binary);
+                    const std::string remote{std::istreambuf_iterator<char>(read), {}};
+                    check(remote.size() == 1100U * 720U * 3U, "complete independent reference");
+                    while (Clock::now() < until && !pixels_match(draw.get(), found, remote)) {
+                        std::this_thread::sleep_for(20ms);
+                    }
+                    check(pixels_match(draw.get(), found, remote), "visible damage converged to the remote reference");
+                }
+            }
             send_close(draw.get(), found);
             check(receive_until(*worker.terminal, event, Clock::now() + 7s) && event.kind == Kind::SessionEnded,
                   "native close led to typed remote outcome");
@@ -242,7 +300,7 @@ int invalid_server() {
             window.format = 2;
             std::string bogus(16, '\0');
             bogus.front() = '\x7f'; // Invalid premultiplication under transparent alpha.
-            const auto descriptor = full_offer(window);
+            const auto descriptor = raw_offer(window);
             auto charge = pool.reserve(bogus.capacity());
             check(peer.publish(Opcode::WindowCreate, window_created(window), now) &&
                   peer.publish(Opcode::WindowGeometry, window_geometry(window), now) &&
@@ -273,6 +331,7 @@ int invalid_server() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--paint") return paint();
+        if (argc == 3 && std::string_view(argv[1]) == "--paint") return paint(argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--invalid-server") return invalid_server();
         if (argc == 3 && std::string_view(argv[1]) == "--worker") return worker_main(3, argv[2]);
         if (argc == 5 && std::string_view(argv[1]) == "--loopback") {
