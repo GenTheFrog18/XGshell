@@ -40,8 +40,8 @@ std::uint16_t protocol_code(WireError error) {
 }  // namespace
 
 SessionController::SessionController(Role role, Deadline now, SessionTiming timing,
-                                     std::optional<LaunchRequest> launch)
-    : role_(role), timing_(timing), codec_(role, {}), launch_(std::move(launch)),
+                                     std::optional<LaunchRequest> launch, Hello capabilities)
+    : role_(role), timing_(timing), codec_(role, capabilities), launch_(std::move(launch)),
       bootstrap_due_(now + timing.bootstrap) {
     if (!start_valid(timing_) || (role_ == Role::Client) != launch_.has_value()) {
         fail(SessionFailure::Local, false, now);
@@ -344,6 +344,16 @@ bool SessionController::media_control(const MediaControl& control, Deadline now)
     if (queue(control.opcode, std::move(frame), error, release)) return true;
     media_failure(10, now);
     return false;
+}
+
+bool SessionController::schedule_media(Deadline now) {
+    // Queued controls keep publication order. A committed chunk always
+    // finishes first, so its remaining bytes cannot be interleaved.
+    if (!outgoing().empty() || stopping() || ended_ || !transfers()) return false;
+    const auto chunk = transfers()->next_ready_chunk(last_media_turn_);
+    if (!chunk || !select_media(chunk->transfer, now)) return false;
+    last_media_turn_ = chunk->transfer;
+    return true;
 }
 
 bool SessionController::select_media(std::uint64_t id, Deadline now) {

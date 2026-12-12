@@ -13,7 +13,8 @@ CMake 3.16 or newer, a build generator and the Xlib development headers.
 On Debian, the build dependencies are
 `build-essential`, `cmake`, `qt6-base-dev`, `libx11-dev`, `libxcomposite-dev`,
 `libxdamage-dev`, `libxfixes-dev`, `libxrender-dev`, `libxext-dev` and
-`libxtst-dev`. Live checks require Xvfb, Openbox and the Qt xcb plugin.
+`libxtst-dev`. Install `liblz4-dev` to enable optional lossless compression.
+Live checks require Xvfb, Openbox and the Qt xcb plugin.
 The optional GTK menu fixture uses Python 3 with PyGObject and GTK 3.
 
 From the parent directory of the checkout:
@@ -255,3 +256,19 @@ epoch and image generation at capture and commit. Avoid logging typed
 characters or private application pixels. Keyboard coverage currently
 uses matching X11 layouts. Nonmatching layouts, complex input methods,
 ambiguous popup ownership and desktop scaling require further testing.
+
+## Compression and media scheduling
+
+When both endpoints advertise LZ4, the server tries independent blocks of
+up to 64 KiB before offering a graphics object. It sends raw pixels when
+compression would increase the transmitted size or exceed available limits.
+A raw-only build can be selected with `-DXGSHELL_ENABLE_LZ4=OFF`. The client
+reserves encoded and decoded storage before admitting the offer and verifies
+each block's exact decoded length before the GUI can present it.
+
+A sender selects at most one media chunk at a time. Queued control frames
+keep their established order. Once a chunk starts, the writer finishes it
+before sending another frame. At that boundary the scheduler serves queued
+controls before selecting media. Eligible transfers rotate by transfer ID.
+The live capture path currently offers one graphics object at a time. Its
+capture loop rotates through windows after settlement.

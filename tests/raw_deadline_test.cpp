@@ -84,7 +84,8 @@ void writer() {
     check(client.transfers()->reserve_receive(1, 0, [](const MediaOffer&) { return true; }) == WireError::None &&
           client.media_control({Opcode::Admit, 1}, now), "reserve and admit before data");
     relay(client, server);
-    check(server.select_media(1, now), "select chunk");
+    check(server.schedule_media(now), "schedule first chunk");
+    check(!server.schedule_media(now), "cannot commit a second buffered chunk");
     const auto chunk_size = server.outgoing().size();
     const std::string prefix(server.outgoing().substr(0, 17));
     server.written(prefix.size(), now);
@@ -94,6 +95,7 @@ void writer() {
     check(server.outgoing().size() == chunk_size - prefix.size(), "heartbeat did not splice selected chunk");
     relay(server, client);
     check(server.outgoing().size() == header_size + 16, "heartbeat is next after selected chunk");
+    check(!server.schedule_media(now), "queued heartbeat has priority at a chunk boundary");
     relay(server, client);
     while (!client.outgoing().empty()) relay(client, server);
     check(server.failure() == SessionFailure::None && client.failure() == SessionFailure::None,

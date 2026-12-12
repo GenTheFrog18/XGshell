@@ -1,6 +1,7 @@
 #include "s01/capture_bridge.hpp"
 
 #include "protocol/bytes.hpp"
+#include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/s03/full_capture.hpp"
 #include "s01/display_input.hpp"
 #include <X11/extensions/Xfixes.h>
@@ -469,7 +470,8 @@ int run_capture_source() {
 
 CaptureBridge::~CaptureBridge() { stop(); }
 
-bool CaptureBridge::start(const SessionResources& resources) {
+bool CaptureBridge::start(const SessionResources& resources, std::uint32_t compression_limit) {
+    compression_limit_ = compression_limit;
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return false;
     child_.kind = ProcessKind::Xvfb;
@@ -542,6 +544,15 @@ bool CaptureBridge::step() {
             std::memcpy(incoming_->pixels.data() + received_, bytes.data(), bytes.size());
             received_ += bytes.size();
             if (received_ != incoming_->pixels.size()) continue;
+            // Compress on the runtime thread before publishing the immutable offer.
+            // Both copies are charged during compression. Resource refusal leaves raw intact.
+            if (compression_limit_) {
+                if (auto encoded = compress_blocks(incoming_->pixels, compression_limit_, pool_)) {
+                    incoming_->pixels = std::move(encoded->bytes);
+                    incoming_->charge = std::move(encoded->charge);
+                    incoming_->compressed_size = static_cast<std::uint32_t>(incoming_->pixels.size());
+                }
+            }
         }
         std::lock_guard<std::mutex> lock(mutex_);
         completed_.push_back(std::move(*incoming_));
@@ -604,15 +615,15 @@ std::string window_count(const CapturedWindow& window) {
     return bytes;
 }
 
-std::string raw_offer(const CapturedWindow& window, std::uint64_t transfer, std::uint64_t generation,
+std::string image_offer(const CapturedWindow& window, std::uint64_t transfer, std::uint64_t generation,
                        std::uint64_t sequence) {
     std::string bytes;
     append(bytes, transfer);
     append(bytes, static_cast<std::uint8_t>(window.cursor ? MediaKind::Cursor : window.region ? MediaKind::Region : MediaKind::Full));
-    append(bytes, std::uint8_t{0});
+    append(bytes, static_cast<std::uint8_t>(window.compressed_size != 0));
     append(bytes, std::uint16_t{0});
     const auto size = window.stride * (window.region ? window.region->height : window.height);
-    append(bytes, size);
+    append(bytes, window.compressed_size ? window.compressed_size : size);
     append(bytes, size);
     append(bytes, window.id);
     if (window.cursor) {

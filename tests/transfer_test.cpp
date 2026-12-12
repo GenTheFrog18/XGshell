@@ -329,6 +329,37 @@ void races_and_resource_rejection() {
     peers.from_client({Opcode::Settled, 4, 4, MediaReason::Dependency, MediaOutcome::Rejected});
 }
 
+void fair_sender_rotation() {
+    auto profile = small_profile();
+    profile.slots = 2;
+    ReservationPool pool(1024);
+    TransferLedger sender(Role::Server, profile, core_capabilities, pool);
+    for (std::uint64_t id : {10, 20}) {
+        std::string image(16, 'q');
+        auto charge = pool.reserve(image.capacity());
+        ok(sender.offer(full_offer(id, 1, 4, 1, id), std::move(charge), std::move(image)),
+           "publish independent source");
+    }
+    require(!sender.next_ready_chunk(0), "no selection before admission");
+    ok(sender.control({Opcode::Admit, 10}), "admit first source");
+    ok(sender.control({Opcode::Admit, 20}), "admit second source");
+    std::uint64_t last = 0;
+    for (const auto expected : {10U, 20U, 10U, 20U}) {
+        const auto next = sender.next_ready_chunk(last);
+        require(next && next->transfer == expected && next->bytes == 4, "fair transfer rotation");
+        ok(sender.begin_chunk(*next), "commit one chunk");
+        require(!sender.next_ready_chunk(last), "no second committed chunk");
+        ok(sender.complete_chunk(), "write chunk");
+        require(!sender.next_ready_chunk(last), "credit exhaustion stops media");
+        ok(sender.control({Opcode::CreditReturn, next->transfer, next->offset + next->bytes}),
+           "restore direction credit");
+        last = next->transfer;
+    }
+    ok(sender.cancel_send(10), "cancel first source");
+    const auto next = sender.next_ready_chunk(20);
+    require(next && next->transfer == 20 && next->offset == 8, "skip canceled source");
+}
+
 void shared_credit_and_pool() {
     auto profile = small_profile();
     profile.slots = 2;
@@ -365,6 +396,7 @@ int main() {
         cancellation_and_recovery();
         races_and_resource_rejection();
         shared_credit_and_pool();
+        fair_sender_rotation();
         Peers largest(reference_profile, 128ULL * 1024 * 1024);
         transfer_full(largest, 1, 1, 3840, 2160, reference_profile.credit);
         std::cout << "Transferred exact 3840x2160 RGBA fixture through the 2 MiB credit window\n";

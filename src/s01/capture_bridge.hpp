@@ -21,6 +21,7 @@ struct CapturedWindow {
     std::int32_t x = 0, y = 0;
     std::uint8_t format = 0, role = 0;
     bool can_close = false, cursor = false;
+    std::uint32_t compressed_size = 0;
     std::uint64_t refresh = 0;
     std::uint64_t generation = 0, sequence = 0;
     std::uint64_t owner = 0;
@@ -37,7 +38,7 @@ class CaptureBridge {
 public:
     explicit CaptureBridge(protocol::ReservationPool pool) : pool_(std::move(pool)) {}
     ~CaptureBridge();
-    bool start(const SessionResources& resources);
+    bool start(const SessionResources& resources, std::uint32_t compression_limit);
     bool step();
     bool stop();
     std::optional<CapturedWindow> take();
@@ -49,6 +50,7 @@ private:
     OwnedProcess child_;
     int pipe_ = -1;
     unsigned error_code_ = 13;
+    std::uint32_t compression_limit_ = 0;
     std::optional<CapturedWindow> incoming_;
     std::size_t received_ = 0;
     std::mutex mutex_;
@@ -61,7 +63,7 @@ int run_capture_source();
 std::string window_created(const CapturedWindow& window);
 std::string window_geometry(const CapturedWindow& window);
 std::string window_count(const CapturedWindow& window);
-std::string raw_offer(const CapturedWindow& window, std::uint64_t transfer = 1, std::uint64_t generation = 1,
+std::string image_offer(const CapturedWindow& window, std::uint64_t transfer = 1, std::uint64_t generation = 1,
                        std::uint64_t sequence = 0);
 
 }  // namespace xgshell::s01

@@ -34,7 +34,8 @@ struct RemoteExit {
 class SessionController {
 public:
     SessionController(protocol::Role role, Deadline now, SessionTiming timing = {},
-                      std::optional<protocol::LaunchRequest> launch = std::nullopt);
+                      std::optional<protocol::LaunchRequest> launch = std::nullopt,
+                      protocol::Hello capabilities = {});
 
     void receive(std::string_view bytes, Deadline now);
     void tick(Deadline now);
@@ -58,6 +59,7 @@ public:
     bool offer(std::string_view descriptor, protocol::Reservation charge, std::string bytes, Deadline now);
     bool media_control(const protocol::MediaControl& control, Deadline now);
     bool select_media(std::uint64_t id, Deadline now);
+    bool schedule_media(Deadline now);
     void media_failure(std::uint16_t code, Deadline now);
     std::uint64_t next_request() const { return last_request_ + 1; }
     bool request(protocol::Opcode opcode, std::string_view body);
@@ -97,6 +99,7 @@ private:
     std::deque<Pending> output_;
     std::size_t queued_bytes_ = 0;
     std::string_view selected_media_;
+    std::uint64_t last_media_turn_ = 0;
     std::optional<protocol::ReservationPool> media_pool_;
     protocol::FrameSink media_sink_;
     Deadline bootstrap_due_;

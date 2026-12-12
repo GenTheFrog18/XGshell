@@ -3,6 +3,7 @@
 #include "s01/capture_bridge.hpp"
 #include "s01/transfer_deadline.hpp"
 #include "protocol/bytes.hpp"
+#include "xgshell/protocol/lz4_blocks.hpp"
 
 #include <array>
 #include <atomic>
@@ -88,8 +89,8 @@ public:
         cancel();
         if (worker_.joinable()) worker_.join();
     }
-    void start(protocol::LaunchRequest launch) {
-        worker_ = std::thread([this, launch = std::move(launch)] { run(launch); });
+    void start(protocol::LaunchRequest launch, std::uint32_t compression_limit) {
+        worker_ = std::thread([this, launch = std::move(launch), compression_limit] { run(launch, compression_limit); });
     }
     void cancel() { canceled_ = true; }
     unsigned stage() const { return stage_.load(); }
@@ -98,7 +99,7 @@ public:
     CaptureBridge& capture() { return capture_; }
 
 private:
-    void supervise(SessionSupervisor& supervisor, const protocol::LaunchRequest& launch) {
+    void supervise(SessionSupervisor& supervisor, const protocol::LaunchRequest& launch, std::uint32_t compression_limit) {
         const auto canceled = [&] { return canceled_.load(); };
         if (!supervisor.start_xvfb(launch.width, launch.height, 24, nullptr, canceled) ||
             !supervisor.check_readiness(false, canceled) || canceled() ||
@@ -109,7 +110,7 @@ private:
         }
         stage_ = 3;
         if (canceled()) return;
-        if (graphics_ && !capture_.start(supervisor.resources())) {
+        if (graphics_ && !capture_.start(supervisor.resources(), compression_limit)) {
             result_.error_stage = 3;
             result_.error_code = 13;
             return;
@@ -154,13 +155,13 @@ private:
         }
     }
 
-    void run(const protocol::LaunchRequest& launch) {
+    void run(const protocol::LaunchRequest& launch, std::uint32_t compression_limit) {
         std::unique_ptr<SessionSupervisor> supervisor;
         try {
             auto resources = private_resources();
             if (resources) {
                 supervisor = std::make_unique<SessionSupervisor>(std::move(*resources));
-                supervise(*supervisor, launch);
+                supervise(*supervisor, launch, compression_limit);
             } else {
                 result_.error_stage = 3;
                 result_.error_code = 5;
@@ -228,7 +229,7 @@ public:
             } else if (window) {
                 source_ = window->cursor ? 0 : window->id;
                 fenced_ = false;
-                const auto descriptor = raw_offer(*window, ++transfer_, window->generation, window->sequence);
+                const auto descriptor = image_offer(*window, ++transfer_, window->generation, window->sequence);
                 if (!peer.offer(descriptor, std::move(window->charge), std::move(window->pixels), now)) return;
                 deadline_.emplace(now);
             }
@@ -250,8 +251,6 @@ public:
             peer.media_control({Opcode::Abort, transfer_, progress->complete, MediaReason::Canceled}, now);
         } else if (progress->complete == peer.transfers()->descriptor(transfer_)->encoded) {
             peer.media_control({Opcode::End, transfer_, progress->complete}, now);
-        } else {
-            peer.select_media(transfer_, now);
         }
     }
 private:
@@ -278,7 +277,9 @@ void publish_progress(RuntimeOwner& runtime, SessionController& peer, Deadline n
 
 int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
     if (!configure_stdio()) return 1;
-    SessionController peer(protocol::Role::Server, Clock::now(), timing);
+    protocol::Hello capabilities;
+    if (graphics && protocol::lz4_available()) capabilities.supported |= protocol::lz4_capability;
+    SessionController peer(protocol::Role::Server, Clock::now(), timing, std::nullopt, capabilities);
     protocol::ReservationPool pool(128U * 1024U * 1024U);
     RuntimeOwner runtime(graphics, pool);
     VisibleSlice slice;
@@ -307,14 +308,19 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
             }
         } else if (peer.launch() && !runtime.started()) {
             try {
-                runtime.start(*peer.launch());
+                const auto& selected = *peer.selection();
+                const bool compress = selected.enabled & protocol::lz4_capability;
+                runtime.start(*peer.launch(), compress ? selected.effective.encoded : 0);
             } catch (...) {
                 peer.report_error(3, 12, now);
                 peer.report_exit({RemoteExitKind::Failure, 0, true}, now);
             }
         }
         publish_progress(runtime, peer, now);
-        if (graphics) slice.advance(runtime, peer, now);
+        if (graphics) {
+            slice.advance(runtime, peer, now);
+            peer.schedule_media(now);
+        }
         if (peer.ended()) {
             if (!final_flush) final_flush = now + 500ms;
             if ((!runtime.started() || runtime.result()) &&

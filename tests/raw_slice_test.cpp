@@ -446,6 +446,17 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
             check(event.body[16] == 0, "real first content startup ACK");
             std::unique_ptr<Display, decltype(&XCloseDisplay)> draw(XOpenDisplay(nullptr), XCloseDisplay);
             check(static_cast<bool>(draw), "inspect actual local X11 pixels");
+            // A native window may retire between two fixture observations.
+            // Let polling fail normally and unwind the owned display on timeout.
+            const auto default_x_error = XSetErrorHandler([](Display*, XErrorEvent* error) {
+                if (error->error_code == BadWindow || error->error_code == BadMatch) return 0;
+                std::cerr << "unexpected X11 fixture error " << +error->error_code << std::endl;
+                std::abort();
+            });
+            struct RestoreXErrors {
+                XErrorHandler previous;
+                ~RestoreXErrors() { XSetErrorHandler(previous); }
+            } restore_x_errors{default_x_error};
             Window found = 0;
             bool exact = false;
             for (const auto until = Clock::now() + 3s; Clock::now() < until && !exact;) {
@@ -565,7 +576,7 @@ int invalid_server() {
             window.format = 2;
             std::string bogus(16, '\0');
             bogus.front() = '\x7f'; // Invalid premultiplication under transparent alpha.
-            const auto descriptor = raw_offer(window);
+            const auto descriptor = image_offer(window);
             auto charge = pool.reserve(bogus.capacity());
             check(peer.publish(Opcode::WindowCreate, window_created(window), now) &&
                   peer.publish(Opcode::WindowGeometry, window_geometry(window), now) &&

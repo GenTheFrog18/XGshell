@@ -99,6 +99,7 @@ public:
     WireError cancel_send(std::uint64_t id);
 
     std::optional<ChunkPrefix> next_chunk(std::uint64_t id) const;
+    std::optional<ChunkPrefix> next_ready_chunk(std::uint64_t after) const;
     WireError begin_chunk(ChunkPrefix chunk);
     WireError complete_chunk();
     // Receiver calls this only after copying to reserved assembly or discarding.

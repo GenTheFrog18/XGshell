@@ -230,6 +230,18 @@ std::optional<ChunkPrefix> TransferLedger::next_chunk(std::uint64_t id) const {
     return ChunkPrefix{id, transfer.complete, static_cast<std::uint32_t>(bytes)};
 }
 
+std::optional<ChunkPrefix> TransferLedger::next_ready_chunk(std::uint64_t after) const {
+    if (local_ != Role::Server || active_.empty() || selected_ || !available()) return {};
+    // IDs are monotonic. Start after the previous turn even if it retired.
+    auto item = active_.upper_bound(after);
+    for (auto remaining = active_.size(); remaining; --remaining) {
+        if (item == active_.end()) item = active_.begin();
+        if (auto chunk = next_chunk(item->first)) return chunk;
+        ++item;
+    }
+    return {};
+}
+
 WireError TransferLedger::begin_chunk(ChunkPrefix chunk) {
     const auto item = active_.find(chunk.transfer);
     if (item == active_.end() || !item->second.admitted || !item->second.object) {

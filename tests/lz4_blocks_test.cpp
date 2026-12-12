@@ -1,0 +1,73 @@
+#include "xgshell/protocol/lz4_blocks.hpp"
+
+#include <iostream>
+#include <random>
+#include <stdexcept>
+
+namespace {
+using namespace xgshell::protocol;
+
+void check(bool result, const char* description) {
+    if (!result) throw std::runtime_error(description);
+}
+
+void round_trip(std::size_t size) {
+    const ReservationPool pool(reference_profile.decoded + 1024 * 1024);
+    std::string raw(size, 'a');
+    for (std::size_t i = 0; i < raw.size(); i += 65536) {
+        raw[i] = static_cast<char>((i / 65536) % 256);
+    }
+    const auto compressed = compress_blocks(raw, raw.size(), pool);
+    check(compressed && compressed->bytes.size() < raw.size(), "compression reduces the object");
+    check(pool.owns(compressed->charge) && compressed->charge.bytes() >= compressed->bytes.capacity(),
+          "sender capacity is reserved");
+    check(pool.used() == compressed->charge.bytes(), "encode scratch released on return");
+    std::string output(size, '\0');
+    check(decompress_blocks(compressed->bytes, output) && output == raw, "exact round trip");
+    const auto& wire = compressed->bytes;
+    check(!decompress_blocks(wire.substr(0, wire.size() - 1), output), "reject truncated block");
+    check(!decompress_blocks(wire + 'x', output), "reject trailing object data");
+    auto changed = wire;
+    changed[0] ^= 1;
+    check(!decompress_blocks(changed, output), "reject incorrect count");
+    changed = wire;
+    changed[5] ^= 1;
+    check(!decompress_blocks(changed, output), "reject incorrect raw size");
+    changed = wire;
+    changed[6] = static_cast<char>(0xff);
+    check(!decompress_blocks(changed, output), "reject excessive stored length");
+    // A second final literal sequence cannot be hidden inside the stored length.
+    if (size < 65536) {
+        changed = wire + '\0';
+        const auto stored = static_cast<unsigned>(wire.size() - 10 + 1);
+        for (unsigned i = 0; i < 4; ++i) changed[6+i] = static_cast<char>(stored >> (24 - 8*i));
+        check(!decompress_blocks(changed, output), "reject trailing bytes inside the block");
+        output.pop_back();
+        check(!decompress_blocks(wire, output), "reject advertised size mismatch");
+    }
+}
+}
+
+int main() {
+    using namespace xgshell::protocol;
+    try {
+        const ReservationPool pool(300000);
+        if (!lz4_available()) {
+            std::string output(256, 'x');
+            check(!compress_blocks(output, output.size(), pool), "raw-only sender");
+            check(!decompress_blocks(output, output), "raw-only receiver");
+            return 0;
+        }
+        for (auto size : {4096U, 65536U, 65537U, reference_profile.decoded}) round_trip(size);
+        std::string noise(131072, '\0');
+        std::mt19937 generator(5);
+        for (auto& byte : noise) byte = static_cast<char>(generator() & 255U);
+        check(!compress_blocks(noise, noise.size(), pool), "incompressible object falls back to raw");
+        check(!compress_blocks(std::string(1024, 'z'), 10, pool), "encoded cap forces fallback");
+        check(!compress_blocks(std::string(1024, 'z'), 1024, ReservationPool(24)), "budget forces fallback");
+        check(pool.used() == 0, "failed attempts free all reservations");
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

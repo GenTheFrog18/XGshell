@@ -2,6 +2,7 @@
 #include "s01/transfer_deadline.hpp"
 
 #include "protocol/bytes.hpp"
+#include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/s04/presentation.hpp"
 
 #include <QApplication>
@@ -37,6 +38,14 @@ struct Job {
     Reservation cursor_charge;
     Reservation loan;
     std::string bytes;
+    std::string decoded;
+    std::uint32_t decoded_length = 0; // Zero for raw media.
+
+    std::optional<std::string_view> pixels() {
+        if (!decoded_length) return bytes;
+        if (!decompress_blocks(bytes, decoded)) return {};
+        return decoded;
+    }
 };
 
 class GraphicalWorker final : public WorkerBackend {
@@ -109,9 +118,10 @@ private:
             if (job.gate == Gate::Revoked) job.gui_done = true;
             else if (job.ready) {
                 auto expected = Gate::Open;
-                job.accepted = job.gate.compare_exchange_strong(expected, Gate::Committed) &&
+                const auto pixels = job.pixels();
+                job.accepted = pixels && job.gate.compare_exchange_strong(expected, Gate::Committed) &&
                     gui_->prepare_cursor(job.frame.id, job.frame.width, job.frame.height, job.hot_x, job.hot_y,
-                                         job.bytes, job.cursor_charge);
+                                         *pixels, job.cursor_charge);
                 job.gui_done = true;
             }
             return;
@@ -135,7 +145,13 @@ private:
             if (gui_ && job.permit) gui_->cancel(job.permit);
             job.gui_done = true;
         } else if (job.ready) {
-            const auto result = gui_->commit(job.permit, job.bytes, [&] {
+            const auto pixels = job.pixels();
+            if (!pixels) {
+                gui_->cancel(job.permit);
+                job.gui_done = true;
+                return;
+            }
+            const auto result = gui_->commit(job.permit, *pixels, [&] {
                 auto expected = Gate::Open;
                 return job.gate.compare_exchange_strong(expected, Gate::Committed);
             });
@@ -366,12 +382,13 @@ private:
             Reader reader(payload);
             const auto id = reader.u64();
             const auto* info = peer.transfers()->descriptor(id);
-            if (job_ || !info || info->compressed) return WireError::InvalidState;
+            if (job_ || !info) return WireError::InvalidState;
             if (info->kind == MediaKind::Cursor) {
                 auto job = std::make_shared<Job>();
                 job->cursor = true;
                 job->transfer = id;
                 job->length = info->encoded;
+                job->decoded_length = info->compressed ? info->decoded : 0;
                 job->frame.id = info->source;
                 job->frame.width = info->width;
                 job->frame.height = info->height;
@@ -398,6 +415,7 @@ private:
             auto job = std::make_shared<Job>();
             job->transfer = id;
             job->length = info->encoded;
+            job->decoded_length = info->compressed ? info->decoded : 0;
             job->frame = {identity_, info->source, info->epoch, info->generation, info->sequence,
                           info->capture, info->request, info->width, info->height, stride,
                           format == 2 ? s04::FullFrame::Format::PremultipliedRgba32 : s04::FullFrame::Format::Rgb24};
@@ -468,7 +486,17 @@ private:
                 return;
             }
             job.loan = ledger->hold_object(job.transfer);
-            job.bytes.resize(job.length);
+            // Construct at the final size. Growing an empty string in place
+            // may overallocate for small compressed regions.
+            job.bytes = std::string(job.length, '\0');
+            job.decoded = std::string(job.decoded_length, '\0');
+            const auto heap_capacity = [](const std::string& buffer) {
+                return buffer.capacity() > std::string{}.capacity() ? buffer.capacity() : 0;
+            };
+            if (heap_capacity(job.bytes) + heap_capacity(job.decoded) > job.loan.bytes()) {
+                peer.media_failure(10, now);
+                return;
+            }
             peer.media_control({Opcode::Admit, job.transfer}, now);
             return;
         }
@@ -482,6 +510,7 @@ private:
         const bool accepted = !progress->canceled && job.accepted &&
             ledger->present(job.transfer, job.cursor ? job.cursor_charge : job.permit->reservation(), [](const MediaOffer&) { return true; }) == WireError::None;
         std::string{}.swap(job.bytes);
+        std::string{}.swap(job.decoded);
         job.loan = {};
         if (ledger->release_object(job.transfer) != WireError::None) {
             peer.media_failure(10, now);
@@ -553,7 +582,9 @@ private:
 
     void run(std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start) {
         try {
-            SessionController peer(Role::Client, start, launch.timing, launch.request);
+            Hello capabilities;
+            if (lz4_available()) capabilities.supported |= lz4_capability;
+            SessionController peer(Role::Client, start, launch.timing, launch.request, capabilities);
             FrameSink sink;
             sink.frame = [&](const Header& header, std::string_view body) {
                 return on_frame(peer, header.opcode, body);

@@ -10,6 +10,7 @@ find_package(Threads REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
 
 add_library(xgshell_protocol
+    src/protocol/lz4_blocks.cpp
     src/protocol/session_codec.cpp
     src/protocol/transfer.cpp
     src/protocol/wire.cpp
@@ -17,6 +18,19 @@ add_library(xgshell_protocol
 target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(xgshell_protocol PUBLIC cxx_std_17)
 target_compile_options(xgshell_protocol PRIVATE -Wall -Wextra -Wpedantic)
+
+option(XGSHELL_ENABLE_LZ4 "Enable LZ4 graphics when development files are available" ON)
+if(XGSHELL_ENABLE_LZ4)
+    find_path(LZ4_INCLUDE_DIR NAMES lz4.h)
+    find_library(LZ4_LIBRARY NAMES lz4)
+    if(LZ4_INCLUDE_DIR AND LZ4_LIBRARY)
+        target_include_directories(xgshell_protocol PRIVATE "${LZ4_INCLUDE_DIR}")
+        target_link_libraries(xgshell_protocol PRIVATE "${LZ4_LIBRARY}")
+        target_compile_definitions(xgshell_protocol PRIVATE XGSHELL_HAVE_LZ4)
+    else()
+        message(STATUS "LZ4 development files unavailable. Building raw graphics support.")
+    endif()
+endif()
 
 add_library(xgshell_process
     src/s01/child_process.cpp
@@ -86,6 +100,11 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(xgshell-lz4-blocks-test tests/lz4_blocks_test.cpp)
+    target_link_libraries(xgshell-lz4-blocks-test PRIVATE xgshell_protocol)
+    target_compile_options(xgshell-lz4-blocks-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME protocol_lz4_blocks COMMAND xgshell-lz4-blocks-test)
+
     add_executable(xgshell-wire-test tests/wire_test.cpp)
     target_link_libraries(xgshell-wire-test PRIVATE xgshell_protocol)
     target_compile_options(xgshell-wire-test PRIVATE -Wall -Wextra -Wpedantic)
