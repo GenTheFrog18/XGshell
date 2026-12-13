@@ -15,6 +15,7 @@ XGshell streams the actual pixels of a remote X11 application rather than displa
 - [Using XGshell](#using-xgshell)
 - [QA testing](#qa-testing)
   - [Monitor a live session](#qa-quick-start-for-a-live-session)
+  - [Show updated regions](#show-updated-regions)
 - [Security testing](#security-testing)
 - [Troubleshooting](#troubleshooting)
 - [Reporting a problem](#reporting-a-problem)
@@ -277,6 +278,7 @@ No `ssh -X`, `ssh -Y`, shared desktop display, extra XGshell daemon or `xhost +`
 | Launch without keeping the terminal attached | `xgshell --detach DEST -- PROGRAM [ARG ...]` |
 | Inspect a detached session | `xgshell status SESSION_ID` |
 | Monitor a live session | `xgshell stats SESSION_ID [--jsonl] [--once]` |
+| Flash committed regions | `xgshell --show-damage DEST -- PROGRAM [ARG ...]` |
 | Attach a terminal to a detached session | `xgshell attach SESSION_ID` |
 | End an attached session | Press Ctrl+C in its attached terminal, or close that terminal |
 | Ask an app to close normally | Close its local window (cooperative close for compatible apps) |
@@ -379,6 +381,29 @@ workload, screen size, connection conditions and any failures alongside the file
 Use `../build-debug/xgshell stats "$id" --once` for one reading. Add `--jsonl` for JSON.
 
 See the [measurement guide](docs/performance.md) for units, coverage and troubleshooting.
+
+### Show updated regions
+
+On the **client**, start a new session with the optional damage display.
+Replace `user@host` with your configured SSH destination.
+
+```sh
+../build-debug/xgshell --show-damage user@host -- xterm
+```
+
+Type a word, scroll the terminal, then press **Ctrl+Shift+F5** to refresh.
+Green flashes mark the rectangles the client successfully applied. A full
+image lights up the whole content area, excluding any letterbox margins.
+Each flash lasts about 200 ms. Overlaps share one tint. Resizing clears
+old marks. During unusually large bursts, each window keeps the latest
+512 rectangles and drops older highlights first.
+
+These rectangles can include unchanged pixels. Capture and merging can
+change their boundaries from the original XDamage events. The green tint
+is painted locally over the image and clears automatically. It adds no
+image updates to `stats` and works independently of `--debug` and `stats`.
+**Leave the flag off for formal performance measurements** because the
+additional local painting can affect timings. It is off by default.
 
 ### Performance and broader QA
 

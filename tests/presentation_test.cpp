@@ -3,6 +3,7 @@
 
 #include <QApplication>
 #include <QImage>
+#include <QTimer>
 #include <QWidget>
 #include <QWindow>
 
@@ -209,6 +210,93 @@ void verify_native() {
     check(pool.used() == 0, "destroy widgets and release all retained reservations");
 }
 
+void verify_damage() {
+    PresentStatus status{};
+    auto client = Presentation::open(session, reference_profile, ReservationPool(1024 * 1024), status, true);
+    check(client && client->announce({1, 1, SurfaceRole::Normal, 0, true, "Damage"}) == PresentStatus::Accepted &&
+          client->geometry(1, 1, 100, 60) == PresentStatus::Accepted, "enable local highlights");
+    auto* window = widget(*client, 1);
+    const auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, Qt::PreciseTimer, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    // Identical black pixels must still flash. Expiry must restore exactly black.
+    FullFrame full{session, 1, 1, 1, 0, 1, 0, 100, 60, 300};
+    const std::string black(18000, 0);
+    check(put(*client, full, black).first.has_value(), "initial image");
+    const auto tint = painted(*window).pixelColor(50, 30);
+    check(tint.red() == 0 && tint.blue() == 0 && tint.green() >= 64 && tint.green() <= 89,
+          "translucent green full commit");
+    wait(270);
+    check(painted(*window).pixelColor(50, 30) == QColor(Qt::black), "idle expiry restores backing");
+    window->resize(200, 160);
+    wait(40);
+    auto region = full;
+    region.capture = 2;
+    region.sequence = 1;
+    region.regions = {{10, 10, 20, 10, 60}, {70, 10, 10, 10, 30}};
+    const std::string bytes(900, 0);
+    check(put(*client, region, "short").status == PresentStatus::Invalid, "reject incomplete region");
+    auto permit = client->prepare(region).permit;
+    check(client->cancel(permit) == PresentStatus::Accepted &&
+          client->commit(permit, bytes).status == PresentStatus::Stale, "canceled permit");
+    permit = client->prepare(region).permit;
+    check(client->commit(permit, bytes, [] { return false; }).status == PresentStatus::Stale &&
+          painted(*window).pixelColor(30, 50) == QColor(Qt::black), "no flash after final veto");
+    check(put(*client, region, bytes).status == PresentStatus::Accepted, "two regions");
+    auto image = painted(*window);
+    check(image.pixelColor(30, 50) == tint && image.pixelColor(150, 50) == tint &&
+          image.pixelColor(30, 30) == QColor(Qt::black) && image.pixelColor(60, 50) == QColor(Qt::black) &&
+          image.pixelColor(20, 40).green() > tint.green(), "scaled rectangles and letterbox offset");
+    wait(110);
+    region.regions = {{20, 10, 30, 10, 90}};
+    ++region.sequence;
+    ++region.capture;
+    check(put(*client, region, bytes).status == PresentStatus::Accepted, "overlap");
+    image = painted(*window);
+    check(image.pixelColor(30, 50) == tint && image.pixelColor(50, 50) == tint &&
+          image.pixelColor(90, 50) == tint, "overlap has constant opacity");
+    wait(135);
+    image = painted(*window);
+    check(image.pixelColor(30, 50) == QColor(Qt::black) && image.pixelColor(50, 50) == tint,
+          "older highlight expires independently");
+    window->resize(220, 180);
+    check(painted(*window).pixelColor(50, 50) == QColor(Qt::black), "resize clears marks");
+    for (int i = 0; i < 600; ++i) {
+        ++region.sequence;
+        ++region.capture;
+        check(put(*client, region, bytes).status == PresentStatus::Accepted, "rapid commits");
+    }
+    check(painted(*window).pixelColor(65, 60) == tint, "latest marks survive bounded burst");
+    full.generation = 2;
+    full.capture = region.capture + 1;
+    full.request = 17;
+    check(client->expect_refresh(1, 1, 17) == PresentStatus::Accepted &&
+          put(*client, full, black).status == PresentStatus::Accepted, "full refresh");
+    image = painted(*window);
+    check(image.pixelColor(210, 120) == tint && image.pixelColor(100, 5) == QColor(Qt::black),
+          "refresh fills only content");
+    check(client->geometry(1, 2, 100, 60) == PresentStatus::Accepted &&
+          painted(*window).pixelColor(50, 30) == QColor(Qt::black), "epoch invalidation");
+    full.epoch = 2;
+    full.request = 0;
+    ++full.capture;
+    check(put(*client, full, black).status == PresentStatus::Accepted, "new epoch");
+    window->resize(75, 75);
+    region.epoch = 2;
+    region.generation = full.generation;
+    region.sequence = 1;
+    region.capture = full.capture + 1;
+    region.regions = {{99, 59, 1, 1, 3}};
+    check(put(*client, region, "abc").status == PresentStatus::Accepted, "subpixel update");
+    image = painted(*window);
+    check(image.pixelColor(74, 59).green() > 120 && image.pixelColor(74, 60) == QColor(Qt::black),
+          "last source pixel maps inside a fractionally scaled viewport");
+    check(client->destroy(1) == PresentStatus::Accepted, "destroy highlighted widget");
+    wait(240); // No outstanding callback may retain the destroyed window.
+}
+
 void verify_budget() {
     PresentStatus status{};
     ReservationPool pool(47);
@@ -243,6 +331,7 @@ int main(int argc, char** argv) {
             } else {
                 verify_native();
                 verify_budget();
+                verify_damage();
             }
         }
         if (display) display->stop();

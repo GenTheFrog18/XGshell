@@ -94,7 +94,7 @@ struct CommittedFull {
 class Presentation {
 public:
     static std::unique_ptr<Presentation> open(SessionIdentity session, protocol::Profile profile,
-        protocol::ReservationPool pool, PresentStatus& status);
+        protocol::ReservationPool pool, PresentStatus& status, bool show_damage = false);
     ~Presentation();
     Presentation(const Presentation&) = delete;
     Presentation& operator=(const Presentation&) = delete;

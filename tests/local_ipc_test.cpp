@@ -95,6 +95,7 @@ LaunchOptions launch(bool detach) {
     check(id.has_value() && parse_id(id_text(*id)) == id, "generate a canonical session ID");
     options.id = *id;
     options.detach = detach;
+    options.show_damage = true;
     options.destination = "test-alias";
     options.request.request = 1;
     options.request.absolute_path = true;
@@ -151,7 +152,7 @@ int fixture(std::string_view mode) {
     LaunchOptions options;
     check(receive_launch(fd.get(), options, Clock::now() + 1s), "decode inherited structured launch");
     check(xgshell::protocol::payload_for(options.request) == xgshell::protocol::payload_for(launch(false).request) &&
-          options.destination == "test-alias", "literal argv through inherited private channel");
+          options.destination == "test-alias" && options.show_damage, "local damage option preserves remote launch");
     FixtureBackend backend(mode);
     return serve_worker(Connection(std::move(fd), false), options, backend);
 }
@@ -266,6 +267,7 @@ void startup_failure_and_cli(const char* test, const char* cli) {
         check(command.wait() == 0, "CLI help or version");
     }
     for (const auto& args : std::vector<std::vector<std::string>>{
+             {cli, "--show-damage", "--show-damage", "host", "--", "xterm"},
              {cli, "stats", "../bad"}, {cli, "stats", id_text(*make_id()), "--once", "--once"},
              {cli, "status", "../bad"}, {cli, "--detach", "--detach", "host", "--", "xterm"},
              {cli, "--wait-forever", "--startup-timeout", "2", "host", "--", "xterm"},

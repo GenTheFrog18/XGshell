@@ -38,8 +38,9 @@ void usage(std::ostream& out) {
            "       xgshell attach SESSION_ID\n"
            "       xgshell status SESSION_ID\n"
            "       xgshell stats SESSION_ID [--jsonl] [--once]\n"
-           "Options: --detach --app-output --debug --geometry WIDTHxHEIGHT\n"
-           "         --startup-timeout SECONDS --wait-forever --help --version\n";
+           "Options: --detach --app-output --debug --show-damage --geometry WIDTHxHEIGHT\n"
+           "         --startup-timeout SECONDS --wait-forever --help --version\n"
+           "  --show-damage  Flash committed image regions green for 200 ms (QA only).\n";
 }
 
 int error(const char* detail, int code = 1) {
@@ -66,6 +67,7 @@ bool parse_launch(int argc, char** argv, LaunchOptions& options) {
         if (!seen.insert(flag).second) return false;
         if (flag == "--detach") options.detach = true;
         else if (flag == "--app-output") options.request.app_output = true;
+        else if (flag == "--show-damage") options.show_damage = true;
         else if (flag == "--debug") options.request.debug = true;
         else if (flag == "--wait-forever") options.timing.wait_forever = true;
         else if (flag == "--exec-path" || flag == "--geometry" || flag == "--startup-timeout") {

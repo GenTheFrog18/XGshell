@@ -366,7 +366,8 @@ bool send_launch(int fd, const LaunchOptions& options, Deadline until) {
     std::string bytes("XGL1");
     append(bytes, static_cast<std::uint32_t>(payload.size() + options.destination.size() + 24));
     bytes.append(id_body(options.id));
-    append(bytes, static_cast<std::uint8_t>(options.detach));
+    // Local launch flags never enter the remote LaunchRequest.
+    append(bytes, static_cast<std::uint8_t>((options.detach ? 1 : 0) | (options.show_damage ? 2 : 0)));
     append(bytes, static_cast<std::uint8_t>(options.timing.wait_forever));
     append(bytes, static_cast<std::uint32_t>(options.timing.first_content.count()));
     append(bytes, static_cast<std::uint16_t>(options.destination.size()));
@@ -387,14 +388,15 @@ bool receive_launch(int fd, LaunchOptions& options, Deadline until) {
     Reader reader(payload);
     const auto id = reader.take(16);
     std::memcpy(options.id.data(), id.data(), options.id.size());
-    const auto detach = reader.u8(), wait = reader.u8();
+    const auto flags = reader.u8(), wait = reader.u8();
     const auto first = reader.u32();
     const auto destination = reader.counted();
-    if (detach > 1 || wait > 1 || first < 1000 || first > 86400000 || destination.empty() ||
+    if (flags > 3 || wait > 1 || first < 1000 || first > 86400000 || destination.empty() ||
         !valid_ssh_destination(destination) || 24 + destination.size() > size) return false;
     if (protocol::parse_launch(std::string_view(payload).substr(24 + destination.size()), protocol::reference_profile,
                                options.request) != protocol::WireError::None) return false;
-    options.detach = detach != 0;
+    options.detach = flags & 1;
+    options.show_damage = flags & 2;
     options.timing.wait_forever = wait != 0;
     options.timing.first_content = std::chrono::milliseconds(first);
     options.destination = destination;

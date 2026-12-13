@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QMenu>
 #include <QPointer>
+#include <QRegion>
 #include <QShortcut>
 #include <QTimer>
 #include <QMouseEvent>
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <utility>
 
@@ -48,9 +50,81 @@ struct Backing {
     QImage image;
 };
 
+// One timer per enabled surface. Marks use widget coordinates and are
+// discarded on resize, so expiry can repaint just the affected area.
+class DamageHighlights {
+public:
+    explicit DamageHighlights(QWidget& widget) {
+        timer_.setSingleShot(true);
+        timer_.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&timer_, &QTimer::timeout, &widget, [this, &widget] {
+            const auto now = Clock::now();
+            QRect dirty;
+            while (!marks_.empty() && marks_.front().until <= now) {
+                dirty |= marks_.front().area;
+                marks_.pop_front();
+            }
+            // An adjacent mark may regain its one-pixel outline.
+            if (!dirty.isEmpty()) widget.update(dirty.adjusted(-1, -1, 1, 1));
+            if (!marks_.empty()) arm();
+        });
+    }
+
+    void clear() {
+        timer_.stop();
+        marks_.clear();
+    }
+
+    void add(QRect viewport, QSize image, const std::vector<RegionRect>& regions) {
+        if (regions.empty()) clear(); // A full image starts a new generation.
+        if (viewport.isEmpty()) return;
+        const auto until = Clock::now() + std::chrono::milliseconds(200);
+        if (regions.empty()) marks_.push_back({viewport, until});
+        for (const auto& r : regions) {
+            // Round outward, including when a source pixel is smaller than
+            // a widget pixel. Integer boundaries avoid floating-point drift.
+            const auto left = qint64(r.x) * viewport.width() / image.width();
+            const auto top = qint64(r.y) * viewport.height() / image.height();
+            const auto right = (qint64(r.x + r.width) * viewport.width() - 1) / image.width();
+            const auto bottom = (qint64(r.y + r.height) * viewport.height() - 1) / image.height();
+            const QRect area(QPoint(left, top), QPoint(right, bottom));
+            if (marks_.size() == max_marks) marks_.pop_front();
+            marks_.push_back({area.translated(viewport.topLeft()), until});
+        }
+        if (!timer_.isActive()) arm();
+    }
+
+    void paint(QPainter& painter) const {
+        if (marks_.empty()) return;
+        // Union first so overlapping commits don't accumulate opacity.
+        QRegion fill;
+        for (const auto& mark : marks_) fill |= mark.area;
+        // A pixel is on the outline if any direct neighbor is outside.
+        const auto inside = fill.translated(1, 0) & fill.translated(-1, 0) &
+                            fill.translated(0, 1) & fill.translated(0, -1);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        for (const auto& area : fill) painter.fillRect(area, QColor(0, 255, 0, 76));
+        for (const auto& area : fill - inside) painter.fillRect(area, QColor(0, 255, 0, 120));
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t max_marks = 512;
+    struct Mark { QRect area; Clock::time_point until; };
+    std::deque<Mark> marks_;
+    QTimer timer_;
+
+    void arm() {
+        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(marks_.front().until - Clock::now());
+        timer_.start(std::max(delay, std::chrono::milliseconds(1)));
+    }
+};
+
 class SurfaceWidget final : public QWidget {
 public:
-    SurfaceWidget(SurfaceRole role, std::function<void()> close) : QWidget(nullptr, flags(role)), close_(std::move(close)) {
+    SurfaceWidget(SurfaceRole role, bool show_damage, std::function<void()> close)
+        : QWidget(nullptr, flags(role)), close_(std::move(close)) {
+        if (show_damage) damage_ = std::make_unique<DamageHighlights>(*this);
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_ShowWithoutActivating);
         // Set before native creation so an alpha-bearing image can be used
@@ -58,6 +132,7 @@ public:
         if (!ordinary(role)) setAttribute(Qt::WA_TranslucentBackground);
     }
     void clear(bool suppress) {
+        if (damage_) damage_->clear();
         if (refreshing_) refresh_status("refresh canceled", false);
         if (suppress && !isMinimized()) hide();
         Backing previous;
@@ -74,6 +149,7 @@ public:
             initial_size_ = true;
         }
         if (!isVisible()) show();
+        if (damage_) damage_->add(viewport(), backing_.image.size(), {});
         update();
     }
     const protocol::Reservation& charge() const { return backing_.charge; }
@@ -85,6 +161,7 @@ public:
                 bytes.remove_prefix(rect.stride);
             }
         }
+        if (damage_) damage_->add(viewport(), backing_.image.size(), frame.regions);
         update();
     }
     void anchor_to(QWidget* owner, QPoint offset) {
@@ -198,6 +275,7 @@ public:
         }
     }
     void resizeEvent(QResizeEvent* event) override {
+        if (damage_) damage_->clear();
         if (!send_ || !initial_size_ || !ordinary(target_.role) || event->size() == remote_size_) return;
         if (!resize_timer_) {
             resize_timer_ = new QTimer(this);
@@ -223,11 +301,11 @@ protected:
         painter.setCompositionMode(QPainter::CompositionMode_Source);
         painter.fillRect(rect(), testAttribute(Qt::WA_TranslucentBackground) ? Qt::transparent : Qt::black);
         if (backing_.image.isNull()) return;
-        const auto size = backing_.image.size().scaled(this->size(), Qt::KeepAspectRatio);
-        const QRect viewport(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), size);
-        painter.drawImage(viewport, backing_.image);
+        painter.drawImage(viewport(), backing_.image);
+        if (damage_) damage_->paint(painter);
     }
 private:
+    std::unique_ptr<DamageHighlights> damage_;
     QPointer<QWidget> anchor_;
     QPoint offset_;
     Surface target_;
@@ -328,6 +406,7 @@ struct Presentation::State {
     };
     Cursor pending_cursor, active_cursor;
     bool first_reported = false;
+    bool show_damage = false;
     std::function<void(Action)> send;
     std::function<void(Lifetime, std::uint64_t)> close;
 };
@@ -341,7 +420,8 @@ Presentation::~Presentation() {
 }
 
 std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protocol::Profile profile,
-                                                  protocol::ReservationPool pool, PresentStatus& status) {
+                                                  protocol::ReservationPool pool, PresentStatus& status,
+                                                  bool show_damage) {
     if (!gui_owner()) {
         status = PresentStatus::WrongThread;
         return {};
@@ -356,7 +436,9 @@ std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protoc
         return {};
     }
     status = PresentStatus::Accepted;
-    return std::unique_ptr<Presentation>(new Presentation(std::make_unique<State>(session, profile, std::move(pool))));
+    auto state = std::make_unique<State>(session, profile, std::move(pool));
+    state->show_damage = show_damage;
+    return std::unique_ptr<Presentation>(new Presentation(std::move(state)));
 }
 
 PresentStatus Presentation::announce(const Surface& surface) {
@@ -371,7 +453,7 @@ PresentStatus Presentation::announce(const Surface& surface) {
 
     State::Entry entry;
     entry.surface = surface;
-    entry.widget = std::make_unique<SurfaceWidget>(surface.role, [this, id = surface.id] {
+    entry.widget = std::make_unique<SurfaceWidget>(surface.role, state_->show_damage, [this, id = surface.id] {
         const auto found = state_->entries.find(id);
         if (found != state_->entries.end() && found->second.active && found->second.generation && state_->close) {
             state_->close(id, found->second.surface.epoch);

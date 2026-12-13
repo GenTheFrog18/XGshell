@@ -59,6 +59,7 @@ class GraphicalWorker final : public WorkerBackend {
 public:
     GraphicalWorker(std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start)
         : pool_(local_media_mib * 1024U * 1024U), identity_(launch.id), start_(start),
+          show_damage_(launch.show_damage),
           io_([this, link = std::move(channel), launch, start]() mutable {
               run(std::move(link), launch, start);
           }) {}
@@ -95,7 +96,7 @@ public:
         }
         if (!gui_ && !notices.empty()) {
             s04::PresentStatus status{};
-            gui_ = s04::Presentation::open(identity_, profile_, pool_, status);
+            gui_ = s04::Presentation::open(identity_, profile_, pool_, status, show_damage_);
             if (!gui_) {
                 stop_reason_ = 4;
                 return;
@@ -720,6 +721,7 @@ private:
     ReservationPool pool_;
     s04::SessionIdentity identity_;
     const Deadline start_;
+    const bool show_damage_;
     SessionStats stats_;
     std::uint64_t refreshes_ = 0, refresh_pending_ = 0, timeouts_ = 0, warnings_ = 0;
     std::mutex mutex_;

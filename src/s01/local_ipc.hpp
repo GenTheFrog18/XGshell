@@ -86,6 +86,7 @@ struct LaunchOptions {
     std::string destination;
     SessionId id{};
     bool detach = false;
+    bool show_damage = false;
 };
 
 bool send_launch(int fd, const LaunchOptions& options, Deadline until);
