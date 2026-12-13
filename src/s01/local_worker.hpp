@@ -1,6 +1,6 @@
 #pragma once
 
-#include "s01/local_ipc.hpp"
+#include "s01/session_stats.hpp"
 
 namespace xgshell::s01::local {
 
@@ -22,6 +22,7 @@ class WorkerBackend {
 public:
     virtual ~WorkerBackend() = default;
     virtual WorkerState advance(Deadline now) = 0;
+    virtual SessionStats statistics() = 0;
     virtual void stop(unsigned reason, Deadline now) = 0;
 };
 

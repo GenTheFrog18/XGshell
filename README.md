@@ -14,6 +14,7 @@ XGshell streams the actual pixels of a remote X11 application rather than displa
 - [Run your first remote application](#run-your-first-remote-application)
 - [Using XGshell](#using-xgshell)
 - [QA testing](#qa-testing)
+  - [Monitor a live session](#qa-quick-start-for-a-live-session)
 - [Security testing](#security-testing)
 - [Troubleshooting](#troubleshooting)
 - [Reporting a problem](#reporting-a-problem)
@@ -275,6 +276,7 @@ No `ssh -X`, `ssh -Y`, shared desktop display, extra XGshell daemon or `xhost +`
 | Launch a program | `xgshell DEST -- PROGRAM [ARG ...]` |
 | Launch without keeping the terminal attached | `xgshell --detach DEST -- PROGRAM [ARG ...]` |
 | Inspect a detached session | `xgshell status SESSION_ID` |
+| Monitor a live session | `xgshell stats SESSION_ID [--jsonl] [--once]` |
 | Attach a terminal to a detached session | `xgshell attach SESSION_ID` |
 | End an attached session | Press Ctrl+C in its attached terminal, or close that terminal |
 | Ask an app to close normally | Close its local window (cooperative close for compatible apps) |
@@ -330,6 +332,53 @@ These are starting checks for independent QA, not a substitute for the official 
 | Q-12 | With an approved disposable environment, interrupt connectivity to an established session. | Session detects failure and cleans up; no automatic reconnect. Record the actual detection and cleanup times. |
 
 For application compatibility, try a simple terminal first, then an installed text editor, GTK application and Qt application with menus/dialogs. Record each application's version and whether it is using X11. Do not assume every app is supported simply because xterm works.
+
+### QA quick start for a live session
+
+The QA tools below require a client built from this revision. The historical M5 build at `e855631` predates them.
+
+**Server** — No monitoring command is needed. Use a QA host already configured
+for XGshell over SSH with the remote program installed.
+
+**Client, terminal 1** — Launch as usual with the updated client. Replace
+`qa-host` with your SSH destination and `xterm` with an installed X11 program.
+Run the commands from the client checkout in both terminals.
+
+```sh
+../build-debug/xgshell qa-host -- xterm
+```
+
+Wait for the first image. Copy the 32 characters after `XGshell session`.
+Leave this terminal open. A detached launch prints the ID by itself.
+
+**Client, terminal 2** — Open another terminal on the same computer under
+the same login. Paste just the ID when prompted and press Enter.
+
+```sh
+read -r -p "Session ID: " id
+../build-debug/xgshell stats "$id"
+```
+
+Interact with the window. Press **Ctrl+Shift+F5** in the XGshell window to
+request a fresh image. Look for `refresh_commit_ms` in terminal 2. It measures
+the request through Qt acceptance. Heartbeat results normally start after
+about 15 seconds. Rates need two readings.
+
+Press **Ctrl+C in terminal 2** to stop monitoring. Ctrl+C in the launcher
+or attached terminal ends the session. To save one JSON object per line in
+a new private file, run the following in terminal 2 while the session is open.
+
+```sh
+file=$(mktemp "$HOME/xgshell-stats.XXXXXXXX.jsonl") && echo "$file" && ../build-debug/xgshell stats "$id" --jsonl | tee "$file"
+```
+
+Press Ctrl+C when finished. Keep the printed file path for your report.
+Stop recording after the test to limit disk use. Share only with authorized
+reviewers and remove session IDs before wider circulation. Record the build,
+workload, screen size, connection conditions and any failures alongside the file.
+Use `../build-debug/xgshell stats "$id" --once` for one reading. Add `--jsonl` for JSON.
+
+See the [measurement guide](docs/performance.md) for units, coverage and troubleshooting.
 
 ### Performance and broader QA
 
@@ -465,6 +514,7 @@ For developers and security reviewers, start here. The paths below reflect the M
 | `src/s01/ssh_transport.cpp`, `bootstrap.cpp` | OpenSSH effective policy and fixed bootstrap |
 | `src/s01/session_controller.cpp`, `session_supervisor.cpp`, `session_runtime.cpp`, `child_process.cpp` | Session states, private resources, process ownership and cleanup |
 | `src/s01/local_ipc.cpp`, `local_worker.cpp` | Private local control sockets and worker lifecycle |
+| `src/s01/session_stats.cpp` | Live session statistics and JSON Lines export |
 | `src/s02/window_registry.cpp`, `x11_window_observer.cpp` | Window identity, ownership, metadata and X11 events |
 | `src/s03/full_capture.cpp`, `src/s01/capture_bridge.cpp` | Composite pixels, damage tracking, epochs and remote display bridge |
 | `src/s01/controlled_stdio.cpp`, `graphical_worker.cpp` | Remote and local protocol/media orchestration |

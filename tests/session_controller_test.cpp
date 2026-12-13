@@ -172,7 +172,10 @@ void watchdogs() {
     before_launch_server.tick(scheduled + timing.pong_deadline);
     check(before_launch_server.failure() == SessionFailure::PeerTimeout, "pre-launch peer stall not bounded");
 
-    SessionController good_server(Role::Server, zero, timing);
+    // Keep the independent server PING from preceding the PONG under test.
+    auto server_timing = timing;
+    server_timing.ping_interval = 1s;
+    SessionController good_server(Role::Server, zero, server_timing);
     SessionController good_client(Role::Client, zero, timing, request());
     handshake(good_server, good_client, zero);
     for (unsigned stage : {3, 4, 5}) {
@@ -184,8 +187,12 @@ void watchdogs() {
     const std::string first_ping(good_client.outgoing());
     deliver(good_client, good_server, scheduled);
     const std::string old_pong(good_server.outgoing());
-    deliver(good_server, good_client, scheduled);
-    const auto next = scheduled + timing.ping_interval;
+    const auto before = good_client.traffic();
+    deliver(good_server, good_client, scheduled + 7ms);
+    check(good_client.traffic().replies == 1 && good_client.traffic().last_round_trip == 7ms &&
+          good_client.traffic().received == before.received + old_pong.size() &&
+          good_client.traffic().sent == good_server.traffic().received, "correlated heartbeat and protocol bytes");
+    const auto next = scheduled + 7ms + timing.ping_interval;
     good_client.tick(next);
     deliver(good_client, good_server, next);
     std::string wrong = old_pong;
@@ -198,6 +205,8 @@ void watchdogs() {
           "make unrelated valid peer challenge");
     good_client.receive(other_ping, next + 3ms);
     good_client.tick(next + timing.pong_deadline);
+    check(good_client.traffic().replies == 1 && good_client.traffic().challenges == 2 &&
+          good_client.traffic().timeouts == 1, "stale replies did not become timing samples");
     check(good_client.failure() == SessionFailure::PeerTimeout,
           "unrelated traffic or stale replies reset the peer deadline");
 }

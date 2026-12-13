@@ -13,7 +13,7 @@ struct ReservationPool::State {
     explicit State(std::uint64_t limit) : capacity(limit) {}
     std::mutex mutex;
     const std::uint64_t capacity;
-    std::uint64_t used = 0;
+    std::uint64_t used = 0, peak = 0;
 };
 
 struct Reservation::Charge {
@@ -36,6 +36,7 @@ Reservation ReservationPool::reserve(std::uint64_t bytes) const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (bytes > state_->capacity - state_->used) return {};
     state_->used += bytes;
+    state_->peak = std::max(state_->peak, state_->used);
     charge->bytes = bytes;
     Reservation result;
     result.charge_ = std::move(charge);
@@ -45,6 +46,11 @@ Reservation ReservationPool::reserve(std::uint64_t bytes) const {
 std::uint64_t ReservationPool::used() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     return state_->used;
+}
+
+std::uint64_t ReservationPool::peak() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->peak;
 }
 
 bool ReservationPool::owns(const Reservation& reservation) const {

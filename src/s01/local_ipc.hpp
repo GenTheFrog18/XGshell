@@ -13,6 +13,7 @@ using SessionId = std::array<unsigned char, 16>;
 
 enum class Kind : std::uint16_t {
     Attach = 1, StatusQuery, Accept, Reject, StartupResult, Status, SessionEnded, Terminate, Diagnostic,
+    StatsQuery, Stats,
 };
 enum class Progress { Ready, Wait, Closed, Invalid };
 

@@ -224,7 +224,20 @@ struct FixtureWorker {
     }
 };
 
-void exercise_input(Display* display, Window window, const fs::path& runtime) {
+SessionStats snapshot(const SessionId& id) {
+    Directory directory;
+    check(directory.open(false), "open private monitor directory");
+    const auto due = Clock::now() + 2s;
+    Connection link(directory.connect(id, due), true);
+    Message reply{};
+    SessionStats stats;
+    check(link.send({Kind::StatsQuery, id_body(id)}) && flush_until(link, due) &&
+          receive_until(link, reply, due) && read_stats(reply, id, stats), "live stats query");
+    print_stats(std::cerr, id, stats, nullptr, true);
+    return stats;
+}
+
+void exercise_input(Display* display, Window window, const fs::path& runtime, const SessionId& id) {
     auto wait_for = [&](std::string_view expected) {
         std::string observed;
         const auto end = Clock::now() + 5s;
@@ -290,6 +303,15 @@ void exercise_input(Display* display, Window window, const fs::path& runtime) {
         std::this_thread::sleep_for(25ms);
     }
     check(refreshed, "manual refresh reached GUI commit");
+    using S = SessionStats;
+    auto measured = snapshot(id);
+    for (const auto end = Clock::now() + 1s; !measured.times[S::Refresh].total && Clock::now() < end;)
+        measured = snapshot(id);
+    check(measured[S::Refreshes] == 1 && measured.times[S::Refresh].total == 1 &&
+          measured[S::FirstCommit] > 0 && measured[S::FirstCommit] <= measured[S::Uptime] &&
+          measured[S::Full] >= 2 && measured[S::Raw] >= 2 * 1100 * 720 * 3 &&
+          measured[S::Received] >= measured[S::Encoded] && measured[S::Peak] >= measured[S::Reserved],
+          "manual refresh matched one local commit");
     XResizeWindow(display, window, 601, 401);
     XSync(display, False);
     wait_for("size 601 401");
@@ -484,7 +506,16 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
                     check(pixels_match(draw.get(), found, remote), "visible damage converged to the remote reference");
                 }
             }
-            if (mode == "interactive") exercise_input(draw.get(), found, runtime);
+            if (updates) {
+                using S = SessionStats;
+                const auto measured = snapshot(launch.id);
+                check(measured[S::Full] >= 1 && measured[S::Region] >= 1 &&
+                      measured[S::Full] + measured[S::Region] == measured.times[S::Commit].total &&
+                      measured[S::Raw] > 1100 * 720 * 3 && measured[S::Raw] >= measured[S::Encoded],
+                      "damage counted separately from full images");
+                if (mode == "recovery") check(measured[S::Rejected] > 0, "missing rejection on sequence gap");
+            }
+            if (mode == "interactive") exercise_input(draw.get(), found, runtime, launch.id);
             if (grace) {
                 worker.terminal.reset();
                 Directory directory;

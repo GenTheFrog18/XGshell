@@ -37,6 +37,7 @@ void usage(std::ostream& out) {
            "       xgshell [options] --exec-path /absolute/PATH DEST -- [ARG ...]\n"
            "       xgshell attach SESSION_ID\n"
            "       xgshell status SESSION_ID\n"
+           "       xgshell stats SESSION_ID [--jsonl] [--once]\n"
            "Options: --detach --app-output --debug --geometry WIDTHxHEIGHT\n"
            "         --startup-timeout SECONDS --wait-forever --help --version\n";
 }
@@ -172,6 +173,7 @@ int terminal(Connection& connection, const SessionId& id, bool starting, bool de
                 if (detached) *detached = true;
                 return 0;
             }
+            std::cerr << "XGshell session " << id_text(id) << '\n';
             starting = false;
         } else if (!starting && message.kind == Kind::Status) {
             status_line(id, message);
@@ -245,7 +247,7 @@ int start_worker(LaunchOptions options) {
     return result;
 }
 
-int existing(Kind op, const SessionId& id) {
+int existing(Kind op, const SessionId& id, SessionStats* stats = nullptr) {
     Directory directory;
     if (!signals() || !directory.open(false)) return error("could not locate the private session directory");
     const auto until = Clock::now() + (op == Kind::Attach ? 10s : 5s);
@@ -262,6 +264,7 @@ int existing(Kind op, const SessionId& id) {
         return 1;
     }
     if (!matches_id(answer.body, id)) return error("local session identity mismatch");
+    if (op == Kind::StatsQuery && stats && read_stats(answer, id, *stats)) return 0;
     if (op == Kind::StatusQuery && answer.kind == Kind::Status) {
         status_line(id, answer);
         return 0;
@@ -274,6 +277,35 @@ int existing(Kind op, const SessionId& id) {
         return terminal(endpoint, id, false, false, true, Deadline::max());
     }
     return error("invalid response to the local session request");
+}
+
+int monitor(int argc, char** argv) {
+    const auto id = argc >= 3 ? parse_id(argv[2]) : std::nullopt;
+    if (!id) return error("expected a 32-digit lowercase session ID", 2);
+    bool once = false, json = false;
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view flag = argv[i];
+        if (flag == "--once" && !once) once = true;
+        else if (flag == "--jsonl" && !json) json = true;
+        else return error("expected optional --once and --jsonl", 2);
+    }
+    std::optional<SessionStats> previous;
+    while (!interrupted) {
+        SessionStats current;
+        // A fresh read-only connection holds no attachment while output
+        // is blocked, and closing it can never request session shutdown.
+        if (existing(Kind::StatsQuery, *id, &current)) {
+            if (interrupted) return 0;
+            if (previous) return error("monitor lost contact with worker (session ended or unavailable)");
+            return 1;
+        }
+        print_stats(std::cout, *id, current, previous ? &*previous : nullptr, json);
+        if (!std::cout) return error("could not write statistics");
+        if (once) break;
+        previous = current;
+        for (int i = 0; i < 20 && !interrupted; ++i) std::this_thread::sleep_for(50ms);
+    }
+    return 0;
 }
 
 }  // namespace
@@ -289,6 +321,7 @@ int main(int argc, char** argv) {
             std::cout << "XGshell wire v1\n";
             return 0;
         }
+        if (argc >= 2 && std::string_view(argv[1]) == "stats") return monitor(argc, argv);
         if (argc >= 2 && (std::string_view(argv[1]) == "attach" || std::string_view(argv[1]) == "status")) {
             const auto id = argc == 3 ? parse_id(argv[2]) : std::nullopt;
             if (!id) return error("expected a 32-digit lowercase session ID", 2);

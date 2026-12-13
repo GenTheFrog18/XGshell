@@ -102,6 +102,7 @@ void SessionController::written(std::size_t bytes, Deadline now) {
         fail(SessionFailure::Local, false, now);
         return;
     }
+    traffic_.sent += bytes;
     if (!selected_media_.empty()) {
         selected_media_.remove_prefix(bytes);
         if (selected_media_.empty() && codec_.chunk_written() != WireError::None) media_failure(10, now);
@@ -147,6 +148,7 @@ void SessionController::after_input(Deadline now) {
 }
 
 void SessionController::receive(std::string_view bytes, Deadline now) {
+    traffic_.received += bytes.size();
     tick(now);
     if (ended_) return;
     FrameSink sink;
@@ -202,6 +204,10 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
         const auto serial = reader.u64(), nonce = reader.u64();
         if (challenge_ && challenge_->published && serial == challenge_->id &&
             nonce == challenge_->nonce && now < challenge_->due) {
+            // Include local scheduling and SSH buffering. Only a matching
+            // timely reply can contribute a round trip.
+            traffic_.last_round_trip = now - (challenge_->due - timing_.pong_deadline);
+            ++traffic_.replies;
             challenge_.reset();
             ping_due_ = now + timing_.ping_interval;
         }
@@ -268,6 +274,7 @@ void SessionController::tick(Deadline now) {
         return;
     }
     if (challenge_ && now >= challenge_->due) {
+        ++traffic_.timeouts;
         fail(SessionFailure::PeerTimeout, true, now);
         return;
     }
@@ -291,6 +298,7 @@ void SessionController::tick(Deadline now) {
         }
         // The deadline starts at selection for service, before any bytes reach
         // SSH. Waiting for a writable pipe never extends the peer deadline.
+        ++traffic_.challenges;
         challenge_ = Challenge{++serial_, nonce, now + timing_.pong_deadline};
         std::string payload;
         append(payload, serial_);

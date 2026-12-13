@@ -1,4 +1,5 @@
 #include "s01/local_ipc.hpp"
+#include "s01/session_stats.hpp"
 
 #include "protocol/bytes.hpp"
 
@@ -124,6 +125,7 @@ bool valid_message(const Message& message, bool from_worker) {
     switch (message.kind) {
     case Kind::Attach:
     case Kind::StatusQuery:
+    case Kind::StatsQuery:
     case Kind::Accept:
         return from_worker == (message.kind == Kind::Accept) && message.body.size() == 16;
     case Kind::Terminate:
@@ -161,6 +163,8 @@ bool valid_message(const Message& message, bool from_worker) {
             reader.u8() > 1 || reader.u8() != 0) return false;
         break;
     }
+    case Kind::Stats:
+        return from_worker && message.body.size() == stats_body_size;
     case Kind::Diagnostic:
         if (!from_worker) return false;
         if (const auto category = reader.u8(); category < 1 || category > 3) return false;

@@ -3,6 +3,9 @@
 #include "protocol/bytes.hpp"
 #include "s01/child_process.hpp"
 
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <sstream>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -105,6 +108,12 @@ LaunchOptions launch(bool detach) {
 class FixtureBackend final : public WorkerBackend {
 public:
     explicit FixtureBackend(std::string_view mode) : mode_(mode), begin_(Clock::now()) {}
+    SessionStats statistics() override {
+        SessionStats result;
+        result[SessionStats::Uptime] = 2000000;
+        result[SessionStats::Full] = 3;
+        return result;
+    }
     WorkerState advance(Deadline now) override {
         WorkerState state;
         if (stopped_) {
@@ -257,6 +266,7 @@ void startup_failure_and_cli(const char* test, const char* cli) {
         check(command.wait() == 0, "CLI help or version");
     }
     for (const auto& args : std::vector<std::vector<std::string>>{
+             {cli, "stats", "../bad"}, {cli, "stats", id_text(*make_id()), "--once", "--once"},
              {cli, "status", "../bad"}, {cli, "--detach", "--detach", "host", "--", "xterm"},
              {cli, "--wait-forever", "--startup-timeout", "2", "host", "--", "xterm"},
              {cli, "--geometry", "640x480junk", "host", "--", "xterm"},
@@ -295,6 +305,77 @@ void actual_worker_refusal(const char* test) {
     check(matches_id(result.body, options.id) && result.body[16] == 1 && worker.wait() == 1,
           "production worker must surface effective SSH configuration failure");
     check(!fs::exists(scratch.dir / "xgshell"), "production failure must not publish a session");
+}
+
+void stats_samples() {
+    using S = SessionStats;
+    const auto id = *make_id();
+    S now, previous, decoded;
+    previous[S::Uptime] = 1000000;
+    now[S::Uptime] = 3000000;
+    now[S::Full] = 1;
+    now[S::Region] = 3;
+    now[S::Received] = 4000;
+    now[S::Sent] = 100;
+    now[S::Raw] = 8000;
+    now[S::Encoded] = 3200;
+    for (unsigned i = 1; i <= 1000000; ++i) now.times[S::Commit].add(i * 1us);
+    auto packet = stats_reply(id, now);
+    check(valid_message(packet, true) && !valid_message(packet, false) &&
+          !read_stats(packet, *make_id(), decoded) && read_stats(packet, id, decoded), "stats identity and direction");
+    packet.body.pop_back();
+    check(!valid_message(packet, true) && !read_stats(packet, id, decoded), "truncated stats");
+    std::ostringstream output;
+    print_stats(output, id, decoded, &previous, true);
+    const auto row = QJsonDocument::fromJson(QByteArray::fromStdString(output.str())).object();
+    check(row["rx_protocol_B_s"] == 2000 && row["tx_protocol_B_s"] == 50 && row["updates_s"] == 2 &&
+          row["raw_over_encoded"] == 2.5 && row["input_commit_ms"].isNull() &&
+          row["heartbeat_rtt_ms"].toObject()["last"].isNull(), "JSON units and unavailable data");
+    const auto time = row["qt_commit_ms"].toObject();
+    check(time["total"] == 1000000 && time["n"] == 128 && time["last"] == 1000 &&
+          time["p50"] == 999.936 && time["p95"] == 999.994 && time["max"] == 1000, "bounded timing ring");
+    xgshell::protocol::ReservationPool pool(100);
+    auto held = pool.reserve(80);
+    held = {};
+    check(pool.used() == 0 && pool.peak() == 80, "peak survives release");
+}
+
+void monitor_cli(const char* test, const char* cli) {
+    Scratch scratch;
+    Running run(test, false, "hold");
+    run.ready();
+    const auto& id = run.options.id;
+    Directory directory;
+    check(directory.open(false), "monitor lookup");
+    auto stale = request(directory, id, *make_id(), Kind::StatsQuery);
+    receive(stale, Kind::Reject);
+    const auto path = scratch.dir / "sample";
+    Fd log(::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
+    Child monitor({cli, "stats", id_text(id), "--jsonl"}, -1, log.get());
+    std::ifstream input(path);
+    std::string line;
+    for (const auto end = Clock::now() + 2s; Clock::now() < end && !std::getline(input, line);) {
+        input.clear();
+        std::this_thread::sleep_for(10ms);
+    }
+    const auto row = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+    check(row["session"].toString().toStdString() == id_text(id) && row["full"] == 3 &&
+          row["updates_s"].isNull(), "first live JSON line");
+    check(::kill(monitor.child.pid, SIGINT) == 0 && monitor.wait() == 0, "interrupt only monitor");
+    Child once({cli, "stats", id_text(id), "--once"});
+    check(once.wait() == 0, "monitor can restart");
+    auto query = request(directory, id, id, Kind::StatusQuery);
+    check(attached_status(receive(query, Kind::Status), id), "monitor preserved original terminal");
+    const auto first_size = fs::file_size(path);
+    Child watching({cli, "stats", id_text(id), "--jsonl"}, -1, log.get());
+    for (const auto end = Clock::now() + 2s; fs::file_size(path) == first_size && Clock::now() < end;)
+        std::this_thread::sleep_for(10ms);
+    check(fs::file_size(path) > first_size, "observer running during termination");
+    terminate(*run.launcher, id);
+    check(watching.wait() == 1, "monitor reports lost worker without claiming clean exit");
+    check(run.child->wait() == 0, "monitored session cleanup");
+    Child missing({cli, "stats", id_text(id), "--once"});
+    check(missing.wait() == 1, "no stale statistics after worker exit");
 }
 
 void actual_cli_interrupt(const char* test, const char* cli) {
@@ -366,6 +447,8 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--fixture") return fixture(argv[2]);
         if (argc == 3 && std::string_view(argv[1]) == "--production-worker") return worker_main(3, argv[2]);
         check(argc == 2, "client program required");
+        stats_samples();
+        monitor_cli(argv[0], argv[1]);
         frame_bounds();
         filesystem_fences();
         detach_and_attach(argv[0]);

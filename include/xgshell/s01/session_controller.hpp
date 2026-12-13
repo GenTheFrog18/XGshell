@@ -64,6 +64,13 @@ public:
     std::uint64_t next_request() const { return last_request_ + 1; }
     bool request(protocol::Opcode opcode, std::string_view body);
 
+    struct Traffic {
+        std::uint64_t received = 0, sent = 0;
+        std::uint64_t challenges = 0, replies = 0, timeouts = 0;
+        Deadline::duration last_round_trip{};
+    };
+    const Traffic& traffic() const { return traffic_; }
+
     unsigned stage() const { return stage_; }
     bool started() const { return first_content_; }
     bool stopping() const { return stop_due_.has_value() || failure_ != SessionFailure::None; }
@@ -92,6 +99,7 @@ private:
     void after_input(Deadline now);
     void count_windows(unsigned count, Deadline now);
 
+    Traffic traffic_;
     protocol::Role role_;
     SessionTiming timing_;
     protocol::SessionCodec codec_;

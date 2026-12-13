@@ -222,10 +222,13 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
                     if (!matches_id(message.body, launch.id)) {
                         it->connection.send(rejection(1, "unknown session"));
                     } else if (it->connection.buffered() ||
-                               (message.kind != Kind::StatusQuery && message.kind != Kind::Attach)) {
+                               (message.kind != Kind::StatusQuery && message.kind != Kind::StatsQuery &&
+                                message.kind != Kind::Attach)) {
                         it->connection.send(rejection(5, "one initial request is required"));
                     } else if (!published) {
                         it->connection.send(rejection(2, "session startup is pending"));
+                    } else if (message.kind == Kind::StatsQuery) {
+                        it->connection.send(stats_reply(launch.id, backend.statistics()));
                     } else if (message.kind == Kind::StatusQuery) {
                         it->connection.send(status(launch.id, state.stage, attachment_active || initial.has_value()));
                     } else if (!launch.detach || initial || attached || stop_requested || state.stopping) {
