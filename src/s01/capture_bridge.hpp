@@ -51,7 +51,7 @@ public:
     explicit CaptureBridge(protocol::ReservationPool pool) : pool_(std::move(pool)) {}
     ~CaptureBridge();
     bool start(const SessionResources& resources, const protocol::Profile& profile,
-               bool allow_lz4, bool allow_zstd, bool allow_pipelined, int quota_fd);
+               bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined, int quota_fd);
     bool step();
     bool stop();
     std::optional<CapturedWindow> take();
@@ -76,6 +76,7 @@ private:
     std::uint32_t compression_limit_ = 0;
     bool allow_lz4_ = false;
     bool allow_zstd_ = false;
+    bool allow_zstd_delta_ = false;
     bool allow_pipelined_ = false;
     protocol::BlockCompressor compressor_;
     std::optional<CapturedWindow> incoming_;

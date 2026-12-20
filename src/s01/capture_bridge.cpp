@@ -584,12 +584,13 @@ int run_capture_source() {
 CaptureBridge::~CaptureBridge() { stop(); }
 
 bool CaptureBridge::start(const SessionResources& resources, const protocol::Profile& profile,
-                          bool allow_lz4, bool allow_zstd, bool allow_pipelined, int quota_fd) {
+                          bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined, int quota_fd) {
     profile_ = valid_profile(profile) ? profile : reference_profile;
     allow_lz4_ = allow_lz4;
     allow_zstd_ = allow_zstd;
+    allow_zstd_delta_ = allow_zstd_delta;
     allow_pipelined_ = allow_pipelined;
-    compression_limit_ = (allow_lz4_ || allow_zstd_) ? profile_.encoded : 0;
+    compression_limit_ = (allow_lz4_ || allow_zstd_ || allow_zstd_delta_) ? profile_.encoded : 0;
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return false;
     child_.kind = ProcessKind::Xvfb;
@@ -640,7 +641,7 @@ bool CaptureBridge::step() {
         if (completed_.size() >= 128) return true;
     }
     // Packet boundaries keep lifecycle records distinct from raw pixel data.
-    for (int turn = 0; turn < 32; ++turn) {
+    for (int turn = 0; turn < 128; ++turn) {
         char buffer[packet_size];
         const auto n = ::recv(pipe_, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC);
         if (n < 0) return errno == EINTR || errno == EAGAIN;
@@ -685,8 +686,10 @@ bool CaptureBridge::step() {
             // Compress on the runtime thread before publishing the immutable offer.
             // Both copies are charged during compression. Resource refusal leaves raw intact.
             if (compression_limit_) {
+                const unsigned ch = incoming_->cursor ? 4U : static_cast<unsigned>(incoming_->format) + 2U;
                 if (auto encoded = compressor_.compress_auto(
-                        incoming_->pixels, compression_limit_, pool_, allow_lz4_, allow_zstd_)) {
+                        incoming_->pixels, compression_limit_, pool_, allow_lz4_, allow_zstd_,
+                        allow_zstd_delta_, ch)) {
                     incoming_->pixels = std::move(encoded->bytes);
                     incoming_->charge = std::move(encoded->charge);
                     incoming_->codec = encoded->codec;

@@ -2,9 +2,13 @@
 #include "bytes.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <new>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#endif
 
 #ifdef XGSHELL_HAVE_LZ4
 #include <lz4.h>
@@ -49,6 +53,92 @@ std::optional<CompressedBlocks> finalize_output(std::string& output, Reservation
     return CompressedBlocks{std::move(scratch_out), std::move(output), codec};
 }
 
+void apply_pixel_delta(const char* src, char* dst, std::size_t len, unsigned ch) noexcept {
+    if (len <= ch) {
+        std::memcpy(dst, src, len);
+        return;
+    }
+    const auto* in = reinterpret_cast<const unsigned char*>(src);
+    auto* out = reinterpret_cast<unsigned char*>(dst);
+    for (unsigned i = 0; i < ch; ++i) out[i] = in[i];
+    if (ch == 3) {
+        for (std::size_t i = 3; i < len; ++i) out[i] = static_cast<unsigned char>(in[i] - in[i - 3]);
+    } else {
+        for (std::size_t i = 4; i < len; ++i) out[i] = static_cast<unsigned char>(in[i] - in[i - 4]);
+    }
+}
+
+void undo_pixel_delta(char* buf, std::size_t len, unsigned ch) noexcept {
+    if (len <= ch) return;
+    auto* p = reinterpret_cast<unsigned char*>(buf);
+    if (ch == 3) {
+        unsigned char r = p[0], g = p[1], b = p[2];
+        std::size_t i = 3;
+        for (; i + 3 <= len; i += 3) {
+            r = static_cast<unsigned char>(r + p[i]);
+            g = static_cast<unsigned char>(g + p[i + 1]);
+            b = static_cast<unsigned char>(b + p[i + 2]);
+            p[i] = r;
+            p[i + 1] = g;
+            p[i + 2] = b;
+        }
+        for (; i < len; ++i) p[i] = static_cast<unsigned char>(p[i] + p[i - 3]);
+    } else {
+        std::size_t i = 4;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        __m128i carry = _mm_setzero_si128();
+        {
+            std::uint32_t first = 0;
+            std::memcpy(&first, p, 4);
+            carry = _mm_set1_epi32(static_cast<int>(first));
+        }
+        for (; i + 16 <= len; i += 16) {
+            __m128i v;
+            std::memcpy(&v, p + i, 16);
+            v = _mm_add_epi8(v, _mm_slli_si128(v, 4));
+            v = _mm_add_epi8(v, _mm_slli_si128(v, 8));
+            v = _mm_add_epi8(v, carry);
+            std::memcpy(p + i, &v, 16);
+            carry = _mm_shuffle_epi32(v, _MM_SHUFFLE(3, 3, 3, 3));
+        }
+#endif
+        unsigned char r = p[i - 4], g = p[i - 3], b = p[i - 2], a = p[i - 1];
+        for (; i + 4 <= len; i += 4) {
+            r = static_cast<unsigned char>(r + p[i]);
+            g = static_cast<unsigned char>(g + p[i + 1]);
+            b = static_cast<unsigned char>(b + p[i + 2]);
+            a = static_cast<unsigned char>(a + p[i + 3]);
+            p[i] = r;
+            p[i + 1] = g;
+            p[i + 2] = b;
+            p[i + 3] = a;
+        }
+        for (; i < len; ++i) p[i] = static_cast<unsigned char>(p[i] + p[i - 4]);
+    }
+}
+
+bool prefer_pixel_delta(std::string_view raw, unsigned ch) noexcept {
+    if (ch != 3 && ch != 4) return false;
+    const std::size_t px_count = raw.size() / ch;
+    if (px_count < 32) return false;
+    const std::size_t stride = std::max<std::size_t>(1, (px_count - 3) / 256);
+    const auto* in = reinterpret_cast<const unsigned char*>(raw.data());
+    unsigned smooth = 0;
+    for (std::size_t p = 2; p < px_count; p += stride) {
+        const std::size_t o = p * ch;
+        bool changed = false;
+        bool linear = true;
+        for (unsigned c = 0; c < ch; ++c) {
+            const int d1 = static_cast<int>(in[o + c]) - static_cast<int>(in[o - ch + c]);
+            const int d0 = static_cast<int>(in[o - ch + c]) - static_cast<int>(in[o - 2 * ch + c]);
+            if (d1 != 0) changed = true;
+            if (d1 - d0 < -3 || d1 - d0 > 3) linear = false;
+        }
+        if (changed && linear && ++smooth >= 16) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 struct BlockCompressor::State {
@@ -62,6 +152,7 @@ struct BlockCompressor::State {
     };
     std::unique_ptr<ZSTD_CCtx, ZstdFree> zstd_ctx;
 #endif
+    std::array<char, block_size> delta_buf{};
 };
 
 struct BlockDecompressor::State {
@@ -98,7 +189,8 @@ BlockDecompressor::~BlockDecompressor() = default;
 std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
                                                           std::size_t encoded_limit,
                                                           const ReservationPool& pool,
-                                                          MediaCodec codec) {
+                                                          MediaCodec codec,
+                                                          unsigned channels) {
     if (raw.size() <= 10 || raw.size() > block_size * max_blocks) return {};
     const auto budget = std::min(encoded_limit, raw.size() - 1);
     if (budget <= 10) return {};
@@ -178,8 +270,10 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
 #endif
     }
 
-    if (codec == MediaCodec::Zstd) {
+    if (codec == MediaCodec::Zstd || codec == MediaCodec::ZstdDelta) {
 #ifdef XGSHELL_HAVE_ZSTD
+        const bool use_delta = codec == MediaCodec::ZstdDelta;
+        if (use_delta && channels != 3 && channels != 4) return {};
         if (!state_->zstd_ctx) {
             state_->zstd_ctx.reset(ZSTD_createCCtx());
             if (!state_->zstd_ctx) return {};
@@ -192,16 +286,26 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
         if (!alloc_output(scratch_out, output)) return {};
         bool ok = true;
         output.resize_and_overwrite(budget, [&](char* out, std::size_t cap) noexcept {
-            write_be16(out, static_cast<std::uint16_t>(total_blocks));
-            std::size_t offset = 2;
+            std::size_t offset = 0;
+            if (use_delta) {
+                if (cap < 3) { ok = false; return std::size_t{0}; }
+                out[offset++] = static_cast<char>(channels);
+            }
+            write_be16(out + offset, static_cast<std::uint16_t>(total_blocks));
+            offset += 2;
             std::size_t block_idx = 0;
             std::size_t expanded_early = 0;
             while (!raw.empty()) {
                 const auto size = std::min(block_size, raw.size());
                 if (cap - offset <= 8) { ok = false; return std::size_t{0}; }
                 const auto space = std::min(cap - offset - 8, ZSTD_compressBound(size));
+                const char* src_ptr = raw.data();
+                if (use_delta) {
+                    apply_pixel_delta(raw.data(), state_->delta_buf.data(), size, channels);
+                    src_ptr = state_->delta_buf.data();
+                }
                 const auto stored = ZSTD_compress2(
-                    state_->zstd_ctx.get(), out + offset + 8, space, raw.data(), size);
+                    state_->zstd_ctx.get(), out + offset + 8, space, src_ptr, size);
                 if (ZSTD_isError(stored) || stored == 0) { ok = false; return std::size_t{0}; }
                 if (total_blocks >= 4 && block_idx < 2 && stored >= size) {
                     if (++expanded_early == 2) { ok = false; return std::size_t{0}; }
@@ -215,7 +319,7 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
             return offset;
         });
         if (!ok || output.empty()) return {};
-        return finalize_output(output, scratch_out, pool, MediaCodec::Zstd);
+        return finalize_output(output, scratch_out, pool, codec);
 #else
         return {};
 #endif
@@ -228,8 +332,14 @@ std::optional<CompressedBlocks> BlockCompressor::compress_auto(std::string_view 
                                                                std::size_t encoded_limit,
                                                                const ReservationPool& pool,
                                                                bool allow_lz4,
-                                                               bool allow_zstd) {
-    // Use Zstd level 1 for medium/large objects when negotiated; use LZ4 for small hot updates.
+                                                               bool allow_zstd,
+                                                               bool allow_zstd_delta,
+                                                               unsigned channels) {
+    if (allow_zstd_delta && zstd_available() && raw.size() >= zstd_threshold &&
+        prefer_pixel_delta(raw, channels)) {
+        if (auto out = compress(raw, encoded_limit, pool, MediaCodec::ZstdDelta, channels)) return out;
+        if (raw.size() >= block_size * 4) return {};
+    }
     if (allow_zstd && zstd_available() && raw.size() >= zstd_threshold) {
         if (auto out = compress(raw, encoded_limit, pool, MediaCodec::Zstd)) return out;
         // Skip redundant LZ4 pass when multi-block Zstd already rejected incompressible data.
@@ -249,6 +359,11 @@ bool BlockDecompressor::decompress(std::string_view encoded, std::string& decode
     if (decoded.empty() || decoded.size() > block_size * max_blocks ||
         encoded.size() > encoded_limit) return false;
     Reader reader(encoded);
+    unsigned delta_ch = 0;
+    if (codec == MediaCodec::ZstdDelta) {
+        delta_ch = reader.u8();
+        if (delta_ch != 3 && delta_ch != 4) return false;
+    }
     const auto count = reader.u16();
     if (count != blocks_for(decoded.size())) return false;
 
@@ -268,7 +383,7 @@ bool BlockDecompressor::decompress(std::string_view encoded, std::string& decode
 #else
             return false;
 #endif
-        } else if (codec == MediaCodec::Zstd) {
+        } else if (codec == MediaCodec::Zstd || codec == MediaCodec::ZstdDelta) {
 #ifdef XGSHELL_HAVE_ZSTD
             if (stored > ZSTD_compressBound(raw)) return false;
             const auto block = reader.take(stored);
@@ -281,6 +396,7 @@ bool BlockDecompressor::decompress(std::string_view encoded, std::string& decode
                 state_->zstd_ctx.get(), decoded.data() + offset, raw,
                 block.data(), stored);
             if (ZSTD_isError(actual) || actual != raw) return false;
+            if (delta_ch) undo_pixel_delta(decoded.data() + offset, raw, delta_ch);
 #else
             return false;
 #endif

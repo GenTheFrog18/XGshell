@@ -229,7 +229,8 @@ bool valid_offer(Reader& reader, const Profile& profile, std::uint64_t enabled,
     const auto decoded = reader.u32();
     const bool codec_ok = codec == 0 ||
         (codec == 1 && (enabled & lz4_capability)) ||
-        (codec == 2 && (enabled & zstd_capability));
+        (codec == 2 && (enabled & zstd_capability)) ||
+        (codec == 3 && (enabled & zstd_delta_capability));
     if (!in_range(kind, 1, 3) || !codec_ok ||
         reserved != 0 || !in_range(encoded, 1, profile.encoded) ||
         !in_range(decoded, 1, profile.decoded) || (codec == 0 && encoded != decoded)) return false;

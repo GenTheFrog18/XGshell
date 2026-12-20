@@ -191,9 +191,9 @@ GateResult run_sec02_codec_bombs() {
 
     // 1. Real 1000:1 repetitive bomb claiming larger than allowed limit.
     const std::string zeros(2ULL * 1024 * 1024, '\0');
-    for (MediaCodec codec : {MediaCodec::Lz4, MediaCodec::Zstd}) {
+    for (MediaCodec codec : {MediaCodec::Lz4, MediaCodec::Zstd, MediaCodec::ZstdDelta}) {
         if (codec == MediaCodec::Lz4 && !lz4_available()) continue;
-        if (codec == MediaCodec::Zstd && !zstd_available()) continue;
+        if ((codec == MediaCodec::Zstd || codec == MediaCodec::ZstdDelta) && !zstd_available()) continue;
         auto bomb = comp.compress(zeros, reference_profile.encoded, pool, codec);
         if (!bomb) continue;
         std::string small_out(65536, '\0');

@@ -926,7 +926,7 @@ private:
             capabilities.ceiling = goyshell_profile();
             capabilities.supported |= pipelined_regions_capability | fast_small_push_capability;
             if (lz4_available()) capabilities.supported |= lz4_capability;
-            if (zstd_available()) capabilities.supported |= zstd_capability;
+            if (zstd_available()) capabilities.supported |= zstd_capability | zstd_delta_capability;
             SessionController peer(Role::Client, start, launch.timing, launch.request, capabilities);
             FrameSink sink;
             sink.frame = [&](const Header& header, std::string_view body) {

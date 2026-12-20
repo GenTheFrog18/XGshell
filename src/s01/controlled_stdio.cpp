@@ -90,10 +90,10 @@ public:
         if (worker_.joinable()) worker_.join();
     }
     void start(protocol::LaunchRequest launch, protocol::Profile profile,
-               bool allow_lz4, bool allow_zstd, bool allow_pipelined) {
+               bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined) {
         worker_ = std::thread([this, launch = std::move(launch), profile,
-                               allow_lz4, allow_zstd, allow_pipelined] {
-            run(launch, profile, allow_lz4, allow_zstd, allow_pipelined);
+                               allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined] {
+            run(launch, profile, allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined);
         });
     }
     void cancel() {
@@ -107,7 +107,8 @@ public:
 
 private:
     void supervise(SessionSupervisor& supervisor, const protocol::LaunchRequest& launch,
-                   const protocol::Profile& profile, bool allow_lz4, bool allow_zstd, bool allow_pipelined) {
+                   const protocol::Profile& profile, bool allow_lz4, bool allow_zstd,
+                   bool allow_zstd_delta, bool allow_pipelined) {
         const auto canceled = [&] { return canceled_.load(); };
         if (!supervisor.start_xvfb(launch.width, launch.height, 24, nullptr, canceled) ||
             !supervisor.check_readiness(false, canceled) || canceled() ||
@@ -119,7 +120,7 @@ private:
         stage_ = 3;
         if (canceled()) return;
         if (graphics_ && !capture_.start(supervisor.resources(), profile, allow_lz4, allow_zstd,
-                                         allow_pipelined, quota_->descriptor())) {
+                                         allow_zstd_delta, allow_pipelined, quota_->descriptor())) {
             result_.error_stage = 3;
             result_.error_code = 13;
             return;
@@ -172,7 +173,7 @@ private:
     }
 
     void run(const protocol::LaunchRequest& launch, const protocol::Profile& profile,
-             bool allow_lz4, bool allow_zstd, bool allow_pipelined) {
+             bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined) {
         std::unique_ptr<SessionSupervisor> supervisor;
         try {
             if (graphics_) {
@@ -187,7 +188,7 @@ private:
             auto resources = private_resources();
             if (resources) {
                 supervisor = std::make_unique<SessionSupervisor>(std::move(*resources));
-                supervise(*supervisor, launch, profile, allow_lz4, allow_zstd, allow_pipelined);
+                supervise(*supervisor, launch, profile, allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined);
             } else {
                 result_.error_stage = 3;
                 result_.error_code = 5;
@@ -333,7 +334,9 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
         capabilities.supported |= protocol::pipelined_regions_capability |
                                   protocol::fast_small_push_capability;
         if (protocol::lz4_available()) capabilities.supported |= protocol::lz4_capability;
-        if (protocol::zstd_available()) capabilities.supported |= protocol::zstd_capability;
+        if (protocol::zstd_available()) {
+            capabilities.supported |= protocol::zstd_capability | protocol::zstd_delta_capability;
+        }
     }
     SessionController peer(protocol::Role::Server, Clock::now(), timing, std::nullopt, capabilities);
     protocol::ReservationPool pool(remote_media_mib * 1024U * 1024U);
@@ -367,8 +370,9 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
                 const auto& selected = *peer.selection();
                 const bool allow_lz4 = (selected.enabled & protocol::lz4_capability) != 0;
                 const bool allow_zstd = (selected.enabled & protocol::zstd_capability) != 0;
+                const bool allow_zstd_delta = (selected.enabled & protocol::zstd_delta_capability) != 0;
                 const bool allow_pipelined = (selected.enabled & protocol::pipelined_regions_capability) != 0;
-                runtime.start(*peer.launch(), selected.effective, allow_lz4, allow_zstd, allow_pipelined);
+                runtime.start(*peer.launch(), selected.effective, allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined);
             } catch (...) {
                 peer.report_error(3, 12, now);
                 peer.report_exit({RemoteExitKind::Failure, 0, true}, now);
@@ -398,7 +402,7 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
         if (fds[2].revents & POLLIN) runtime.capture().drain_ready_wake();
         if (fds[0].revents) {
             for (int i = 0; i < 16 && input_open && !peer.ended(); ++i) {
-                char bytes[16384];
+                char bytes[65536];
                 const auto count = ::read(STDIN_FILENO, bytes, sizeof(bytes));
                 if (count > 0) peer.receive({bytes, static_cast<std::size_t>(count)}, Clock::now());
                 else {

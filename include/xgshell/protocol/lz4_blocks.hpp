@@ -25,12 +25,15 @@ public:
     [[nodiscard]] std::optional<CompressedBlocks> compress(std::string_view raw,
                                                            std::size_t encoded_limit,
                                                            const ReservationPool& pool,
-                                                           MediaCodec codec);
+                                                           MediaCodec codec,
+                                                           unsigned channels = 3);
     [[nodiscard]] std::optional<CompressedBlocks> compress_auto(std::string_view raw,
                                                                 std::size_t encoded_limit,
                                                                 const ReservationPool& pool,
                                                                 bool allow_lz4,
-                                                                bool allow_zstd);
+                                                                bool allow_zstd,
+                                                                bool allow_zstd_delta = false,
+                                                                unsigned channels = 0);
 
 private:
     struct State;

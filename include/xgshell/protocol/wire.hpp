@@ -11,7 +11,7 @@
 namespace xgshell::protocol {
 
 enum class Role { Client, Server };
-enum class MediaCodec : std::uint8_t { Raw = 0, Lz4 = 1, Zstd = 2 };
+enum class MediaCodec : std::uint8_t { Raw = 0, Lz4 = 1, Zstd = 2, ZstdDelta = 3 };
 
 enum class Opcode : std::uint16_t {
     Hello = 0x0001, Select = 0x0002, HelloAck = 0x0003, Launch = 0x0004,
@@ -41,8 +41,10 @@ constexpr std::uint64_t lz4_capability = 0x40;
 constexpr std::uint64_t pipelined_regions_capability = 0x100;
 constexpr std::uint64_t zstd_capability = 0x200;
 constexpr std::uint64_t fast_small_push_capability = 0x400;
+constexpr std::uint64_t zstd_delta_capability = 0x800;
 constexpr std::uint64_t optional_capabilities =
-    lz4_capability | pipelined_regions_capability | zstd_capability | fast_small_push_capability;
+    lz4_capability | pipelined_regions_capability | zstd_capability |
+    fast_small_push_capability | zstd_delta_capability;
 constexpr std::uint32_t fast_small_push_max_encoded = 65536;
 constexpr std::uint32_t fast_small_push_max_decoded = 524288;
 constexpr std::uint32_t header_size = 16;

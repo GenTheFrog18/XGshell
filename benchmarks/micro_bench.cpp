@@ -246,12 +246,14 @@ void bench_codecs(BenchReport& report) {
     double worst_small_decode_p99 = 0.0;
 
     for (const auto& wl : workloads) {
-        for (MediaCodec codec : {MediaCodec::Lz4, MediaCodec::Zstd}) {
+        const unsigned ch = std::string_view(wl.name).find("rgba32") != std::string_view::npos ? 4U : 3U;
+        for (MediaCodec codec : {MediaCodec::Lz4, MediaCodec::Zstd, MediaCodec::ZstdDelta}) {
             if (codec == MediaCodec::Lz4 && !lz4_available()) continue;
-            if (codec == MediaCodec::Zstd && !zstd_available()) continue;
-            const std::string cname = codec == MediaCodec::Zstd ? "zstd" : "lz4";
+            if ((codec == MediaCodec::Zstd || codec == MediaCodec::ZstdDelta) && !zstd_available()) continue;
+            const std::string cname = codec == MediaCodec::ZstdDelta ? "zstd_delta"
+                : codec == MediaCodec::Zstd ? "zstd" : "lz4";
 
-            auto first = comp.compress(wl.raw, reference_profile.encoded, pool, codec);
+            auto first = comp.compress(wl.raw, reference_profile.encoded, pool, codec, ch);
             if (!first) {
                 ScenarioResult sc;
                 sc.name = std::string("M1_codec_") + wl.name + "_" + cname;
@@ -264,7 +266,7 @@ void bench_codecs(BenchReport& report) {
             }
             std::string decoded(wl.raw.size(), '\0');
             for (int w = 0; w < 5; ++w) {
-                auto enc = comp.compress(wl.raw, reference_profile.encoded, pool, codec);
+                auto enc = comp.compress(wl.raw, reference_profile.encoded, pool, codec, ch);
                 do_not_optimize(enc);
                 const bool ok = decomp.decompress(first->bytes, decoded, codec, reference_profile.encoded);
                 do_not_optimize(ok);
@@ -277,7 +279,7 @@ void bench_codecs(BenchReport& report) {
             bool exact = true;
             for (int i = 0; i < wl.iters; ++i) {
                 const auto t0 = Clock::now();
-                auto enc = comp.compress(wl.raw, reference_profile.encoded, pool, codec);
+                auto enc = comp.compress(wl.raw, reference_profile.encoded, pool, codec, ch);
                 enc_us.record(elapsed_us(t0));
                 if (!enc) { exact = false; break; }
 
@@ -303,7 +305,8 @@ void bench_codecs(BenchReport& report) {
             sc.metrics["ratio"] = static_cast<double>(wl.raw.size()) / static_cast<double>(first->bytes.size());
             sc.metrics["enc_mib_s"] = eq.p50 > 0.0 ? raw_mib / (eq.p50 / 1e6) : 0.0;
             sc.metrics["dec_mib_s"] = dq.p50 > 0.0 ? raw_mib / (dq.p50 / 1e6) : 0.0;
-            sc.detail = "decode p50/p99 in raw_latency (us), encode in co_latency (us)";
+            sc.detail = "enc=" + std::to_string(first->bytes.size()) + "B ratio=" +
+                std::to_string(static_cast<int>(sc.metrics["ratio"])) + "x (dec p50/p99, enc CO p99)";
             report.scenarios.push_back(sc);
         }
     }

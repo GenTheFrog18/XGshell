@@ -104,6 +104,45 @@ int main() {
             tiny_out.resize_and_overwrite(tiny_solid.size(), [](char*, std::size_t n) noexcept { return n; });
             check(decompressor.decompress(tiny_zstd->bytes, tiny_out, MediaCodec::Zstd) && tiny_out == tiny_solid,
                   "small Zstd exact round trip");
+
+            // Smooth RGB24 gradient must compress much smaller with ZstdDelta and round-trip bit-exact.
+            std::string grad(640U * 480U * 3U, '\0');
+            for (unsigned y = 0; y < 480; ++y) {
+                for (unsigned x = 0; x < 640; ++x) {
+                    const auto idx = (static_cast<std::size_t>(y) * 640 + x) * 3;
+                    grad[idx] = static_cast<char>((x * 255) / 640);
+                    grad[idx + 1] = static_cast<char>((y * 255) / 480);
+                    grad[idx + 2] = static_cast<char>((x + y) & 0xff);
+                }
+            }
+            const auto plain_grad = compressor.compress(grad, grad.size(), big_pool, MediaCodec::Zstd);
+            const auto delta_grad = compressor.compress(grad, grad.size(), big_pool, MediaCodec::ZstdDelta, 3);
+            check(plain_grad && delta_grad && delta_grad->bytes.size() < plain_grad->bytes.size(),
+                  "ZstdDelta shrinks smooth gradients below plain Zstd");
+            std::string grad_out(grad.size(), '\0');
+            check(decompressor.decompress(delta_grad->bytes, grad_out, MediaCodec::ZstdDelta) && grad_out == grad,
+                  "ZstdDelta RGB24 exact round trip");
+            const auto auto_grad = compressor.compress_auto(grad, grad.size(), big_pool, true, true, true, 3);
+            check(auto_grad && auto_grad->codec == MediaCodec::ZstdDelta,
+                  "compress_auto selects ZstdDelta on smooth gradients");
+            std::string bad_ch = delta_grad->bytes;
+            bad_ch[0] = 5;
+            check(!decompressor.decompress(bad_ch, grad_out, MediaCodec::ZstdDelta),
+                  "ZstdDelta rejects invalid channel count");
+            std::string rgba_grad(320U * 240U * 4U, '\0');
+            for (unsigned y = 0; y < 240; ++y) {
+                for (unsigned x = 0; x < 320; ++x) {
+                    const auto idx = (static_cast<std::size_t>(y) * 320 + x) * 4;
+                    rgba_grad[idx] = static_cast<char>(x & 0xff);
+                    rgba_grad[idx + 1] = static_cast<char>(y & 0xff);
+                    rgba_grad[idx + 2] = static_cast<char>((x + y) & 0xff);
+                    rgba_grad[idx + 3] = static_cast<char>(0xff);
+                }
+            }
+            const auto delta_rgba = compressor.compress(rgba_grad, rgba_grad.size(), big_pool, MediaCodec::ZstdDelta, 4);
+            std::string rgba_out(rgba_grad.size(), '\0');
+            check(delta_rgba && decompressor.decompress(delta_rgba->bytes, rgba_out, MediaCodec::ZstdDelta) &&
+                  rgba_out == rgba_grad, "ZstdDelta RGBA32 exact round trip");
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
