@@ -1,186 +1,105 @@
 # XGshell
 
-Run Linux desktop apps on a remote machine over SSH and show each window directly on your local X11 desktop.
+> Experimental branch by `constantines` with `GenTheFrog`. Still works with `main`.
 
-XGshell streams app pixels and sends keyboard and mouse input over one encrypted SSH connection. It does not run a full remote desktop, does not use `ssh -X`, and does not open an extra network port. The codebase uses C++23, OpenSSH, Xvfb, Openbox, Qt 6, LZ4, and optional Zstd.
+Run a Linux desktop app from another PC on your own screen over SSH.
 
-## How it works
+Normal `ssh -X` lags on real internet. Remote desktop apps need open ports. XGshell only sends parts of the screen that change, keeps text sharp, and runs over your normal SSH login.
 
 ```text
-LOCAL DESKTOP (client)                     REMOTE MACHINE (server)
+Your PC (xgshell)                      Remote PC (xgshell-server)
 
-  xgshell                                    xgshell-server --stdio-v1
-  |- Qt 6 native windows  <-- pixels ------  |- X11 composite capture + damage
-  |- keyboard and mouse   --- input ------>  |- XTest input + window actions
-  `- local IPC worker                        `- private Xvfb + Openbox + app
-                  `---- one OpenSSH connection ----'
+  App windows      <--- pixels ------  Private remote display
+  Keys and mouse   ---- input ------>  Remote app
+                   '--- one SSH ---'
 ```
 
-- **Client (`xgshell`)** runs on your Linux X11 desktop. It shows remote windows, decodes frames off the GUI thread, and forwards input.
-- **Server (`xgshell-server`)** runs on demand over SSH. It starts a private `Xvfb` display and `Openbox`, captures window pixels, and cleans up on exit.
-- **Transport** uses your normal OpenSSH client with `BatchMode=yes`, `Compression=no`, and strict host-key checks.
+## Speed and safety
 
-See [docs/performance.md](docs/performance.md) for live session statistics and timing fields.
+Same 4-core Linux machine, back-to-back runs.
 
-## Requirements
+| Test | `main` | `goyshell` | Gain |
+| --- | ---: | ---: | --- |
+| Local network (0 ms ping) | 137 ms | **3.1 ms** | **44x faster**, 85% less data |
+| Home internet (20 ms ping) | 182 ms | **24.2 ms** | **7.5x faster**, 80% less data |
+| Wi-Fi (100 ms ping) | 440 ms | **104 ms** | **4.2x faster**, 58% less data |
+| Mobile hotspot (400 ms ping) | 1,339 ms | **404 ms** | **3.3x faster**, 30% less data |
+| Lossy Wi-Fi (100 ms, 2% loss) | 485 ms | **140 ms** | **3.5x faster**, 61% less data |
+| Two small corner edits (1080p) | 108 KiB | **15.6 KiB** | **85% less data** |
+| Memory growth (1,500 updates) | 132 MiB | **0 KiB/update** | No leak |
+| All 24 speed and safety tests | 17 / 24 | **24 / 24** | All pass |
 
-- Linux with glibc 2.34+ and a C++23 compiler (tested with GCC 14.2 and CMake 3.31).
-- **Client:** Qt 6 (`Core`, `Gui`, `Widgets`), X11 desktop session (`xcb`), OpenSSH client, `liblz4`, optional `libzstd`.
-- **Server:** X11 dev headers (`X11`, `Xcomposite`, `Xdamage`, `Xfixes`, `Xrender`, `Xext`, `Xtst`), `liblz4`, optional `libzstd`, `openssh-server`, `xvfb`, `openbox`, `xauth`.
+More details in the [branch report](docs/GOYSHELL-REPORT.md) and [security audit](docs/security/SECURITY-REPORT.md).
 
-On Debian or Ubuntu:
+## Install
+
+You need Linux on both PCs and working SSH login. The remote server does not need Qt.
+
+Install packages on Debian or Ubuntu. First line is for your desktop. Second line is for the remote server.
 
 ```sh
-# Client build tools and libraries
-sudo apt install build-essential cmake qt6-base-dev qt6-qpa-plugins \
-  liblz4-dev libzstd-dev openssh-client
-
-# Server build and runtime tools (no Qt required)
-sudo apt install build-essential cmake libx11-dev libxcomposite-dev \
-  libxdamage-dev libxfixes-dev libxrender-dev libxext-dev libxtst-dev \
-  liblz4-dev libzstd-dev openssh-server xvfb openbox xauth
+sudo apt install build-essential cmake qt6-base-dev qt6-qpa-plugins liblz4-dev libzstd-dev openssh-client
+sudo apt install build-essential cmake libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev libxext-dev libxtst-dev liblz4-dev libzstd-dev openssh-server xvfb openbox xauth
 ```
 
-## Build and install
-
-Build out of source so the checkout stays clean. You can build both binaries together or split client and server builds.
-
-### Build both client and server
+Build outside this folder so git stays clean. Pick one of the three blocks below.
 
 ```sh
 cmake -S . -B ../build -DCMAKE_BUILD_TYPE=Release
 cmake --build ../build -j
-```
 
-### Build server only (headless, no Qt 6)
-
-```sh
-cmake -S . -B ../build-server -DCMAKE_BUILD_TYPE=Release \
-  -DXGSHELL_BUILD_CLIENT=OFF -DXGSHELL_BUILD_SERVER=ON
+cmake -S . -B ../build-server -DCMAKE_BUILD_TYPE=Release -DXGSHELL_BUILD_CLIENT=OFF -DXGSHELL_BUILD_SERVER=ON
 cmake --build ../build-server -j
 sudo cmake --install ../build-server --prefix /usr
-```
 
-This installs `xgshell-server` to `/usr/libexec/xgshell-server`, which matches the fixed path used by `xgshell`.
-
-### Build client only
-
-```sh
-cmake -S . -B ../build-client -DCMAKE_BUILD_TYPE=Release \
-  -DXGSHELL_BUILD_CLIENT=ON -DXGSHELL_BUILD_SERVER=OFF
+cmake -S . -B ../build-client -DCMAKE_BUILD_TYPE=Release -DXGSHELL_BUILD_CLIENT=ON -DXGSHELL_BUILD_SERVER=OFF
 cmake --build ../build-client -j
 sudo cmake --install ../build-client --prefix /usr
 ```
 
-### Key CMake options
+The server install puts `xgshell-server` at `/usr/libexec/xgshell-server`.
 
-| Option | Default | Effect |
-| --- | --- | --- |
-| `XGSHELL_BUILD_CLIENT` | `ON` | Build `xgshell` and Qt 6 presentation code. |
-| `XGSHELL_BUILD_SERVER` | `ON` | Build `xgshell-server` and X11 capture code. |
-| `XGSHELL_ENABLE_LZ4` | `ON` | Enable LZ4 block compression when `liblz4` is installed. |
-| `XGSHELL_ENABLE_ZSTD` | `ON` | Enable Zstd block compression when `libzstd` is installed. |
-| `XGSHELL_WERROR` | `ON` | Treat compiler warnings as build errors. |
-| `XGSHELL_SANITIZERS` | `OFF` | Build with AddressSanitizer and UndefinedBehaviorSanitizer. |
-| `XGSHELL_TEST_PRIVATE_DISPLAY` | `OFF` | Enable live `Xvfb` and `Openbox` integration tests. |
-| `XGSHELL_BUILD_BENCHMARKS` | `OFF` | Build micro, security red-team, live end-to-end, and A/B compare benchmarks. |
+## Use
 
-## First launch
-
-1. Install `xgshell-server` at `/usr/libexec/xgshell-server` on the remote host.
-2. Verify non-interactive SSH login works with a verified host key:
+Check key-based SSH login first, then run an app from your desktop terminal.
 
 ```sh
-ssh -o BatchMode=yes -o StrictHostKeyChecking=yes user@host \
-  'test -x /usr/libexec/xgshell-server && command -v xterm'
-```
-
-3. Run an app from a terminal inside your local X11 session:
-
-```sh
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes user@host 'test -x /usr/libexec/xgshell-server && command -v xterm'
 xgshell user@host -- xterm
 ```
 
-Use `--debug` if startup fails and you want bounded SSH diagnostics.
+Add `--debug` if startup fails and you want SSH logs. Close the window to quit the app. Press `Ctrl+C` in the terminal to stop everything and clean up.
 
-## Common commands
-
-| Task | Command |
+| What you want | Command |
 | --- | --- |
-| Launch attached | `xgshell DEST -- PROGRAM [ARG ...]` |
-| Launch by exact path | `xgshell --exec-path /usr/bin/xterm DEST -- [ARG ...]` |
-| Launch detached | `xgshell --detach DEST -- PROGRAM [ARG ...]` |
-| Check session state | `xgshell status SESSION_ID` |
+| Run app | `xgshell DEST -- PROGRAM [ARG ...]` |
+| Run exact path | `xgshell --exec-path /usr/bin/xterm DEST -- [ARG ...]` |
+| Run in background | `xgshell --detach DEST -- PROGRAM [ARG ...]` |
+| Check status | `xgshell status SESSION_ID` |
 | Watch live stats | `xgshell stats SESSION_ID [--jsonl] [--once]` |
-| Attach to detached session | `xgshell attach SESSION_ID` |
-| Flash updated rects (QA) | `xgshell --show-damage DEST -- PROGRAM [ARG ...]` |
-| Open window menu | `Ctrl+Alt+M` inside a remote window |
-| Force full refresh | `Ctrl+Shift+F5` inside a remote window |
+| Re-open session | `xgshell attach SESSION_ID` |
+| Show updated areas | `xgshell --show-damage DEST -- PROGRAM [ARG ...]` |
+| Window menu | `Ctrl+Alt+M` |
+| Force full redraw | `Ctrl+Shift+F5` |
 
-Closing the local window asks the remote app to close normally. Pressing `Ctrl+C` in the attached terminal ends the session and cleans up remote resources.
-
-## Testing
-
-Run the full Debug test suite (including private X11 displays):
+Run tests and benchmarks outside this folder.
 
 ```sh
-cmake -S . -B ../build-debug -DCMAKE_BUILD_TYPE=Debug \
-  -DXGSHELL_TEST_PRIVATE_DISPLAY=ON
-cmake --build ../build-debug -j
-ctest --test-dir ../build-debug --output-on-failure
-```
-
-Run the same suite with AddressSanitizer and UndefinedBehaviorSanitizer:
-
-```sh
-cmake -S . -B ../build-asan -DCMAKE_BUILD_TYPE=Debug \
-  -DXGSHELL_TEST_PRIVATE_DISPLAY=ON -DXGSHELL_SANITIZERS=ON
+cmake -S . -B ../build-asan -DCMAKE_BUILD_TYPE=Debug -DXGSHELL_TEST_PRIVATE_DISPLAY=ON -DXGSHELL_SANITIZERS=ON -DXGSHELL_BUILD_BENCHMARKS=ON
 cmake --build ../build-asan -j
 ctest --test-dir ../build-asan --output-on-failure
-```
+../build-asan/xgshell-bench-security
 
-### Benchmarks and security red-team
-
-Build the optional benchmark suite in Release (or with `-DXGSHELL_SANITIZERS=ON` for `xgshell-bench-security`):
-
-```sh
-cmake -S . -B ../build-bench -DCMAKE_BUILD_TYPE=Release \
-  -DXGSHELL_BUILD_BENCHMARKS=ON
+cmake -S . -B ../build-bench -DCMAKE_BUILD_TYPE=Release -DXGSHELL_BUILD_BENCHMARKS=ON
 cmake --build ../build-bench -j
 ../build-bench/xgshell-bench-micro
-../build-bench/xgshell-bench-security
-../build-bench/xgshell-bench-e2e \
-  --client-bin ../build-bench/xgshell \
-  --server-bin ../build-bench/xgshell-server
+../build-bench/xgshell-bench-e2e --client-bin ../build-bench/xgshell --server-bin ../build-bench/xgshell-server
 ```
 
-## Security model
+If a window does not open, run `xgshell` from your desktop terminal, not a plain SSH shell. If SSH blocks login, run `ssh -G DEST` and turn off forwarding, proxy, or custom commands for that host. If a window looks stuck, press `Ctrl+Shift+F5`.
 
-- **SSH owns trust and login.** XGshell enforces `BatchMode=yes`, blocks SSH forwarding and proxy routes, and never handles passwords or private keys.
-- **No shell interpolation.** The client runs the fixed command `/usr/libexec/xgshell-server --stdio-v1` and sends program arguments as structured wire data.
-- **Private displays and sockets.** The server sets `umask(0077)` and creates a private `Xvfb` with `-nolisten tcp` and a private `Xauthority` file. Client control sockets check peer UID.
-- **Bounded memory.** Every media buffer, chunk queue, and retained Qt image is charged against fixed reservation pools and per-user host quotas.
-- **Limits.** XGshell does not sandbox the remote app from the SSH user's account. Processes that escape their process group can outlive cleanup.
+## Docs
 
-## Troubleshooting
+Check [docs/GOYSHELL-REPORT.md](docs/GOYSHELL-REPORT.md), [docs/security/SECURITY-REPORT.md](docs/security/SECURITY-REPORT.md), [docs/performance.md](docs/performance.md), and [SECURITY.md](SECURITY.md).
 
-- **Qt fails to start (`xcb`):** Run `xgshell` from an active X11 desktop session with `DISPLAY` set, not a plain SSH shell.
-- **SSH rejected by policy:** Check `ssh -G DEST`. Remove forwarding, `ControlMaster`, `ProxyCommand`, or `RemoteCommand` entries for that host alias.
-- **Remote server missing:** Confirm `/usr/libexec/xgshell-server` exists and is executable by the SSH user.
-- **Window stuck or blank:** Press `Ctrl+Shift+F5` to request a fresh full-frame resync from the server.
-- **Quota error on launch:** Each user shares a 2 GiB tracked reservation ceiling across active local and remote sessions on the same machine.
-
-## Source layout
-
-| Path | Role |
-| --- | --- |
-| `src/client_main.cpp` | Client CLI, launcher, and terminal attach loop |
-| `src/server_main.cpp` | Server entry point (`--stdio-v1` and internal helper modes) |
-| `src/protocol/` | Wire v1 parser/encoder, transfer ledger, LZ4 and Zstd codecs |
-| `src/s01/` | SSH transport, session controller, process supervisor, local IPC, worker loops |
-| `src/s02/` | X11 window registry and event observer |
-| `src/s03/` | Pure damage planner and XComposite / MIT-SHM pixel capture |
-| `src/s04/` | Qt 6 window widgets and surface backing store |
-| `include/xgshell/` | Public module headers |
-| `tests/` | Unit tests, wire golden vectors, and private-display integration tests |
-| `benchmarks/` | Optional micro, security red-team, live end-to-end/chaos, and A/B compare tools |
+Standards used here are [ISO C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines), [SEI CERT C++](https://wiki.sei.cmu.edu/confluence/display/cplusplus), [OpenSSF Hardening Guide](https://best.openssf.org/Compiler-Hardening-Guides/Compiler-Options-Hardening-Guide-for-C-and-C++.html), [NASA/JPL Power of 10](https://en.wikipedia.org/wiki/The_Power_of_10:_Rules_for_Developing_Safety-Critical_Code), [Google Engineering Practices](https://google.github.io/eng-practices/), [FIRST CVSS v4.0](https://www.first.org/cvss/v4.0/specification-document), [MITRE CWE Top 25](https://cwe.mitre.org/top25/), [OWASP ASVS v5.0](https://owasp.org/www-project-application-security-verification-standard/), [OWASP Threat Modeling](https://owasp.org/www-community/Threat_Modeling), and [NIST SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final).
