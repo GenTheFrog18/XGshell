@@ -50,6 +50,33 @@ std::string full_offer(std::uint64_t id, std::uint64_t generation, std::uint32_t
     return payload;
 }
 
+std::string region_offer(std::uint64_t id, std::uint64_t generation, std::uint64_t sequence,
+                         std::uint32_t width, std::uint32_t height, std::uint64_t source = 1) {
+    const auto size = width * height * 4;
+    std::string payload;
+    append(payload, id);
+    append(payload, std::uint8_t{2});
+    append(payload, std::uint8_t{0});
+    append(payload, std::uint16_t{0});
+    append(payload, size);
+    append(payload, size);
+    append(payload, source);
+    append(payload, std::uint64_t{1});
+    append(payload, generation);
+    append(payload, sequence);
+    append(payload, generation + sequence);
+    append(payload, width);
+    append(payload, height);
+    append(payload, std::uint8_t{2});
+    append(payload, std::uint16_t{1});
+    append(payload, std::uint32_t{0});
+    append(payload, std::uint32_t{0});
+    append(payload, width);
+    append(payload, height);
+    append(payload, width * 4);
+    return payload;
+}
+
 Profile small_profile() {
     auto profile = reference_profile;
     profile.credit = profile.chunk = 4;
@@ -64,10 +91,10 @@ struct Peers {
     SessionCodec server;
     SessionCodec client;
 
-    explicit Peers(Profile profile, std::uint64_t capacity = 1024)
+    explicit Peers(Profile profile, std::uint64_t capacity = 1024, std::uint64_t caps = core_capabilities)
         : sender_pool(capacity), receiver_pool(capacity),
-          server(Role::Server, {core_capabilities, core_capabilities, profile}),
-          client(Role::Client, {core_capabilities, core_capabilities, profile}) {
+          server(Role::Server, {core_capabilities, caps, profile}),
+          client(Role::Client, {core_capabilities, caps, profile}) {
         std::string bytes;
         ok(server.send_hello(bytes), "send HELLO");
         ok(client.receive(bytes), "receive HELLO");
@@ -389,6 +416,115 @@ void shared_credit_and_pool() {
     require(first.ready() && !second.ready(), "sibling sessions cannot exceed a shared budget");
 }
 
+void pipelined_same_source_regions() {
+    auto profile = small_profile();
+    profile.slots = 4;
+    profile.offers = 4;
+    profile.transfers = 4;
+    profile.credit = 16;
+    profile.chunk = 4;
+
+    Peers peers(profile, 4096, core_capabilities | pipelined_regions_capability);
+    // Reject pipelined regions while the initial Full is still unsettled.
+    peers.offer(1, 1, 2, 1);
+    {
+        std::string r_bytes(8, '\x33');
+        auto charge = peers.sender_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
+        expect(peers.tx().offer(region_offer(2, 1, 1, 2, 1), std::move(charge), std::move(r_bytes)),
+               WireError::TransferState, "cannot pipeline region before Full settles");
+    }
+    peers.admit(1, 1);
+    {
+        Assembly assembly(8);
+        std::string_view selected;
+        while (assembly.copied < 8) {
+            ok(peers.server.select_chunk(1, selected), "select initial full chunk");
+            ok(peers.client.receive(selected, assembly.callbacks()), "receive initial full chunk");
+            ok(peers.server.chunk_written(), "complete initial full chunk");
+        }
+        peers.from_client({Opcode::CreditReturn, 1, 8});
+        peers.from_server({Opcode::End, 1, 8});
+        ok(peers.tx().release_object(1), "release initial full sender");
+        auto backing = peers.receiver_pool.reserve(8);
+        ok(peers.rx().present(1, backing, [](const MediaOffer&) { return true; }), "present initial full");
+        ok(peers.rx().release_object(1), "release initial full receiver");
+        peers.from_client({Opcode::Settled, 1, 8, MediaReason::None, MediaOutcome::Accepted});
+    }
+
+    // Pipeline two ordered same-source regions concurrently after Full acceptance.
+    const auto offer_region = [&](std::uint64_t id, std::uint64_t seq) {
+        auto desc = region_offer(id, 1, seq, 2, 1);
+        auto charge = peers.sender_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
+        require(static_cast<bool>(charge), "reserve pipelined region");
+        std::string bytes(8, static_cast<char>(0x40 + seq));
+        std::string frame;
+        ok(peers.server.send_offer(desc, std::move(charge), std::move(bytes), frame), "send pipelined region offer");
+        ok(peers.client.receive(frame), "receive pipelined region offer");
+        peers.admit(id, 1);
+    };
+    offer_region(2, 1);
+    offer_region(3, 2);
+    require(peers.tx().progress(2)->admitted && peers.tx().progress(3)->admitted,
+            "both pipelined same-source regions admitted concurrently");
+
+    for (std::uint64_t id : {2U, 3U}) {
+        Assembly assembly(8);
+        std::string_view selected;
+        while (assembly.copied < 8) {
+            ok(peers.server.select_chunk(id, selected), "select pipelined region chunk");
+            ok(peers.client.receive(selected, assembly.callbacks()), "receive pipelined region chunk");
+            ok(peers.server.chunk_written(), "complete pipelined region chunk");
+        }
+        peers.from_client({Opcode::CreditReturn, id, 8});
+        peers.from_server({Opcode::End, id, 8});
+        ok(peers.tx().release_object(id), "release pipelined sender");
+        auto backing = peers.receiver_pool.reserve(8);
+        ok(peers.rx().present(id, backing, [](const MediaOffer&) { return true; }), "present pipelined region");
+        ok(peers.rx().release_object(id), "release pipelined receiver");
+        peers.from_client({Opcode::Settled, id, 8, MediaReason::None, MediaOutcome::Accepted});
+    }
+    require(peers.tx().available() == 16 && peers.rx().available() == 16, "pipelined credit balanced");
+
+    // Canceling an active region blocks further pipelining until settled.
+    offer_region(4, 3);
+    ok(peers.tx().cancel_send(4), "cancel active region");
+    {
+        std::string r_bytes(8, '\x55');
+        auto charge = peers.sender_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
+        expect(peers.tx().offer(region_offer(5, 1, 4, 2, 1), std::move(charge), std::move(r_bytes)),
+               WireError::TransferState, "canceled region blocks further pipelining");
+    }
+
+    // Legacy peer without pipelined_regions_capability rejects concurrent same-source regions.
+    Peers legacy(profile, 4096, core_capabilities);
+    legacy.offer(1, 1, 2, 1);
+    legacy.admit(1, 1);
+    {
+        Assembly assembly(8);
+        std::string_view selected;
+        while (assembly.copied < 8) {
+            ok(legacy.server.select_chunk(1, selected), "select legacy full chunk");
+            ok(legacy.client.receive(selected, assembly.callbacks()), "receive legacy full chunk");
+            ok(legacy.server.chunk_written(), "complete legacy full chunk");
+        }
+        legacy.from_client({Opcode::CreditReturn, 1, 8});
+        legacy.from_server({Opcode::End, 1, 8});
+        ok(legacy.tx().release_object(1), "release legacy full sender");
+        auto backing = legacy.receiver_pool.reserve(8);
+        ok(legacy.rx().present(1, backing, [](const MediaOffer&) { return true; }), "present legacy full");
+        ok(legacy.rx().release_object(1), "release legacy full receiver");
+        legacy.from_client({Opcode::Settled, 1, 8, MediaReason::None, MediaOutcome::Accepted});
+    }
+    {
+        auto charge1 = legacy.sender_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
+        ok(legacy.tx().offer(region_offer(2, 1, 1, 2, 1), std::move(charge1), std::string(8, '\x61')),
+           "first legacy region accepted");
+        auto charge2 = legacy.sender_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
+        expect(legacy.tx().offer(region_offer(3, 1, 2, 2, 1), std::move(charge2), std::string(8, '\x62')),
+               WireError::TransferState, "legacy peer forbids second concurrent same-source region");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -397,6 +533,7 @@ int main() {
         races_and_resource_rejection();
         shared_credit_and_pool();
         fair_sender_rotation();
+        pipelined_same_source_regions();
         Peers largest(reference_profile, 128ULL * 1024 * 1024);
         transfer_full(largest, 1, 1, 3840, 2160, reference_profile.credit);
         std::cout << "Transferred exact 3840x2160 RGBA fixture through the 2 MiB credit window\n";

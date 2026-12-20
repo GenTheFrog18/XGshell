@@ -35,8 +35,8 @@ public:
     SshResult write(std::string_view bytes, Deadline deadline);
     SshResult close_write();
     SshResult stop();
-    // Bounded and stripped of terminal control bytes. Treat text as private
-    // user-facing diagnostics, since SSH or the remote program supplied it.
+    [[nodiscard]] int protocol_fd() const noexcept;
+    [[nodiscard]] int diagnostics_fd() const noexcept;
     std::string take_diagnostics();
 
 private:

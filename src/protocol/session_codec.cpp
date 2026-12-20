@@ -55,7 +55,7 @@ WireError SessionCodec::send_selection(std::string& frame) {
         effective = minimum_profile(effective, *preferred_);
     }
     const auto enabled = core_capabilities |
-                         (capabilities_.supported & server_->supported & lz4_capability);
+                         (capabilities_.supported & server_->supported & optional_capabilities);
     return emit(Opcode::Select, payload_for(Selection{capabilities_, enabled, effective}), frame);
 }
 
@@ -231,30 +231,36 @@ WireError SessionCodec::send_transfer(const MediaControl& message, std::string& 
 
 WireError SessionCodec::select_chunk(std::uint64_t id, std::string_view& frame) {
     if (!transfers_ || local_ != Role::Server) return WireError::MediaNotAdmitted;
+    if (eof_ || reader_.error() != WireError::None) return eof_ ? WireError::InvalidState : reader_.error();
     if (phase_ == SessionPhase::Stopping || !selected_frame_.empty()) return WireError::InvalidState;
+    if (const auto error = allow(Opcode::Chunk, local_); error != WireError::None) return error;
     const auto chunk = transfers_->next_chunk(id);
     if (!chunk) return WireError::MediaNotAdmitted;
-    std::string payload;
-    payload.reserve(chunk_prefix_size + chunk->bytes);
-    append(payload, chunk->transfer);
-    append(payload, chunk->offset);
-    payload.append(transfers_->active_.at(id).encoded, chunk->offset, chunk->bytes);
-    const auto error = emit(Opcode::Chunk, payload, selected_frame_, [&] { return transfers_->begin_chunk(*chunk); });
-    if (error == WireError::None) frame = selected_frame_;
-    return error;
+    if (const auto error = transfers_->begin_chunk(*chunk); error != WireError::None) return error;
+    const std::uint32_t payload_size = chunk_prefix_size + chunk->bytes;
+    selected_frame_.clear();
+    selected_frame_.reserve(header_size + selection_->effective.chunk + chunk_prefix_size);
+    selected_frame_.append("XGSH", 4);
+    append(selected_frame_, std::uint16_t{1});
+    append(selected_frame_, static_cast<std::uint16_t>(Opcode::Chunk));
+    append(selected_frame_, std::uint32_t{0});
+    append(selected_frame_, payload_size);
+    append(selected_frame_, chunk->transfer);
+    append(selected_frame_, chunk->offset);
+    selected_frame_.append(transfers_->active_.at(id).encoded, chunk->offset, chunk->bytes);
+    frame = selected_frame_;
+    return WireError::None;
 }
 
 WireError SessionCodec::chunk_written() {
     if (selected_frame_.empty()) return WireError::InvalidState;
     const auto error = transfers_->complete_chunk();
-    if (error == WireError::None) std::string{}.swap(selected_frame_);
+    if (error == WireError::None) selected_frame_.clear();
     return error;
 }
 
 WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::string& frame,
                              const std::function<WireError()>& commit, bool queued) {
-    // A broken read half does not necessarily close the write half. Allow one
-    // best-effort fatal report while the session is still able to send it.
     if ((eof_ && opcode != Opcode::Error) || (!queued && !selected_frame_.empty())) return WireError::InvalidState;
     if (reader_.error() != WireError::None && opcode != Opcode::Error) return reader_.error();
     if (const auto error = allow(opcode, local_); error != WireError::None) return error;
@@ -265,10 +271,10 @@ WireError SessionCodec::emit(Opcode opcode, std::string_view payload, std::strin
     std::string made;
     if (const auto error = encode_frame(opcode, payload, local_, profile, enabled, made);
         error != WireError::None) return error;
-    if (const auto error = apply(opcode, payload); error != WireError::None) return error;
     if (commit) {
         if (const auto error = commit(); error != WireError::None) return error;
     }
+    if (const auto error = apply(opcode, payload); error != WireError::None) return error;
     if (eof_) phase_ = SessionPhase::Ended;
     frame = std::move(made);
     return WireError::None;

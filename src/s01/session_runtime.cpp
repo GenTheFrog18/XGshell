@@ -1,4 +1,5 @@
 #include "session_runtime.hpp"
+#include "unique_fd.hpp"
 #include "xgshell/s01/session_supervisor.hpp"
 
 #include <array>
@@ -80,16 +81,12 @@ bool write_authority(int fd, std::string* error) {
         'M', 'I', 'T', '-', 'M', 'A', 'G', 'I', 'C', '-', 'C', 'O', 'O', 'K', 'I', 'E', '-', '1',
         0, 16,
     };
-    std::array<unsigned char, sizeof(header) + 16> record{};
+    std::array<std::uint8_t, sizeof(header) + 16> record{};
     std::memcpy(record.data(), header, sizeof(header));
-    std::size_t offset = sizeof(header);
-    while (offset < record.size()) {
-        const auto count = ::getrandom(record.data() + offset, record.size() - offset, 0);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return fail(error, "could not obtain a random Xauthority cookie");
-        offset += static_cast<std::size_t>(count);
+    if (!fill_random(std::span<std::uint8_t>(record).subspan(sizeof(header)))) {
+        return fail(error, "could not obtain a random Xauthority cookie");
     }
-    offset = 0;
+    std::size_t offset = 0;
     while (offset < record.size()) {
         const auto count = ::write(fd, record.data() + offset, record.size() - offset);
         if (count < 0 && errno == EINTR) continue;

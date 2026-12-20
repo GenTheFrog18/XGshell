@@ -67,24 +67,9 @@ bool transfer_exact(int fd, char* input, std::string_view output, std::size_t le
 
 }  // namespace
 
-Fd::~Fd() { reset(); }
-Fd::Fd(Fd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-Fd& Fd::operator=(Fd&& other) noexcept {
-    if (this != &other) {
-        reset();
-        fd_ = std::exchange(other.fd_, -1);
-    }
-    return *this;
-}
-void Fd::reset() {
-    if (fd_ >= 0) ::close(std::exchange(fd_, -1));
-}
-
 std::optional<SessionId> make_id() {
     SessionId result{};
-    ssize_t got;
-    do { got = ::getrandom(result.data(), result.size(), GRND_NONBLOCK); } while (got < 0 && errno == EINTR);
-    if (got != static_cast<ssize_t>(result.size())) return {};
+    if (!fill_random(result)) return {};
     return result;
 }
 std::optional<SessionId> parse_id(std::string_view text) {
@@ -387,6 +372,7 @@ bool receive_launch(int fd, LaunchOptions& options, Deadline until) {
     if (!transfer_exact(fd, payload.data(), {}, size, until)) return false;
     Reader reader(payload);
     const auto id = reader.take(16);
+    if (id.size() != options.id.size()) return false;
     std::memcpy(options.id.data(), id.data(), options.id.size());
     const auto flags = reader.u8(), wait = reader.u8();
     const auto first = reader.u32();

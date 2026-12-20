@@ -29,6 +29,7 @@ public:
     bool poll(std::string* error = nullptr);
     bool has_pending_updates() const;
     void on_extension_event(std::function<void(const XEvent&)> handler) { extension_event_ = std::move(handler); }
+    void on_cursor_event(std::function<void(const XEvent&)> handler) { cursor_event_ = std::move(handler); }
 
     bool request_close(LifetimeId lifetime_id);
     bool request_focus(LifetimeId lifetime_id);
@@ -64,6 +65,7 @@ private:
     bool connection_lost_ = false;
     std::string failure_;
     std::function<void(const XEvent&)> extension_event_;
+    std::function<void(const XEvent&)> cursor_event_;
 
     unsigned long atom_net_client_list_ = 0;
     unsigned long atom_net_wm_name_ = 0;

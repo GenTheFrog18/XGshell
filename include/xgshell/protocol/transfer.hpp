@@ -2,6 +2,7 @@
 
 #include "xgshell/protocol/wire.hpp"
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -54,6 +55,7 @@ struct MediaOffer {
     std::uint32_t decoded = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    MediaCodec codec = MediaCodec::Raw;
     bool compressed = false;
 };
 
@@ -150,7 +152,8 @@ private:
     ReservationPool pool_;
     Reservation staging_;
     std::map<std::uint64_t, Transfer> active_;
-    std::vector<Summary> recent_;
+    std::deque<Summary> recent_;
+    std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> accepted_full_;
     std::uint64_t newest_ = 0;
     std::uint64_t committed_ = 0;
     std::uint64_t returned_ = 0;

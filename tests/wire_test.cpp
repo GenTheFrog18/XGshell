@@ -262,6 +262,23 @@ void verify_negotiation_limits(const Vectors& fixtures) {
     require(client.selection()->enabled == (core_capabilities | lz4_capability) &&
             same_profile(client.selection()->effective, preferred), "optional codec or profile mismatch");
 
+    Hello with_goyshell;
+    with_goyshell.supported |= optional_capabilities;
+    SessionCodec g_srv(Role::Server, with_goyshell), g_cli(Role::Client, with_goyshell);
+    expect(g_srv.send_hello(frame), WireError::None, "goyshell hello");
+    expect(g_cli.receive(frame), WireError::None, "receive goyshell hello");
+    expect(g_cli.send_selection(frame), WireError::None, "goyshell selection");
+    expect(g_srv.receive(frame), WireError::None, "receive goyshell selection");
+    expect(g_srv.send_ack(frame), WireError::None, "goyshell ack");
+    expect(g_cli.receive(frame), WireError::None, "receive goyshell ack");
+    require(g_cli.selection()->enabled == (core_capabilities | optional_capabilities),
+            "negotiated zstd and pipelined regions capabilities");
+
+    const auto parsed_offer = parse_offer(fixtures.at("region_offer").payload(), reference_profile, core_capabilities);
+    require(parsed_offer && parsed_offer->kind == 2 && !parsed_offer->regions.empty(), "typed parse_offer");
+    const auto parsed_meta = parse_window_meta(fixtures.at("window_create").payload(), reference_profile);
+    require(parsed_meta && parsed_meta->id == 1, "typed parse_window_meta");
+
     LaunchRequest max{1, false, false, false, 1920, 1080, "xterm", {}};
     max.arguments.resize(256);
     for (unsigned i = 0; i < 8; ++i) max.arguments[i].assign(16384, 'a');

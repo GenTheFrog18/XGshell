@@ -1,5 +1,6 @@
 #pragma once
 
+#include "s01/unique_fd.hpp"
 #include "xgshell/s01/session_controller.hpp"
 
 #include <array>
@@ -31,20 +32,7 @@ bool trusted_peer(int fd, uid_t owner);
 std::string encode(const Message& message);
 bool valid_message(const Message& message, bool from_worker);
 
-class Fd {
-public:
-    explicit Fd(int fd = -1) : fd_(fd) {}
-    ~Fd();
-    Fd(Fd&& other) noexcept;
-    Fd& operator=(Fd&& other) noexcept;
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    int get() const { return fd_; }
-    explicit operator bool() const { return fd_ >= 0; }
-    void reset();
-private:
-    int fd_;
-};
+using Fd = xgshell::s01::UniqueFd;
 
 class Connection {
 public:

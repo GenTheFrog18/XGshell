@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <iterator>
 #include <poll.h>
 #include <memory>
@@ -17,17 +18,23 @@
 namespace xgshell::s02 {
 namespace {
 
-// The observer runs on one Xlib-owning thread. Restore the previous callback
-// after each checked operation because the Xlib protocol handler is global.
+template <typename T>
+T read_prop(const unsigned char* data, unsigned long index = 0) noexcept {
+    T value{};
+    std::memcpy(&value, data + index * sizeof(T), sizeof(T));
+    return value;
+}
+
 class X11Errors {
 public:
     explicit X11Errors(Display* display, Xid target = 0)
-        : display_(display), target_(target), previous_(XSetErrorHandler(handle)) {
+        : display_(display), target_(target), previous_active_(active_),
+          previous_(XSetErrorHandler(handle)) {
         active_ = this;
     }
     ~X11Errors() {
         XSetErrorHandler(previous_);
-        active_ = nullptr;
+        active_ = previous_active_;
     }
 
     bool disappeared() const { return disappeared_; }
@@ -42,15 +49,16 @@ public:
 
 private:
     static int handle(Display* display, XErrorEvent* error) {
-        auto& scope = *active_;
-        if (display != scope.display_) {
-            return scope.previous_ ? scope.previous_(display, error) : 0;
+        auto* scope = active_;
+        if (!scope) return 0;
+        if (display != scope->display_) {
+            return scope->previous_ ? scope->previous_(display, error) : 0;
         }
-        if (scope.target_ != 0 && error->resourceid == scope.target_ &&
+        if (scope->target_ != 0 && error->resourceid == scope->target_ &&
             (error->error_code == BadWindow || error->error_code == BadDrawable)) {
-            scope.disappeared_ = true;
-        } else if (scope.error_.error_code == 0) {
-            scope.error_ = *error;
+            scope->disappeared_ = true;
+        } else if (scope->error_.error_code == 0) {
+            scope->error_ = *error;
         }
         return 0;
     }
@@ -58,6 +66,7 @@ private:
     static X11Errors* active_;
     Display* display_;
     Xid target_;
+    X11Errors* previous_active_;
     XErrorHandler previous_;
     XErrorEvent error_{};
     bool disappeared_ = false;
@@ -68,25 +77,24 @@ X11Errors* X11Errors::active_ = nullptr;
 class X11IoErrors {
 public:
     explicit X11IoErrors(Display* display)
-        : display_(display), previous_(XSetIOErrorHandler(handle)) {
+        : display_(display), previous_active_(active_), previous_(XSetIOErrorHandler(handle)) {
         active_ = this;
     }
     ~X11IoErrors() {
         XSetIOErrorHandler(previous_);
-        active_ = nullptr;
+        active_ = previous_active_;
     }
 
 private:
     static int handle(Display* display) {
-        auto& scope = *active_;
-        if (display != scope.display_ && scope.previous_) return scope.previous_(display);
-        // The per-display exit callback records the loss and lets the
-        // supervisor clean up. Xlib's default I/O callback can exit first.
+        auto* scope = active_;
+        if (scope && display != scope->display_ && scope->previous_) return scope->previous_(display);
         return 0;
     }
 
     static X11IoErrors* active_;
     Display* display_;
+    X11IoErrors* previous_active_;
     XIOErrorHandler previous_;
 };
 
@@ -166,31 +174,31 @@ X11WindowObserver::~X11WindowObserver() {
 }
 
 void X11WindowObserver::intern_atoms() {
-    auto atom = [this](const char* name) {
-        return XInternAtom(display_, name, False);
+    static constexpr const char* names[] = {
+        "_NET_CLIENT_LIST", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_WINDOW_TYPE",
+        "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_UTILITY",
+        "_NET_WM_WINDOW_TYPE_TOOLBAR", "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+        "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", "_NET_WM_WINDOW_TYPE_TOOLTIP",
+        "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_DOCK", "_NET_WM_WINDOW_TYPE_DESKTOP",
+        "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_STATE", "_NET_WM_STATE_MODAL",
+        "WM_STATE", "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_ACTIVE_WINDOW",
     };
-    atom_net_client_list_ = atom("_NET_CLIENT_LIST");
-    atom_net_wm_name_ = atom("_NET_WM_NAME");
-    atom_utf8_string_ = atom("UTF8_STRING");
-    atom_net_wm_window_type_ = atom("_NET_WM_WINDOW_TYPE");
-    atom_net_wm_window_type_normal_ = atom("_NET_WM_WINDOW_TYPE_NORMAL");
-    atom_net_wm_window_type_dialog_ = atom("_NET_WM_WINDOW_TYPE_DIALOG");
-    atom_net_wm_window_type_utility_ = atom("_NET_WM_WINDOW_TYPE_UTILITY");
-    atom_net_wm_window_type_toolbar_ = atom("_NET_WM_WINDOW_TYPE_TOOLBAR");
-    atom_net_wm_window_type_menu_ = atom("_NET_WM_WINDOW_TYPE_MENU");
-    atom_net_wm_window_type_popup_menu_ = atom("_NET_WM_WINDOW_TYPE_POPUP_MENU");
-    atom_net_wm_window_type_dropdown_menu_ = atom("_NET_WM_WINDOW_TYPE_DROPDOWN_MENU");
-    atom_net_wm_window_type_tooltip_ = atom("_NET_WM_WINDOW_TYPE_TOOLTIP");
-    atom_net_wm_window_type_splash_ = atom("_NET_WM_WINDOW_TYPE_SPLASH");
-    atom_net_wm_window_type_dock_ = atom("_NET_WM_WINDOW_TYPE_DOCK");
-    atom_net_wm_window_type_desktop_ = atom("_NET_WM_WINDOW_TYPE_DESKTOP");
-    atom_net_wm_window_type_notification_ = atom("_NET_WM_WINDOW_TYPE_NOTIFICATION");
-    atom_net_wm_state_ = atom("_NET_WM_STATE");
-    atom_net_wm_state_modal_ = atom("_NET_WM_STATE_MODAL");
-    atom_wm_state_ = atom("WM_STATE");
-    atom_wm_protocols_ = atom("WM_PROTOCOLS");
-    atom_wm_delete_window_ = atom("WM_DELETE_WINDOW");
-    atom_net_active_window_ = atom("_NET_ACTIVE_WINDOW");
+    constexpr auto count = static_cast<int>(std::size(names));
+    Atom atoms[count]{};
+    // Batch all 22 atoms in a single X11 round-trip.
+    XInternAtoms(display_, const_cast<char**>(names), count, False, atoms);
+    unsigned long* const targets[] = {
+        &atom_net_client_list_, &atom_net_wm_name_, &atom_utf8_string_, &atom_net_wm_window_type_,
+        &atom_net_wm_window_type_normal_, &atom_net_wm_window_type_dialog_,
+        &atom_net_wm_window_type_utility_, &atom_net_wm_window_type_toolbar_,
+        &atom_net_wm_window_type_menu_, &atom_net_wm_window_type_popup_menu_,
+        &atom_net_wm_window_type_dropdown_menu_, &atom_net_wm_window_type_tooltip_,
+        &atom_net_wm_window_type_splash_, &atom_net_wm_window_type_dock_,
+        &atom_net_wm_window_type_desktop_, &atom_net_wm_window_type_notification_,
+        &atom_net_wm_state_, &atom_net_wm_state_modal_, &atom_wm_state_,
+        &atom_wm_protocols_, &atom_wm_delete_window_, &atom_net_active_window_,
+    };
+    for (int i = 0; i < count; ++i) *targets[i] = atoms[i];
 }
 
 namespace {
@@ -255,7 +263,7 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
         Atom type = None;
         for_property(display_, window, atom_net_wm_window_type_, XA_ATOM,
                      [&type](const unsigned char* data, int format, unsigned long count, unsigned long) {
-                         if (format == 32 && count != 0) type = *reinterpret_cast<const Atom*>(data);
+                         if (format == 32 && count != 0) type = read_prop<Atom>(data);
                      }, 1);
         if (type != None) {
             observation.window_type = type;
@@ -277,7 +285,7 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
                      [&observation](const unsigned char* data, int format,
                                     unsigned long count, unsigned long) {
                          if (format != 32 || count < 1) return;
-                         const auto state = reinterpret_cast<const unsigned long*>(data)[0];
+                         const auto state = read_prop<unsigned long>(data);
                          if (state == 0) observation.wm_state = WmState::Withdrawn;
                          else if (state == 1) observation.wm_state = WmState::Normal;
                          else if (state == 3) observation.wm_state = WmState::Iconic;
@@ -295,7 +303,7 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
         for_property(display_, window, XA_WM_TRANSIENT_FOR, XA_WINDOW,
                      [&observation, xid](const unsigned char* data, int format, unsigned long count, unsigned long) {
                          if (format == 32 && count == 1) {
-                             const auto owner = *reinterpret_cast<const Window*>(data);
+                             const auto owner = read_prop<Window>(data);
                              if (owner != xid) observation.transient_for = owner;
                          }
                      }, 1);
@@ -304,9 +312,8 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
                      [this, &observation](const unsigned char* data, int format,
                                           unsigned long count, unsigned long) {
                          if (format != 32) return;
-                         const auto* atoms = reinterpret_cast<const Atom*>(data);
                          for (unsigned long i = 0; i < count; ++i) {
-                             if (atoms[i] == atom_net_wm_state_modal_) observation.modal = true;
+                             if (read_prop<Atom>(data, i) == atom_net_wm_state_modal_) observation.modal = true;
                          }
                      });
 
@@ -337,9 +344,12 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
                      [this, &observation](const unsigned char* data, int format,
                                          unsigned long count, unsigned long) {
                          if (format != 32) return;
-                         const auto* atoms = reinterpret_cast<const Atom*>(data);
-                         observation.supports_delete =
-                             std::find(atoms, atoms + count, atom_wm_delete_window_) != atoms + count;
+                         for (unsigned long i = 0; i < count; ++i) {
+                             if (read_prop<Atom>(data, i) == atom_wm_delete_window_) {
+                                 observation.supports_delete = true;
+                                 break;
+                             }
+                         }
                      });
         int x = 0;
         int y = 0;
@@ -366,8 +376,7 @@ bool X11WindowObserver::refresh_client_list() {
                                        unsigned long count, unsigned long after) {
                      truncated = after != 0;
                      if (format == 32) {
-                         const auto* windows = reinterpret_cast<const Window*>(data);
-                         current.insert(windows, windows + count);
+                         for (unsigned long i = 0; i < count; ++i) current.insert(read_prop<Window>(data, i));
                      }
                  }, static_cast<long>(pending_window_limit), &malformed);
     failure_ = errors.failure("read X11 client list");
@@ -402,7 +411,10 @@ bool X11WindowObserver::discover_root_children() {
 }
 
 void X11WindowObserver::process_event(const XEvent& event) {
-    if (event.type >= LASTEvent && extension_event_) extension_event_(event);
+    if (event.type >= LASTEvent) {
+        if (extension_event_) extension_event_(event);
+        if (cursor_event_) cursor_event_(event);
+    }
     if (event.type == DestroyNotify) {
         if (event.xdestroywindow.send_event) return;
         const auto xid = static_cast<Xid>(event.xdestroywindow.window);
@@ -513,8 +525,11 @@ bool X11WindowObserver::poll(std::string* error) {
 }
 
 std::optional<WindowRecord> X11WindowObserver::request_target(LifetimeId lifetime_id) {
-    if (!poll() || has_pending_updates()) return {};
-    return registry_.find_lifetime(lifetime_id);
+    for (int pass = 0; pass < 4; ++pass) {
+        if (!poll()) return {};
+        if (!has_pending_updates()) return registry_.find_lifetime(lifetime_id);
+    }
+    return {};
 }
 
 bool X11WindowObserver::has_pending_updates() const {

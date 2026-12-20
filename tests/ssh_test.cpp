@@ -84,6 +84,8 @@ void verify_policy() {
     test_config(trust + "ProxyJump example.invalid\n", SshStatus::Route);
     test_config(trust + "ProxyCommand /bin/false\n", SshStatus::Route);
     test_config(trust + "RemoteCommand echo conflicting\n", SshStatus::Configuration);
+    test_config(trust + "LocalCommand echo local\n", SshStatus::Configuration);
+    test_config(trust + "ProxyUseFdpass yes\n", SshStatus::Configuration);
     test_config(trust + "Match exec \"/bin/sleep 1\"\n", SshStatus::Timeout, 100ms);
 }
 

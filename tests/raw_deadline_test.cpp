@@ -1,3 +1,4 @@
+#include "s01/recovery_episode.hpp"
 #include "s01/transfer_deadline.hpp"
 
 #include "protocol/bytes.hpp"
@@ -102,11 +103,31 @@ void writer() {
           "heartbeat survives media backpressure");
 }
 
+void recovery_episode() {
+    Deadline t0{};
+    RecoveryEpisode ep({10s, 200ms, 1000ms, 3});
+    check(!ep.active() && ep.ready(t0) && !ep.exhausted(t0), "fresh recovery episode");
+    ep.trigger(t0);
+    check(ep.active() && ep.ready(t0) && !ep.exhausted(t0), "triggered episode ready immediately");
+    check(ep.record_failure(t0 + 100ms), "first failure allows retry");
+    check(!ep.ready(t0 + 250ms) && ep.ready(t0 + 300ms), "200ms exponential backoff");
+    check(ep.record_failure(t0 + 300ms), "second failure allows retry");
+    check(!ep.ready(t0 + 650ms) && ep.ready(t0 + 700ms), "400ms exponential backoff");
+    check(ep.record_failure(t0 + 700ms), "third failure allows final retry");
+    check(!ep.ready(t0 + 1400ms) && ep.ready(t0 + 1500ms), "800ms exponential backoff");
+    check(!ep.record_failure(t0 + 1500ms) && ep.exhausted(t0 + 1500ms), "fourth failure exhausts episode");
+    ep.reset();
+    check(!ep.active() && ep.failures() == 0 && ep.ready(t0 + 20s), "reset clears episode state");
+    ep.trigger(t0);
+    check(ep.exhausted(t0 + 10s), "overall episode deadline bounds recovery");
+}
+
 }  // namespace
 
 int main() {
     try {
         watchdog();
+        recovery_episode();
         writer();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

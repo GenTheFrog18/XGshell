@@ -24,6 +24,8 @@ public:
     virtual WorkerState advance(Deadline now) = 0;
     virtual SessionStats statistics() = 0;
     virtual void stop(unsigned reason, Deadline now) = 0;
+    virtual int wake_fd() const { return -1; }
+    virtual void drain_wake() {}
 };
 
 int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend& backend);

@@ -1,6 +1,7 @@
 #include "xgshell/s01/ssh_transport.hpp"
 
 #include "child_process.hpp"
+#include "unique_fd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,38 +27,7 @@ constexpr auto fixed_command = "/usr/libexec/xgshell-server --stdio-v1";
 constexpr std::size_t max_config = 128 * 1024;
 constexpr std::size_t max_diagnostics = 4096;
 
-class Fd {
-public:
-    Fd() = default;
-    explicit Fd(int fd) : fd_(fd) {}
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    ~Fd() { reset(); }
-    int get() const { return fd_; }
-    void reset(int fd = -1) {
-        if (fd_ >= 0) ::close(fd_);
-        fd_ = fd;
-    }
-
-private:
-    int fd_ = -1;
-};
-
-bool set_nonblocking(int fd) {
-    const int flags = ::fcntl(fd, F_GETFL);
-    return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
-// Keep launch sources above stderr even if the launcher inherited a closed
-// standard descriptor. The child maps fd 0, 1 and 2 before closing the rest.
-bool adopt(Fd& owner, int fd) {
-    owner.reset(fd);
-    if (fd > STDERR_FILENO) return true;
-    const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-    if (moved < 0) return false;
-    owner.reset(moved);
-    return true;
-}
+using Fd = UniqueFd;
 
 bool alnum(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
@@ -92,6 +62,7 @@ std::vector<std::string> ssh_args(const std::string& dest, const std::string& co
         args.push_back(config);
     }
     for (const char* policy : {
+            "BatchMode=yes", "Compression=no",
             "ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ClearAllForwardings=yes",
             "ForwardAgent=no", "ForwardX11=no", "ForwardX11Trusted=no", "Tunnel=no", "PermitLocalCommand=no",
             "EscapeChar=none", "EnableEscapeCommandline=no", "SessionType=default", "StdinNull=no",
@@ -126,7 +97,7 @@ bool known_hosts_file(std::string path) {
 }
 
 SshResult verify_config(std::string_view dump) {
-    std::map<std::string, std::string> fields;
+    std::multimap<std::string, std::string> fields;
     std::istringstream lines{std::string(dump)};
     for (std::string line; std::getline(lines, line);) {
         const auto pos = line.find(' ');
@@ -136,31 +107,50 @@ SshResult verify_config(std::string_view dump) {
         const auto it = fields.find(key);
         return it == fields.end() ? std::string_view{} : it->second;
     };
-    const auto absent = [&](const char* key) { return value(key).empty() || value(key) == "none"; };
-    for (const char* key : {"requesttty", "controlmaster", "controlpersist", "forwardagent", "forwardx11",
-                            "forwardx11trusted", "tunnel", "permitlocalcommand", "enableescapecommandline",
-                            "stdinnull", "forkafterauthentication", "nohostauthenticationforlocalhost"}) {
+    const auto all_absent = [&](const char* key) {
+        const auto [begin, end] = fields.equal_range(key);
+        for (auto it = begin; it != end; ++it) {
+            if (!it->second.empty() && it->second != "none") return false;
+        }
+        return true;
+    };
+    const auto all_off_or_absent = [&](const char* key) {
+        const auto [begin, end] = fields.equal_range(key);
+        for (auto it = begin; it != end; ++it) {
+            if (!it->second.empty() && it->second != "none" && !is_off(it->second)) return false;
+        }
+        return true;
+    };
+    for (const char* key : {"requesttty", "compression", "controlmaster", "controlpersist",
+                            "forwardagent", "forwardx11", "forwardx11trusted", "tunnel",
+                            "permitlocalcommand", "enableescapecommandline", "stdinnull",
+                            "forkafterauthentication", "nohostauthenticationforlocalhost"}) {
         if (!is_off(value(key))) return {SshStatus::Configuration, "required OpenSSH restriction missing"};
     }
-    if (!is_on(value("clearallforwardings")) || value("sessiontype") != "default" ||
-        value("escapechar") != "none" || !absent("controlpath") || !absent("remotecommand") ||
-        !absent("localforward") || !absent("remoteforward") || !absent("dynamicforward") ||
+    if (!is_on(value("batchmode")) || !is_on(value("clearallforwardings")) ||
+        value("sessiontype") != "default" || value("escapechar") != "none" ||
+        !all_absent("controlpath") || !all_absent("remotecommand") || !all_absent("localcommand") ||
+        !all_absent("localforward") || !all_absent("remoteforward") || !all_absent("dynamicforward") ||
+        !all_off_or_absent("proxyusefdpass") ||
         value("serveraliveinterval") != "15" || value("serveralivecountmax") != "3") {
         return {SshStatus::Configuration, "incompatible effective OpenSSH settings"};
     }
-    if (!absent("proxycommand") || !absent("proxyjump")) {
+    if (!all_absent("proxycommand") || !all_absent("proxyjump")) {
         return {SshStatus::Route, "configured SSH proxy route requires separate verification"};
     }
     if (!is_on(value("stricthostkeychecking")) || !is_off(value("verifyhostkeydns")) ||
-        !absent("knownhostscommand") ||
-        (!absent("gssapikeyexchange") && !is_off(value("gssapikeyexchange"))) ||
-        (!absent("gssapidelegatecredentials") && !is_off(value("gssapidelegatecredentials")))) {
+        !all_absent("knownhostscommand") ||
+        !all_off_or_absent("gssapikeyexchange") ||
+        !all_off_or_absent("gssapidelegatecredentials")) {
         return {SshStatus::Trust, "SSH trust or credential delegation setting requires review"};
     }
     for (const char* key : {"userknownhostsfile", "globalknownhostsfile"}) {
-        std::istringstream paths{std::string(value(key))};
-        for (std::string path; paths >> path;) {
-            if (known_hosts_file(std::move(path))) return {};
+        const auto [begin, end] = fields.equal_range(key);
+        for (auto it = begin; it != end; ++it) {
+            std::istringstream paths{it->second};
+            for (std::string path; paths >> path;) {
+                if (known_hosts_file(std::move(path))) return {};
+            }
         }
     }
     return {SshStatus::Trust, "configure a readable known-hosts file with a verified key or CA"};
@@ -177,38 +167,45 @@ struct SshChannel::State {
 
     State() { child.kind = ProcessKind::Ssh; child.label = "OpenSSH"; }
 
-    SshResult start(const std::vector<std::string>& argv, bool inspect) {
+    SshResult start(const std::vector<std::string>& argv) {
         int sockets[2];
         if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0) {
             return {SshStatus::Io, "create SSH protocol socket pair"};
         }
         Fd child_io;
-        const bool local_ok = adopt(protocol, sockets[0]);
-        const bool child_ok = adopt(child_io, sockets[1]);
+        const bool local_ok = adopt_above_stderr(protocol, sockets[0]);
+        const bool child_ok = adopt_above_stderr(child_io, sockets[1]);
         int pipes[2];
         if (!local_ok || !child_ok || ::pipe2(pipes, O_CLOEXEC) < 0) {
             return {SshStatus::Io, "create SSH diagnostics pipe"};
         }
         Fd child_err;
-        const bool err_read_ok = adopt(diagnostics, pipes[0]);
-        const bool err_write_ok = adopt(child_err, pipes[1]);
+        const bool err_read_ok = adopt_above_stderr(diagnostics, pipes[0]);
+        const bool err_write_ok = adopt_above_stderr(child_err, pipes[1]);
         if (!err_read_ok || !err_write_ok || !set_nonblocking(protocol.get()) ||
             !set_nonblocking(diagnostics.get())) return {SshStatus::Io, "configure SSH descriptors"};
-        const ChildStreams streams{child_io.get(), child_io.get(), child_err.get(), !inspect};
-        // OpenSSH can use the foreground controlling terminal. An unattended
-        // invocation fails instead of starting a desktop credential helper.
+        const ChildStreams streams{child_io.get(), child_io.get(), child_err.get(), false};
         if (!spawn_child(child, argv, {{"SSH_ASKPASS_REQUIRE", "never"}},
                          -1, -1, nullptr, &streams)) return {SshStatus::Spawn, "start installed OpenSSH"};
         return {};
     }
 
     void drain_diagnostics() {
-        char bytes[4096];
-        const auto n = ::read(diagnostics.get(), bytes, sizeof(bytes));
-        if (n == 0) diagnostics.reset();
-        for (ssize_t i = 0; i < n && sanitized.size() < max_diagnostics; ++i) {
-            const auto byte = static_cast<unsigned char>(bytes[i]);
-            sanitized.push_back(byte >= 0x20 && byte <= 0x7e ? bytes[i] : ' ');
+        while (diagnostics.get() >= 0) {
+            char bytes[4096];
+            const auto n = ::read(diagnostics.get(), bytes, sizeof(bytes));
+            if (n == 0) {
+                diagnostics.reset();
+                return;
+            }
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return;
+            }
+            for (ssize_t i = 0; i < n && sanitized.size() < max_diagnostics; ++i) {
+                const auto byte = static_cast<unsigned char>(bytes[i]);
+                sanitized.push_back(byte >= 0x20 && byte <= 0x7e ? bytes[i] : ' ');
+            }
         }
     }
 
@@ -251,7 +248,7 @@ std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadl
     }
     {
         auto inspection = std::unique_ptr<SshChannel>(new SshChannel(std::make_unique<State>()));
-        result = inspection->state_->start(ssh_args(*dest, config, true), true);
+        result = inspection->state_->start(ssh_args(*dest, config, true));
         if (result.status != SshStatus::Ok) return {};
         inspection->close_write();
         std::string dump, block;
@@ -298,7 +295,7 @@ std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadl
         return {};
     }
     auto channel = std::unique_ptr<SshChannel>(new SshChannel(std::make_unique<State>()));
-    result = channel->state_->start(ssh_args(*dest, config, false), false);
+    result = channel->state_->start(ssh_args(*dest, config, false));
     return result.status == SshStatus::Ok ? std::move(channel) : nullptr;
 }
 
@@ -380,6 +377,8 @@ SshResult SshChannel::stop() {
     return {};
 }
 
+int SshChannel::protocol_fd() const noexcept { return state_->protocol.get(); }
+int SshChannel::diagnostics_fd() const noexcept { return state_->diagnostics.get(); }
 std::string SshChannel::take_diagnostics() { return std::exchange(state_->sanitized, {}); }
 
 }  // namespace xgshell::s01

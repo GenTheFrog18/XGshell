@@ -4,6 +4,8 @@
 #include "xgshell/s02/x11_window_observer.hpp"
 
 #include <map>
+#include <memory>
+#include <optional>
 #include <vector>
 
 namespace xgshell::s03 {
@@ -20,6 +22,7 @@ struct CaptureLimits {
     std::uint64_t area = 8294400;
     std::uint64_t image_bytes = 32 * 1024 * 1024;
     std::size_t sources = 32;
+    unsigned max_regions = 64;
 };
 
 struct CaptureCapabilities {
@@ -38,11 +41,15 @@ public:
     unsigned width() const { return width_; }
     unsigned height() const { return height_; }
     unsigned stride() const { return stride_; }
-    const std::optional<s02::Rect>& region() const { return region_; }
+    std::optional<s02::Rect> region() const {
+        return regions_.size() == 1 ? std::optional<s02::Rect>(regions_.front()) : std::nullopt;
+    }
+    const std::vector<s02::Rect>& regions() const { return regions_; }
     PixelFormat format() const { return format_; }
     ReadMethod method() const { return method_; }
     bool fell_back() const { return fallback_; }
     const std::vector<std::uint8_t>& pixels() const { return pixels_; }
+
 private:
     friend class FullCapture;
     protocol::Reservation reservation_;
@@ -53,7 +60,7 @@ private:
     PixelFormat format_ = PixelFormat::Rgb24;
     ReadMethod method_ = ReadMethod::GetImage;
     bool fallback_ = false;
-    std::optional<s02::Rect> region_;
+    std::vector<s02::Rect> regions_;
 };
 
 struct CaptureResult {
@@ -61,8 +68,6 @@ struct CaptureResult {
     std::shared_ptr<const FullImage> image;
 };
 
-// All methods run on the observer's Xlib owner. Destroy this owner before its
-// observer. Published images can outlive both and carry their own byte charge.
 class FullCapture {
 public:
     static std::unique_ptr<FullCapture> open(s02::X11WindowObserver& observer,
@@ -72,6 +77,7 @@ public:
     FullCapture& operator=(const FullCapture&) = delete;
 
     const CaptureCapabilities& capabilities() const { return capabilities_; }
+    int fixes_event_base() const { return fixes_event_; }
     CaptureStatus track(s02::LifetimeId id, std::uint64_t epoch);
     CaptureStatus track_damage(s02::LifetimeId id, std::uint64_t epoch);
     void forget(s02::LifetimeId id);
@@ -80,6 +86,7 @@ public:
     CaptureResult capture_changes(s02::LifetimeId id, std::uint64_t epoch);
 
 private:
+    struct ShmCache;
     FullCapture(s02::X11WindowObserver& observer, protocol::ReservationPool pool, CaptureLimits limits);
     CaptureStatus current(s02::LifetimeId id, std::uint64_t epoch, s02::WindowRecord& record);
     CaptureStatus redirect(const s02::WindowRecord& record);
@@ -95,8 +102,10 @@ private:
     protocol::ReservationPool pool_;
     CaptureLimits limits_;
     CaptureCapabilities capabilities_;
+    std::unique_ptr<ShmCache> shm_cache_;
     std::map<s02::LifetimeId, Source> redirected_;
     int damage_event_ = 0;
+    int fixes_event_ = 0;
     bool watching_damage_ = false;
     std::uint64_t serial_ = 0;
 };

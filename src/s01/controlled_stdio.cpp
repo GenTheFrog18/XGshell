@@ -3,6 +3,7 @@
 #include "s01/capture_bridge.hpp"
 #include "s01/host_quota.hpp"
 #include "s01/transfer_deadline.hpp"
+#include "s01/unique_fd.hpp"
 #include "protocol/bytes.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
 
@@ -47,10 +48,8 @@ bool configure_stdio() {
 }
 
 std::optional<SessionResources> private_resources() {
-    std::array<unsigned char, 16> random{};
-    if (::getrandom(random.data(), random.size(), GRND_NONBLOCK) != static_cast<ssize_t>(random.size())) {
-        return std::nullopt;
-    }
+    std::array<std::uint8_t, 16> random{};
+    if (!fill_random(random)) return std::nullopt;
     std::string leaf = "xgshell-";
     constexpr char hex[] = "0123456789abcdef";
     for (const auto byte : random) {
@@ -90,17 +89,25 @@ public:
         cancel();
         if (worker_.joinable()) worker_.join();
     }
-    void start(protocol::LaunchRequest launch, std::uint32_t compression_limit) {
-        worker_ = std::thread([this, launch = std::move(launch), compression_limit] { run(launch, compression_limit); });
+    void start(protocol::LaunchRequest launch, protocol::Profile profile,
+               bool allow_lz4, bool allow_zstd, bool allow_pipelined) {
+        worker_ = std::thread([this, launch = std::move(launch), profile,
+                               allow_lz4, allow_zstd, allow_pipelined] {
+            run(launch, profile, allow_lz4, allow_zstd, allow_pipelined);
+        });
     }
-    void cancel() { canceled_ = true; }
+    void cancel() {
+        canceled_ = true;
+        capture_.notify_cmd_wake();
+    }
     unsigned stage() const { return stage_.load(); }
     const RuntimeResult* result() const { return finished_.load() ? &result_ : nullptr; }
     bool started() const { return worker_.joinable(); }
     CaptureBridge& capture() { return capture_; }
 
 private:
-    void supervise(SessionSupervisor& supervisor, const protocol::LaunchRequest& launch, std::uint32_t compression_limit) {
+    void supervise(SessionSupervisor& supervisor, const protocol::LaunchRequest& launch,
+                   const protocol::Profile& profile, bool allow_lz4, bool allow_zstd, bool allow_pipelined) {
         const auto canceled = [&] { return canceled_.load(); };
         if (!supervisor.start_xvfb(launch.width, launch.height, 24, nullptr, canceled) ||
             !supervisor.check_readiness(false, canceled) || canceled() ||
@@ -111,7 +118,8 @@ private:
         }
         stage_ = 3;
         if (canceled()) return;
-        if (graphics_ && !capture_.start(supervisor.resources(), compression_limit, quota_->descriptor())) {
+        if (graphics_ && !capture_.start(supervisor.resources(), profile, allow_lz4, allow_zstd,
+                                         allow_pipelined, quota_->descriptor())) {
             result_.error_stage = 3;
             result_.error_code = 13;
             return;
@@ -124,17 +132,15 @@ private:
             return;
         }
         auto next_outcome = Clock::now();
-        stage_ = 5; // The protocol owner publishes both ordered stages.
+        std::optional<ApplicationExit> application;
+        stage_ = 5;
         while (!canceled()) {
-            std::optional<ApplicationExit> application;
             if (!display_alive(supervisor)) {
                 result_.error_stage = 5;
                 result_.error_code = 6;
                 return;
             }
-            if (Clock::now() >= next_outcome) {
-                // A surviving child can require a process-group scan. Keep it
-                // independent of the higher-frequency media polling interval.
+            if (!application && Clock::now() >= next_outcome) {
                 next_outcome = Clock::now() + 100ms;
                 if (!supervisor.application_outcome(application)) {
                     result_.error_stage = 7;
@@ -152,11 +158,21 @@ private:
                                 application->signaled ? -application->status : application->status, true};
                 return;
             }
-            std::this_thread::sleep_for(5ms);
+            if (graphics_ && capture_.pipe_fd() >= 0) {
+                pollfd watch[] = {
+                    {capture_.pipe_fd(), POLLIN, 0},
+                    {capture_.cmd_wake_fd(), POLLIN, 0},
+                };
+                const int ready = ::poll(watch, 2, 25);
+                if (ready > 0 && (watch[1].revents & POLLIN)) capture_.drain_cmd_wake();
+            } else {
+                std::this_thread::sleep_for(25ms);
+            }
         }
     }
 
-    void run(const protocol::LaunchRequest& launch, std::uint32_t compression_limit) {
+    void run(const protocol::LaunchRequest& launch, const protocol::Profile& profile,
+             bool allow_lz4, bool allow_zstd, bool allow_pipelined) {
         std::unique_ptr<SessionSupervisor> supervisor;
         try {
             if (graphics_) {
@@ -171,7 +187,7 @@ private:
             auto resources = private_resources();
             if (resources) {
                 supervisor = std::make_unique<SessionSupervisor>(std::move(*resources));
-                supervise(*supervisor, launch, compression_limit);
+                supervise(*supervisor, launch, profile, allow_lz4, allow_zstd, allow_pipelined);
             } else {
                 result_.error_stage = 3;
                 result_.error_code = 5;
@@ -194,6 +210,7 @@ private:
             }
         }
         finished_ = true;
+        capture_.notify_ready_wake();
     }
 
     std::atomic<bool> canceled_{false}, finished_{false};
@@ -212,12 +229,19 @@ public:
         using namespace protocol;
         if (opcode == Opcode::Settled || opcode == Opcode::Reject) {
             Reader fields(bytes);
-            if (fields.u64() != transfer_ || !deadline_) return WireError::None;
+            const auto id = fields.u64();
+            const auto found = active_.find(id);
+            if (found == active_.end()) return WireError::None;
             if (opcode == Opcode::Settled) fields.u32();
-            const bool accepted = opcode == Opcode::Settled && fields.u8() == static_cast<unsigned>(MediaOutcome::Accepted);
-            deadline_.reset();
-            const char result = accepted ? 1 : 0;
-            if (!runtime.capture().command(Opcode::Settled, {&result, 1})) return WireError::TransferResource;
+            const bool accepted = opcode == Opcode::Settled &&
+                fields.u8() == static_cast<unsigned>(MediaOutcome::Accepted);
+            const auto info = found->second;
+            active_.erase(found);
+            std::string ack;
+            append(ack, info.source);
+            append(ack, static_cast<std::uint8_t>(info.cursor ? 1 : 0));
+            append(ack, static_cast<std::uint8_t>(accepted ? 1 : 0));
+            if (!runtime.capture().command(Opcode::Settled, ack)) return WireError::TransferResource;
         } else if (opcode == Opcode::WindowRequest || opcode == Opcode::RefreshRequest ||
                    opcode == Opcode::ResyncRequired || opcode == Opcode::Input) {
             if (!runtime.capture().command(opcode, bytes)) return WireError::TransferResource;
@@ -228,46 +252,58 @@ public:
     void advance(RuntimeOwner& runtime, SessionController& peer, Deadline now) {
         using namespace protocol;
         if (!peer.transfers() || peer.stage() < 5 || peer.ended()) return;
-        if (!peer.stopping() && !runtime.result() && peer.outgoing().empty()) {
+        while (!peer.stopping() && !runtime.result() && peer.outgoing().empty()) {
             auto window = runtime.capture().take();
-            if (window && window->event != Opcode::Offer) {
+            if (!window) break;
+            if (window->event != Opcode::Offer) {
                 if (window->event == Opcode::WindowDestroy || window->event == Opcode::SourceInvalidate) {
                     Reader fields(window->payload);
                     fields.u64();
-                    if (fields.u64() == source_) fenced_ = true;
+                    const auto src = fields.u64();
+                    for (auto& [_, item] : active_) {
+                        if (!item.cursor && item.source == src) item.fenced = true;
+                    }
                 }
                 if (!peer.publish(window->event, window->payload, now)) return;
-            } else if (window) {
-                source_ = window->cursor ? 0 : window->id;
-                fenced_ = false;
-                const auto descriptor = image_offer(*window, ++transfer_, window->generation, window->sequence);
+            } else {
+                const auto id = ++transfer_;
+                const auto descriptor = image_offer(*window, id, window->generation, window->sequence);
                 if (!peer.offer(descriptor, std::move(window->charge), std::move(window->pixels), now)) return;
-                deadline_.emplace(now);
+                active_.emplace(id, Active{TransferDeadline(now), window->cursor ? 0 : window->id, window->cursor, false});
             }
         }
-        if (!deadline_) return;
-        const bool lost = fenced_ || runtime.result();
-        auto progress = peer.transfers()->progress(transfer_);
-        if (!progress) return;
-        const auto deadline = deadline_->observe(*progress, now);
-        if (deadline == MediaDeadline::Timeout || deadline == MediaDeadline::Settlement) {
-            peer.media_failure(deadline == MediaDeadline::Timeout ? 9 : 10, now);
-            return;
-        }
-        if (!progress->barrier && !progress->canceled &&
-            (deadline == MediaDeadline::Cancel || peer.stopping() || lost)) peer.transfers()->cancel_send(transfer_);
-        progress = peer.transfers()->progress(transfer_);
-        if (!peer.outgoing().empty() || !progress->admitted || progress->barrier) return;
-        if (progress->canceled) {
-            peer.media_control({Opcode::Abort, transfer_, progress->complete, MediaReason::Canceled}, now);
-        } else if (progress->complete == peer.transfers()->descriptor(transfer_)->encoded) {
-            peer.media_control({Opcode::End, transfer_, progress->complete}, now);
+        for (auto& [id, item] : active_) {
+            const bool lost = item.fenced || runtime.result();
+            auto progress = peer.transfers()->progress(id);
+            if (!progress) continue;
+            const auto status = item.deadline.observe(*progress, now);
+            if (status == MediaDeadline::Timeout || status == MediaDeadline::Settlement) {
+                peer.media_failure(status == MediaDeadline::Timeout ? 9 : 10, now);
+                return;
+            }
+            if (!progress->barrier && !progress->canceled &&
+                (status == MediaDeadline::Cancel || peer.stopping() || lost)) {
+                peer.transfers()->cancel_send(id);
+            }
+            progress = peer.transfers()->progress(id);
+            if (!peer.outgoing().empty() || !progress->admitted || progress->barrier) continue;
+            if (progress->canceled) {
+                peer.media_control({Opcode::Abort, id, progress->complete, MediaReason::Canceled}, now);
+            } else if (progress->complete == peer.transfers()->descriptor(id)->encoded) {
+                peer.media_control({Opcode::End, id, progress->complete}, now);
+            }
         }
     }
+
 private:
-    std::optional<TransferDeadline> deadline_;
-    std::uint64_t source_ = 0, transfer_ = 0;
-    bool fenced_ = false;
+    struct Active {
+        TransferDeadline deadline;
+        std::uint64_t source = 0;
+        bool cursor = false;
+        bool fenced = false;
+    };
+    std::map<std::uint64_t, Active> active_;
+    std::uint64_t transfer_ = 0;
 };
 
 void publish_progress(RuntimeOwner& runtime, SessionController& peer, Deadline now) {
@@ -289,7 +325,12 @@ void publish_progress(RuntimeOwner& runtime, SessionController& peer, Deadline n
 int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
     if (!configure_stdio()) return 1;
     protocol::Hello capabilities;
-    if (graphics && protocol::lz4_available()) capabilities.supported |= protocol::lz4_capability;
+    if (graphics) {
+        capabilities.ceiling = protocol::goyshell_profile();
+        capabilities.supported |= protocol::pipelined_regions_capability;
+        if (protocol::lz4_available()) capabilities.supported |= protocol::lz4_capability;
+        if (protocol::zstd_available()) capabilities.supported |= protocol::zstd_capability;
+    }
     SessionController peer(protocol::Role::Server, Clock::now(), timing, std::nullopt, capabilities);
     protocol::ReservationPool pool(remote_media_mib * 1024U * 1024U);
     RuntimeOwner runtime(graphics, pool);
@@ -320,8 +361,10 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
         } else if (peer.launch() && !runtime.started()) {
             try {
                 const auto& selected = *peer.selection();
-                const bool compress = selected.enabled & protocol::lz4_capability;
-                runtime.start(*peer.launch(), compress ? selected.effective.encoded : 0);
+                const bool allow_lz4 = (selected.enabled & protocol::lz4_capability) != 0;
+                const bool allow_zstd = (selected.enabled & protocol::zstd_capability) != 0;
+                const bool allow_pipelined = (selected.enabled & protocol::pipelined_regions_capability) != 0;
+                runtime.start(*peer.launch(), selected.effective, allow_lz4, allow_zstd, allow_pipelined);
             } catch (...) {
                 peer.report_error(3, 12, now);
                 peer.report_exit({RemoteExitKind::Failure, 0, true}, now);
@@ -338,29 +381,45 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
                 (!output_open || peer.outgoing().empty() || now >= *final_flush)) break;
         }
 
-        pollfd fds[] = {{input_open && !peer.ended() ? STDIN_FILENO : -1, POLLIN, 0},
-                        {output_open && !peer.outgoing().empty() ? STDOUT_FILENO : -1, POLLOUT, 0}};
-        const auto ready = ::poll(fds, 2, 20);
+        pollfd fds[] = {
+            {input_open && !peer.ended() ? STDIN_FILENO : -1, POLLIN, 0},
+            {output_open && !peer.outgoing().empty() ? STDOUT_FILENO : -1, POLLOUT, 0},
+            {graphics ? runtime.capture().ready_wake_fd() : -1, POLLIN, 0},
+        };
+        const auto ready = ::poll(fds, 3, 20);
         if (ready < 0 && errno != EINTR) {
             input_open = output_open = false;
             peer.transport_lost(false, Clock::now());
         }
+        if (fds[2].revents & POLLIN) runtime.capture().drain_ready_wake();
         if (fds[0].revents) {
-            char bytes[16384];
-            const auto count = ::read(STDIN_FILENO, bytes, sizeof(bytes));
-            if (count > 0) peer.receive({bytes, static_cast<std::size_t>(count)}, Clock::now());
-            else if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
-                input_open = false;
-                peer.transport_lost(output_open, Clock::now());
+            for (int i = 0; i < 16 && input_open && !peer.ended(); ++i) {
+                char bytes[16384];
+                const auto count = ::read(STDIN_FILENO, bytes, sizeof(bytes));
+                if (count > 0) peer.receive({bytes, static_cast<std::size_t>(count)}, Clock::now());
+                else {
+                    if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
+                        input_open = false;
+                        peer.transport_lost(output_open, Clock::now());
+                    }
+                    break;
+                }
             }
         }
-        if (fds[1].revents && !peer.outgoing().empty()) {
-            const auto bytes = peer.outgoing();
-            const auto count = ::write(STDOUT_FILENO, bytes.data(), bytes.size());
-            if (count > 0) peer.written(static_cast<std::size_t>(count), Clock::now());
-            else if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
-                output_open = false;
-                peer.transport_lost(false, Clock::now());
+        if (fds[1].revents) {
+            for (int i = 0; i < 16 && output_open && !peer.outgoing().empty(); ++i) {
+                const auto bytes = peer.outgoing();
+                const auto count = ::write(STDOUT_FILENO, bytes.data(), bytes.size());
+                if (count > 0) {
+                    peer.written(static_cast<std::size_t>(count), Clock::now());
+                    if (graphics) peer.schedule_media(Clock::now());
+                } else {
+                    if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
+                        output_open = false;
+                        peer.transport_lost(false, Clock::now());
+                    }
+                    break;
+                }
             }
         }
     }

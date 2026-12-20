@@ -1,5 +1,6 @@
 #include "s01/capture_bridge.hpp"
 #include "s01/host_quota.hpp"
+#include "s01/recovery_episode.hpp"
 
 #include "protocol/bytes.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -49,7 +51,7 @@ std::uint8_t role(s02::WindowRole role) {
 }
 
 std::string local_header(const s02::WindowRecord& window, const s03::FullImage& image, std::size_t count) {
-    std::string bytes("XGC1");
+    std::string bytes("XGC2");
     append(bytes, image.lifetime());
     append(bytes, image.epoch());
     append(bytes, image.serial());
@@ -62,17 +64,21 @@ std::string local_header(const s02::WindowRecord& window, const s03::FullImage& 
     append(bytes, static_cast<std::uint8_t>(image.format() == s03::PixelFormat::Rgb24 ? 1 : 2));
     append(bytes, role(window.role));
     append(bytes, static_cast<std::uint8_t>(window.observation.supports_delete));
-    const auto rect = image.region().value_or(s02::Rect{});
-    append(bytes, static_cast<std::uint32_t>(rect.x));
-    append(bytes, static_cast<std::uint32_t>(rect.y));
-    append(bytes, rect.width);
-    append(bytes, rect.height);
+    const auto& regions = image.regions();
+    append(bytes, static_cast<std::uint16_t>(regions.size()));
+    for (const auto& rect : regions) {
+        append(bytes, static_cast<std::uint32_t>(rect.x));
+        append(bytes, static_cast<std::uint32_t>(rect.y));
+        append(bytes, rect.width);
+        append(bytes, rect.height);
+    }
     return bytes;
 }
 
-bool parse_header(std::string_view header, CapturedWindow& window) {
+bool parse_header(std::string_view header, const protocol::Profile& profile, CapturedWindow& window) {
     Reader reader(header);
-    if (reader.take(4) == "XGCU") {
+    const auto magic = reader.take(4);
+    if (magic == "XGCU") {
         window.cursor = true;
         window.id = window.capture = reader.u64();
         window.width = reader.u16();
@@ -83,6 +89,7 @@ bool parse_header(std::string_view header, CapturedWindow& window) {
         return reader.done() && window.id && window.width <= 256 && window.height <= 256 &&
             static_cast<unsigned>(window.x) < window.width && static_cast<unsigned>(window.y) < window.height;
     }
+    if (magic != "XGC2") return false;
     window.id = reader.u64();
     window.epoch = reader.u64();
     window.capture = reader.u64();
@@ -96,24 +103,35 @@ bool parse_header(std::string_view header, CapturedWindow& window) {
     window.role = reader.u8();
     const auto close = reader.u8();
     window.can_close = close == 1;
-    const DamageRect rect{reader.u32(), reader.u32(), reader.u32(), reader.u32()};
-    if (rect.width || rect.height || rect.x || rect.y) {
+    const auto rect_count = reader.u16();
+    if (rect_count > profile.regions) return false;
+    const std::uint32_t channels = window.format + 2U;
+    std::uint64_t total_bytes = 0;
+    window.regions.clear();
+    window.regions.reserve(rect_count);
+    for (unsigned i = 0; i < rect_count; ++i) {
+        const DamageRect rect{reader.u32(), reader.u32(), reader.u32(), reader.u32()};
         if (!rect.width || !rect.height || rect.x >= window.width || rect.y >= window.height ||
             rect.width > window.width - rect.x || rect.height > window.height - rect.y) return false;
-        window.region = rect;
+        window.regions.push_back(rect);
+        total_bytes += static_cast<std::uint64_t>(rect.width) * channels * rect.height;
     }
-    const auto width = window.region ? rect.width : window.width;
-    const auto height = window.region ? rect.height : window.height;
     window.generation = reader.u64();
     window.sequence = reader.u64();
     window.refresh = reader.u64();
+    const bool full = window.regions.empty();
+    if (full) {
+        if (window.stride != window.width * channels) return false;
+        total_bytes = static_cast<std::uint64_t>(window.stride) * window.height;
+    }
+    const auto max_decoded = std::min(profile.decoded, profile.encoded);
     return reader.done() && close <= 1 && window.id && window.epoch && window.capture &&
-        window.width && window.height && window.width <= reference_profile.axis &&
-        window.height <= reference_profile.axis &&
-        window.managed <= reference_profile.managed && window.role >= 1 && window.role <= 8 &&
-        (window.format == 1 || window.format == 2) && window.stride == width * (window.format + 2U) &&
-        static_cast<std::uint64_t>(window.width) * window.height <= reference_profile.area &&
-        static_cast<std::uint64_t>(window.stride) * height <= reference_profile.encoded;
+        window.width && window.height && window.width <= profile.axis &&
+        window.height <= profile.axis &&
+        window.managed <= profile.managed && window.role >= 1 && window.role <= 8 &&
+        (window.format == 1 || window.format == 2) &&
+        static_cast<std::uint64_t>(window.width) * window.height <= profile.area &&
+        total_bytes > 0 && total_bytes <= max_decoded;
 }
 
 std::string event_for(std::uint64_t event, const CapturedWindow& window) {
@@ -132,8 +150,10 @@ struct Source {
     CapturedWindow window;
     std::uint64_t context = 0;
     bool full = true, presented = false;
-    unsigned failures = 0;
-    std::optional<std::chrono::steady_clock::time_point> due;
+    unsigned in_flight = 0;
+    bool full_in_flight = false;
+    std::uint64_t in_flight_epoch = 0;
+    RecoveryEpisode recovery;
 };
 
 bool notify(Opcode opcode, std::string_view payload) {
@@ -153,13 +173,28 @@ bool reply(Opcode opcode, std::uint64_t request, unsigned result, unsigned code)
 
 class DisplaySession {
 public:
-    DisplaySession(s02::X11WindowObserver& observer, s03::FullCapture& capture)
-        : observer_(observer), capture_(capture), input_(observer) {}
+    DisplaySession(s02::X11WindowObserver& observer, s03::FullCapture& capture,
+                   const Profile& profile, bool allow_pipelined)
+        : observer_(observer), capture_(capture), input_(observer), profile_(profile),
+          allow_pipelined_(allow_pipelined) {
+        observer_.checked_request(0, [&](Display* d) {
+            XFixesSelectCursorInput(d, static_cast<Window>(observer_.root()), XFixesDisplayCursorNotifyMask);
+        });
+        const int cursor_event = capture_.fixes_event_base() + XFixesCursorNotify;
+        observer_.on_cursor_event([this, cursor_event](const XEvent& ev) {
+            if (ev.type == cursor_event) cursor_dirty_ = true;
+        });
+    }
+    ~DisplaySession() { observer_.on_cursor_event({}); }
 
     int run() {
         if (!input_.supported()) return 11;
         for (;;) {
-            if (!observer_.poll()) return 6;
+            if (!observer_.poll()) {
+                input_.mark_disconnected();
+                return 6;
+            }
+            bool did_work = false;
             if (!observer_.has_pending_updates()) {
                 if (!reconcile()) return 6;
                 for (int i = 0; i < 32; ++i) {
@@ -168,14 +203,31 @@ public:
                     if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
                     if (!n) return 0;
                     if (n < 2 || !command({packet, static_cast<std::size_t>(n)})) return 11;
+                    did_work = true;
                 }
-                if (!pending_ && !cursor_pending_) {
-                    if (!after_cursor_ && !sample_cursor()) return 13;
-                    after_cursor_ = cursor_pending_; // Always give images a turn after an animated cursor.
-                    if (!cursor_pending_ && !capture_next()) return 13;
+                const auto slots = std::max<std::uint32_t>(1, profile_.slots);
+                if (total_in_flight_ < slots) {
+                    if (!cursor_pending_ && !after_cursor_) {
+                        if (!sample_cursor()) return 13;
+                        if (cursor_pending_) did_work = true;
+                    }
+                    after_cursor_ = cursor_pending_;
+                    while (total_in_flight_ < slots) {
+                        bool emitted = false;
+                        if (!capture_next(emitted)) return 13;
+                        if (!emitted) break;
+                        did_work = true;
+                    }
                 }
             }
-            std::this_thread::sleep_for(5ms);
+            if (did_work || observer_.has_pending_updates()) continue;
+            pollfd fds[] = {
+                {ConnectionNumber(observer_.display()), POLLIN, 0},
+                {STDIN_FILENO, POLLIN, 0},
+            };
+            const int timeout_ms = any_recovery_active() ? 20 : 50;
+            const int ready = ::poll(fds, 2, timeout_ms);
+            if (ready < 0 && errno != EINTR) return 6;
         }
     }
 
@@ -187,8 +239,8 @@ private:
         return notify(opcode, packet);
     }
 
-    bool reconcile_input() {
-        if (input_.release_all()) return true;
+    bool reconcile_input(std::uint64_t window_id) {
+        if (input_.release_window(window_id)) return true;
         notify(Opcode::Error, {});
         return false;
     }
@@ -200,7 +252,7 @@ private:
                 continue;
             }
             auto& window = it->second.window;
-            if (!reconcile_input() || !publish(Opcode::WindowDestroy, event_for(0, window))) return false;
+            if (!reconcile_input(it->first) || !publish(Opcode::WindowDestroy, event_for(0, window))) return false;
             capture_.forget(it->first);
             it = sources_.erase(it);
         }
@@ -217,7 +269,7 @@ private:
             auto found = sources_.find(record.lifetime_id);
             const bool fresh = found == sources_.end();
             if (fresh && (!kind || (!active && !record.counted))) continue;
-            if (fresh && sources_.size() >= reference_profile.managed + reference_profile.ephemeral) return false;
+            if (fresh && sources_.size() >= profile_.managed + profile_.ephemeral) return false;
             auto& source = sources_[record.lifetime_id];
             auto& window = source.window;
             const auto& bounds = observed.geometry;
@@ -225,7 +277,6 @@ private:
             const auto owner = observer_.registry().find(observed.transient_for);
             auto parent = owner && owner->lifetime_id != record.lifetime_id && sources_.count(owner->lifetime_id)
                 ? owner->lifetime_id : 0;
-            // Transient hints come from applications. Never create a cycle.
             for (auto ancestor = parent; ancestor; ) {
                 const auto entry = sources_.find(ancestor);
                 if (entry == sources_.end()) break;
@@ -244,11 +295,8 @@ private:
             const bool meta = changed || parent != window.owner || window.title != title ||
                 window.can_close != observed.supports_delete || window.modal != observed.modal;
             if (changed && !fresh) {
-                if (!reconcile_input()) return false;
-                // Invalidation cancels any accepted refresh on the client too.
-                // Do not issue a second terminal response for its request ID.
+                if (!reconcile_input(record.lifetime_id)) return false;
                 window.refresh = 0;
-                source.due.reset();
                 if (record.geometry_epoch > window.epoch) {
                     auto invalid = event_for(0, window);
                     append(invalid, record.geometry_epoch);
@@ -258,6 +306,7 @@ private:
                 capture_.forget(record.lifetime_id);
                 source.full = true;
                 source.presented = false;
+                if (active) source.recovery.trigger(std::chrono::steady_clock::now());
             }
             window.id = record.lifetime_id;
             window.epoch = record.geometry_epoch;
@@ -286,26 +335,42 @@ private:
         return true;
     }
 
+    bool any_recovery_active() const noexcept {
+        for (const auto& [_, src] : sources_) {
+            if (src.recovery.active()) return true;
+        }
+        return false;
+    }
+
     bool command(std::string_view packet) {
         Reader fields(packet);
         const auto opcode = static_cast<Opcode>(fields.u16());
         if (opcode == Opcode::Settled) {
-            const bool accepted = fields.u8();
-            if (cursor_pending_) {
+            const auto settled_source = fields.u64();
+            const bool is_cursor = fields.u8() != 0;
+            const bool accepted = fields.u8() != 0;
+            if (!fields.done()) return false;
+            if (total_in_flight_ > 0) --total_in_flight_;
+            if (is_cursor) {
                 cursor_pending_ = false;
                 return cursor_state(accepted ? shape_ : 0);
             }
-            const auto entry = sources_.find(pending_);
-            pending_ = 0;
-            if (entry == sources_.end() || entry->second.window.epoch != pending_epoch_) return true;
+            const auto entry = sources_.find(settled_source);
+            if (entry == sources_.end()) return true;
             auto& source = entry->second;
+            const bool was_full = source.full_in_flight;
+            if (source.in_flight > 0) --source.in_flight;
+            if (source.in_flight == 0) source.full_in_flight = false;
+            if (source.window.epoch != source.in_flight_epoch) return true;
             if (!accepted) {
-                if (++source.failures > 2) return false;
+                if (!source.recovery.record_failure(std::chrono::steady_clock::now())) return false;
                 source.full = true;
-                source.due = std::chrono::steady_clock::now() + 30s;
             } else {
                 source.presented = true;
-                source.failures = 0;
+                if (was_full) {
+                    source.full_in_flight = false;
+                    source.recovery.reset();
+                }
             }
             return true;
         }
@@ -317,7 +382,7 @@ private:
         if (opcode == Opcode::ResyncRequired) {
             if (valid && fields.u64() == source->window.generation && !source->full) {
                 source->full = true;
-                source->due = std::chrono::steady_clock::now() + 30s;
+                source->recovery.trigger(std::chrono::steady_clock::now());
             }
             return true;
         }
@@ -330,12 +395,12 @@ private:
                 outcome = input_.apply(packet.substr(2), target ? &*target : nullptr);
             });
             if (result != s02::X11Request::Complete) {
+                if (result == s02::X11Request::Disconnected) input_.mark_disconnected();
                 if (!input_.release_all() || result != s02::X11Request::Unavailable) return false;
                 outcome = 3;
             }
             return outcome && reply(Opcode::InputResult, request, outcome, outcome == 2 ? 2 : 0);
         }
-        // A minimized window has no active capture, but remains a valid restore target.
         const auto action = opcode == Opcode::WindowRequest ? fields.u8() : 0;
         const bool restore = action == 4 && source && source->window.counted &&
             source->window.epoch == epoch;
@@ -345,7 +410,7 @@ private:
             if (source->window.refresh) return reply(Opcode::RequestState, request, 3, 3);
             source->window.refresh = request;
             source->full = true;
-            source->due = std::chrono::steady_clock::now() + 30s;
+            source->recovery.trigger(std::chrono::steady_clock::now());
             ok = true;
         } else if (opcode == Opcode::WindowRequest) {
             const auto width = fields.u32(), height = fields.u32();
@@ -377,9 +442,8 @@ private:
     }
 
     bool sample_cursor() {
-        const auto now = std::chrono::steady_clock::now();
-        if (!managed_ || now < cursor_due_) return true;
-        cursor_due_ = now + 80ms;
+        if (!managed_ || !cursor_dirty_) return true;
+        cursor_dirty_ = false;
         auto cursor = std::unique_ptr<XFixesCursorImage, decltype(&XFree)>(
             XFixesGetCursorImage(observer_.display()), XFree);
         if (!cursor || cursor->cursor_serial == cursor_serial_) return true;
@@ -400,30 +464,41 @@ private:
             for (unsigned shift : {16, 8, 0, 24}) pixels.push_back(static_cast<char>(pixel >> shift));
         }
         cursor_pending_ = true;
+        ++total_in_flight_;
         return write_all(header) && write_all(pixels);
     }
 
-    bool capture_next() {
+    bool capture_next(bool& emitted) {
+        emitted = false;
+        const auto now = std::chrono::steady_clock::now();
+        const auto slots = std::max<std::uint32_t>(1, profile_.slots);
         auto it = sources_.upper_bound(last_);
         for (auto remaining = sources_.size(); remaining; --remaining) {
             if (it == sources_.end()) it = sources_.begin();
             auto& source = (it++)->second;
             auto& window = source.window;
             if (!window.active) continue;
-            if (source.due && std::chrono::steady_clock::now() >= *source.due) return false;
+            if (source.recovery.exhausted(now)) return false;
+            if (!source.recovery.ready(now)) continue;
+            if (source.in_flight > 0) {
+                const bool can_pipeline = allow_pipelined_ && source.presented &&
+                    !source.full && !source.full_in_flight && source.in_flight < slots;
+                if (!can_pipeline) continue;
+            }
             if (source.full && capture_.track_damage(window.id, window.epoch) != s03::CaptureStatus::Captured) continue;
             auto result = source.full ? capture_.capture(window.id, window.epoch)
                                       : capture_.capture_changes(window.id, window.epoch);
             if (!result.image) {
                 if (result.status != s03::CaptureStatus::Unchanged) {
                     source.full = true;
-                    if (!source.due) source.due = std::chrono::steady_clock::now() + 30s;
+                    source.recovery.trigger(now);
                 }
                 continue;
             }
             const auto record = observer_.registry().find_lifetime(window.id);
             if (!record || record->geometry_epoch != window.epoch) continue;
-            if (source.full) {
+            const bool sent_full = source.full;
+            if (sent_full) {
                 ++window.generation;
                 window.sequence = 0;
             } else ++window.sequence;
@@ -433,11 +508,14 @@ private:
             append(header, window.refresh);
             const auto& pixels = result.image->pixels();
             if (!write_all(header) || !write_all({reinterpret_cast<const char*>(pixels.data()), pixels.size()})) return false;
-            pending_ = last_ = window.id;
-            pending_epoch_ = window.epoch;
+            last_ = window.id;
+            ++source.in_flight;
+            ++total_in_flight_;
+            source.in_flight_epoch = window.epoch;
+            if (sent_full) source.full_in_flight = true;
             window.refresh = 0;
             source.full = false;
-            source.due.reset();
+            emitted = true;
             break;
         }
         return true;
@@ -446,40 +524,89 @@ private:
     s02::X11WindowObserver& observer_;
     s03::FullCapture& capture_;
     DisplayInput input_;
+    Profile profile_;
+    bool allow_pipelined_ = false;
     std::map<std::uint64_t, Source> sources_;
-    std::uint64_t event_ = 0, pending_ = 0, pending_epoch_ = 0, last_ = 0;
+    std::uint64_t event_ = 0, last_ = 0;
+    unsigned total_in_flight_ = 0;
     unsigned managed_ = 0;
-    std::chrono::steady_clock::time_point cursor_due_{};
     std::uint64_t shape_ = 0;
     unsigned long cursor_serial_ = 0;
+    bool cursor_dirty_ = true;
     bool cursor_pending_ = false, after_cursor_ = false;
 };
 
 } // namespace
 
+namespace {
+
+Profile read_helper_profile() {
+    Profile profile = goyshell_profile();
+    const auto parse_env = [](const char* name, std::uint32_t& out) {
+        const char* raw = std::getenv(name);
+        if (!raw || !*raw) return;
+        unsigned long parsed = std::strtoul(raw, nullptr, 10);
+        if (parsed > 0 && parsed <= out) out = static_cast<std::uint32_t>(parsed);
+    };
+    parse_env("XGSHELL_LIMIT_AXIS", profile.axis);
+    parse_env("XGSHELL_LIMIT_AREA", profile.area);
+    parse_env("XGSHELL_LIMIT_ENCODED", profile.encoded);
+    parse_env("XGSHELL_LIMIT_DECODED", profile.decoded);
+    parse_env("XGSHELL_LIMIT_REGIONS", profile.regions);
+    parse_env("XGSHELL_LIMIT_MANAGED", profile.managed);
+    parse_env("XGSHELL_LIMIT_EPHEMERAL", profile.ephemeral);
+    parse_env("XGSHELL_LIMIT_SLOTS", profile.slots);
+    return valid_profile(profile) ? profile : reference_profile;
+}
+
+}  // namespace
+
 int run_capture_source() {
+    const auto profile = read_helper_profile();
+    const char* pipe_env = std::getenv("XGSHELL_ALLOW_PIPELINED");
+    const bool allow_pipelined = pipe_env && std::strcmp(pipe_env, "1") == 0;
     auto observer = s02::X11WindowObserver::open(std::getenv("DISPLAY"));
     if (!observer) return 6;
+    s03::CaptureLimits limits;
+    limits.axis = profile.axis;
+    limits.area = profile.area;
+    limits.image_bytes = std::min(profile.decoded, profile.encoded);
+    limits.sources = profile.managed + profile.ephemeral;
+    limits.max_regions = profile.regions;
     s03::CaptureStatus status{};
-    auto capture = s03::FullCapture::open(*observer, ReservationPool(capture_media_mib * 1024U * 1024U), status);
+    auto capture = s03::FullCapture::open(*observer, ReservationPool(capture_media_mib * 1024U * 1024U), status, limits);
     if (!capture) return 13;
-    const auto result = DisplaySession(*observer, *capture).run();
-    // Preserve an unsafe input failure across the private helper boundary.
+    const auto result = DisplaySession(*observer, *capture, profile, allow_pipelined).run();
     if (result == 11) notify(Opcode::Error, {});
     return result;
 }
 
 CaptureBridge::~CaptureBridge() { stop(); }
 
-bool CaptureBridge::start(const SessionResources& resources, std::uint32_t compression_limit, int quota_fd) {
-    compression_limit_ = compression_limit;
+bool CaptureBridge::start(const SessionResources& resources, const protocol::Profile& profile,
+                          bool allow_lz4, bool allow_zstd, bool allow_pipelined, int quota_fd) {
+    profile_ = valid_profile(profile) ? profile : reference_profile;
+    allow_lz4_ = allow_lz4;
+    allow_zstd_ = allow_zstd;
+    allow_pipelined_ = allow_pipelined;
+    compression_limit_ = (allow_lz4_ || allow_zstd_) ? profile_.encoded : 0;
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return false;
     child_.kind = ProcessKind::Xvfb;
     child_.label = "capture helper";
     const ChildStreams streams{fds[1], fds[1], STDERR_FILENO};
     const bool started = spawn_child(child_, {"/proc/self/exe", "--capture-first-v1"},
-        {{"DISPLAY", resources.display}, {"XAUTHORITY", resources.xauthority}}, -1, quota_fd, nullptr, &streams);
+        {{"DISPLAY", resources.display}, {"XAUTHORITY", resources.xauthority},
+         {"XGSHELL_LIMIT_AXIS", std::to_string(profile_.axis)},
+         {"XGSHELL_LIMIT_AREA", std::to_string(profile_.area)},
+         {"XGSHELL_LIMIT_ENCODED", std::to_string(profile_.encoded)},
+         {"XGSHELL_LIMIT_DECODED", std::to_string(profile_.decoded)},
+         {"XGSHELL_LIMIT_REGIONS", std::to_string(profile_.regions)},
+         {"XGSHELL_LIMIT_MANAGED", std::to_string(profile_.managed)},
+         {"XGSHELL_LIMIT_EPHEMERAL", std::to_string(profile_.ephemeral)},
+         {"XGSHELL_LIMIT_SLOTS", std::to_string(profile_.slots)},
+         {"XGSHELL_ALLOW_PIPELINED", allow_pipelined_ ? "1" : "0"}},
+        -1, quota_fd, nullptr, &streams);
     ::close(fds[1]);
     if (started) pipe_ = fds[0];
     else ::close(fds[0]);
@@ -490,9 +617,12 @@ bool CaptureBridge::command(Opcode opcode, std::string_view bytes) {
     std::string packet;
     append(packet, static_cast<std::uint16_t>(opcode));
     packet.append(bytes);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (commands_.size() >= 128) return false;
-    commands_.push_back(std::move(packet));
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (commands_.size() >= 128) return false;
+        commands_.push_back(std::move(packet));
+    }
+    cmd_wake_.notify();
     return true;
 }
 
@@ -518,19 +648,21 @@ bool CaptureBridge::step() {
         std::string_view bytes(buffer, static_cast<std::size_t>(n));
         if (!incoming_) {
             incoming_.emplace();
-            if (bytes.substr(0, 4) == "XGC1" || bytes.substr(0, 4) == "XGCU") {
-                if (!parse_header(bytes, *incoming_)) return false;
-                const auto height = incoming_->region ? incoming_->region->height : incoming_->height;
-                const auto size = static_cast<std::size_t>(incoming_->stride) * height;
+            if (bytes.substr(0, 4) == "XGC2" || bytes.substr(0, 4) == "XGCU") {
+                if (!parse_header(bytes, profile_, *incoming_)) return false;
+                const auto size = static_cast<std::size_t>(incoming_->decoded_bytes());
                 incoming_->charge = pool_.reserve(std::max(size, std::string{}.capacity()));
                 if (!incoming_->charge) return false;
-                incoming_->pixels.resize(size);
-                if (incoming_->pixels.capacity() > incoming_->charge.bytes()) return false;
+                incoming_->pixels = std::string(size, '\0');
+                if (incoming_->pixels.capacity() > incoming_->charge.bytes()) {
+                    incoming_->charge = pool_.reserve(incoming_->pixels.capacity());
+                    if (!incoming_->charge) return false;
+                }
                 continue;
             }
+            if (bytes.size() < 2) return false;
             Reader reader(bytes);
             incoming_->event = static_cast<Opcode>(reader.u16());
-            if (bytes.size() < 2) return false;
             if (incoming_->event == Opcode::Error) {
                 error_code_ = 11;
                 return false;
@@ -548,15 +680,20 @@ bool CaptureBridge::step() {
             // Compress on the runtime thread before publishing the immutable offer.
             // Both copies are charged during compression. Resource refusal leaves raw intact.
             if (compression_limit_) {
-                if (auto encoded = compress_blocks(incoming_->pixels, compression_limit_, pool_)) {
+                if (auto encoded = compressor_.compress_auto(
+                        incoming_->pixels, compression_limit_, pool_, allow_lz4_, allow_zstd_)) {
                     incoming_->pixels = std::move(encoded->bytes);
                     incoming_->charge = std::move(encoded->charge);
+                    incoming_->codec = encoded->codec;
                     incoming_->compressed_size = static_cast<std::uint32_t>(incoming_->pixels.size());
                 }
             }
         }
-        std::lock_guard<std::mutex> lock(mutex_);
-        completed_.push_back(std::move(*incoming_));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            completed_.push_back(std::move(*incoming_));
+        }
+        ready_wake_.notify();
         incoming_.reset();
         received_ = 0;
         if (completed_.size() >= 128) break;
@@ -565,6 +702,8 @@ bool CaptureBridge::step() {
 }
 
 bool CaptureBridge::stop() {
+    cmd_wake_.notify();
+    ready_wake_.notify();
     if (pipe_ >= 0) {
         ::close(pipe_);
         pipe_ = -1;
@@ -618,12 +757,14 @@ std::string window_count(const CapturedWindow& window) {
 
 std::string image_offer(const CapturedWindow& window, std::uint64_t transfer, std::uint64_t generation,
                        std::uint64_t sequence) {
+    const bool has_regions = !window.regions.empty();
     std::string bytes;
     append(bytes, transfer);
-    append(bytes, static_cast<std::uint8_t>(window.cursor ? MediaKind::Cursor : window.region ? MediaKind::Region : MediaKind::Full));
-    append(bytes, static_cast<std::uint8_t>(window.compressed_size != 0));
+    append(bytes, static_cast<std::uint8_t>(window.cursor ? MediaKind::Cursor
+                                            : has_regions ? MediaKind::Region : MediaKind::Full));
+    append(bytes, static_cast<std::uint8_t>(window.compressed_size ? window.codec : MediaCodec::Raw));
     append(bytes, std::uint16_t{0});
-    const auto size = window.stride * (window.region ? window.region->height : window.height);
+    const auto size = window.decoded_bytes();
     append(bytes, window.compressed_size ? window.compressed_size : size);
     append(bytes, size);
     append(bytes, window.id);
@@ -641,19 +782,24 @@ std::string image_offer(const CapturedWindow& window, std::uint64_t transfer, st
     append(bytes, generation);
     append(bytes, sequence);
     append(bytes, window.capture);
-    if (!window.region) append(bytes, window.refresh);
+    if (!has_regions) append(bytes, window.refresh);
     append(bytes, window.width);
     append(bytes, window.height);
-    if (const auto& rect = window.region) {
+    if (has_regions) {
+        const std::uint32_t channels = window.format + 2U;
         append(bytes, window.format);
-        append(bytes, std::uint16_t{1});
-        append(bytes, rect->x);
-        append(bytes, rect->y);
-        append(bytes, rect->width);
-        append(bytes, rect->height);
+        append(bytes, static_cast<std::uint16_t>(window.regions.size()));
+        for (const auto& rect : window.regions) {
+            append(bytes, rect.x);
+            append(bytes, rect.y);
+            append(bytes, rect.width);
+            append(bytes, rect.height);
+            append(bytes, rect.width * channels);
+        }
+        return bytes;
     }
     append(bytes, window.stride);
-    if (!window.region) append(bytes, window.format);
+    append(bytes, window.format);
     return bytes;
 }
 

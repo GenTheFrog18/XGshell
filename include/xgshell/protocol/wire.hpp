@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -10,6 +11,7 @@
 namespace xgshell::protocol {
 
 enum class Role { Client, Server };
+enum class MediaCodec : std::uint8_t { Raw = 0, Lz4 = 1, Zstd = 2 };
 
 enum class Opcode : std::uint16_t {
     Hello = 0x0001, Select = 0x0002, HelloAck = 0x0003, Launch = 0x0004,
@@ -36,6 +38,10 @@ bool valid_wire_text(std::string_view text);
 
 constexpr std::uint64_t core_capabilities = 0x3f;
 constexpr std::uint64_t lz4_capability = 0x40;
+constexpr std::uint64_t pipelined_regions_capability = 0x100;
+constexpr std::uint64_t zstd_capability = 0x200;
+constexpr std::uint64_t optional_capabilities =
+    lz4_capability | pipelined_regions_capability | zstd_capability;
 constexpr std::uint32_t header_size = 16;
 constexpr std::uint32_t chunk_prefix_size = 12;
 
@@ -58,6 +64,12 @@ struct Profile {
 constexpr Profile reference_profile{
     262144, 4096, 8294400, 33554432, 33554432, 2097152, 16384, 64, 16, 16, 32, 128, 1,
 };
+
+constexpr Profile goyshell_profile() noexcept {
+    auto p = reference_profile;
+    p.slots = 4;
+    return p;
+}
 
 bool valid_profile(const Profile& value);
 bool profile_at_most(const Profile& value, const Profile& ceiling);
@@ -103,6 +115,94 @@ struct ChunkPrefix {
     std::uint32_t bytes = 0;
 };
 
+struct OfferRegion {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t stride = 0;
+};
+
+struct ParsedOffer {
+    std::uint64_t id = 0;
+    std::uint8_t kind = 0;
+    MediaCodec codec = MediaCodec::Raw;
+    std::uint32_t encoded = 0;
+    std::uint32_t decoded = 0;
+    std::uint64_t source = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t sequence = 0;
+    std::uint64_t capture = 0;
+    std::uint64_t request = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t stride = 0;
+    std::uint8_t format = 0;
+    std::uint16_t hot_x = 0;
+    std::uint16_t hot_y = 0;
+    std::vector<OfferRegion> regions;
+};
+
+struct ParsedWindowMeta {
+    std::uint64_t event = 0;
+    std::uint64_t id = 0;
+    std::uint64_t epoch = 0;
+    std::uint8_t role = 0;
+    std::uint8_t state = 0;
+    std::uint16_t flags = 0;
+    std::uint64_t owner = 0;
+    std::uint64_t input_target = 0;
+    std::string_view title;
+    std::string_view wm_class;
+};
+
+struct ParsedWindowGeometry {
+    std::uint64_t event = 0;
+    std::uint64_t id = 0;
+    std::uint64_t epoch = 0;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    std::uint32_t root_width = 0;
+    std::uint32_t root_height = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+struct ParsedSourceInvalidate {
+    std::uint64_t event = 0;
+    std::uint64_t id = 0;
+    std::uint64_t old_epoch = 0;
+    std::uint64_t new_epoch = 0;
+    std::uint16_t reason = 0;
+};
+
+struct ParsedCursorState {
+    std::uint64_t event = 0;
+    std::uint64_t shape = 0;
+    std::uint64_t context = 0;
+    bool visible = false;
+};
+
+struct ParsedInput {
+    std::uint64_t request = 0;
+    std::uint64_t window = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t context = 0;
+    std::uint8_t kind = 0;
+    std::uint8_t space = 0;
+    std::uint16_t mods = 0;
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+    std::uint64_t related_request = 0;
+    std::uint16_t code = 0;
+    std::uint32_t keysym = 0;
+    std::uint32_t layout_group = 0;
+    std::uint8_t key_flags = 0;
+    std::int64_t dx = 0;
+    std::int64_t dy = 0;
+};
+
 std::string payload_for(const Hello& message);
 std::string payload_for(const Selection& message);
 std::string payload_for(const Acknowledgment& message);
@@ -112,6 +212,19 @@ WireError parse_hello(std::string_view bytes, Hello& result);
 WireError parse_selection(std::string_view bytes, Selection& result);
 WireError parse_ack(std::string_view bytes, Acknowledgment& result);
 WireError parse_launch(std::string_view bytes, const Profile& profile, LaunchRequest& result);
+
+[[nodiscard]] WireError validate_offer_payload(std::string_view payload, const Profile& profile,
+                                               std::uint64_t enabled);
+[[nodiscard]] std::expected<ParsedOffer, WireError> parse_offer(std::string_view payload,
+                                                                const Profile& profile,
+                                                                std::uint64_t enabled);
+[[nodiscard]] std::expected<ParsedWindowMeta, WireError> parse_window_meta(std::string_view payload,
+                                                                           const Profile& profile);
+[[nodiscard]] std::expected<ParsedWindowGeometry, WireError> parse_window_geometry(std::string_view payload,
+                                                                                   const Profile& profile);
+[[nodiscard]] std::expected<ParsedSourceInvalidate, WireError> parse_source_invalidate(std::string_view payload);
+[[nodiscard]] std::expected<ParsedCursorState, WireError> parse_cursor_state(std::string_view payload);
+[[nodiscard]] std::expected<ParsedInput, WireError> parse_input(std::string_view payload);
 
 WireError encode_frame(Opcode opcode, std::string_view payload, Role sender,
                        const Profile& profile, std::uint64_t enabled, std::string& frame);
@@ -123,8 +236,6 @@ struct FrameSink {
     std::function<WireError(std::string_view, bool last)> chunk_data;
 };
 
-// A single stream owner feeds bytes in order. Views are borrowed for the
-// duration of a callback. Callbacks must not feed the same reader again.
 class FrameReader {
 public:
     FrameReader(Role sender, Profile profile, std::uint64_t enabled = core_capabilities);

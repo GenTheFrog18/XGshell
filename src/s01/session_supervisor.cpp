@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <cstring>
+#include <mutex>
 #include <poll.h>
 #include <string>
 #include <utility>
@@ -23,7 +24,7 @@ namespace {
 class ScopedEnvironment {
 public:
     ScopedEnvironment(const char* name, const std::string& value)
-        : name_(name) {
+        : lock_(env_mutex()), name_(name) {
         const char* old = std::getenv(name);
         if (old) {
             had_old_ = true;
@@ -36,9 +37,19 @@ public:
         else ::unsetenv(name_.c_str());
     }
 private:
+    static std::mutex& env_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    std::lock_guard<std::mutex> lock_;
     std::string name_;
     std::string old_value_;
     bool had_old_ = false;
+};
+
+struct IgnoreX11Errors {
+    XErrorHandler previous = XSetErrorHandler([](Display*, XErrorEvent*) { return 0; });
+    ~IgnoreX11Errors() { XSetErrorHandler(previous); }
 };
 
 bool wm_properties_ready(Display* display, Window root) {
@@ -64,8 +75,8 @@ bool wm_properties_ready(Display* display, Window root) {
         if (data) XFree(data);
         return false;
     }
-    const Window supporting_window =
-        reinterpret_cast<const Window*>(data)[0];
+    Window supporting_window = None;
+    std::memcpy(&supporting_window, data, sizeof(supporting_window));
     XFree(data);
     if (supporting_window == None) return false;
 
@@ -73,10 +84,12 @@ bool wm_properties_ready(Display* display, Window root) {
     const int self_status = XGetWindowProperty(
         display, supporting_window, supporting, 0, 1, False, XA_WINDOW,
         &actual_type, &actual_format, &item_count, &bytes_after, &data);
+    Window self_window = None;
+    if (data && item_count >= 1) std::memcpy(&self_window, data, sizeof(self_window));
     const bool self_consistent =
         self_status == Success && data && actual_type == XA_WINDOW &&
         actual_format == 32 && item_count >= 1 &&
-        reinterpret_cast<const Window*>(data)[0] == supporting_window;
+        self_window == supporting_window;
     if (data) XFree(data);
     return self_consistent;
 }
@@ -141,6 +154,7 @@ bool authenticated_display(Display* display) {
 int run_readiness_probe(const char* mode) {
     if (std::strcmp(mode, "x") != 0 && std::strcmp(mode, "wm") != 0) return 2;
     const bool wm = std::strcmp(mode, "wm") == 0;
+    IgnoreX11Errors ignore_errors;
     std::unique_ptr<Display, decltype(&XCloseDisplay)> display(nullptr, XCloseDisplay);
     Window probe = None;
     for (;;) {
@@ -385,6 +399,7 @@ bool SessionSupervisor::wait_for_wm_ready(unsigned timeout_ms,
     }
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
+    IgnoreX11Errors ignore_errors;
     std::unique_ptr<Display, decltype(&XCloseDisplay)> display(nullptr, XCloseDisplay);
     Window probe = None;
     while (std::chrono::steady_clock::now() < deadline) {

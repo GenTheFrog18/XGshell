@@ -66,6 +66,34 @@ int main() {
         check(!compress_blocks(std::string(1024, 'z'), 10, pool), "encoded cap forces fallback");
         check(!compress_blocks(std::string(1024, 'z'), 1024, ReservationPool(24)), "budget forces fallback");
         check(pool.used() == 0, "failed attempts free all reservations");
+
+        // Verify reused compressor/decompressor and optional Zstd block codec.
+        BlockCompressor compressor;
+        BlockDecompressor decompressor;
+        const ReservationPool big_pool(4 * 1024 * 1024);
+        std::string sample(131072, 'x');
+        for (std::size_t i = 0; i < sample.size(); i += 97) sample[i] = static_cast<char>(i & 0xff);
+        const auto auto_lz4 = compressor.compress_auto(sample, sample.size(), big_pool, true, false);
+        check(auto_lz4 && auto_lz4->codec == MediaCodec::Lz4, "auto-selects LZ4 when Zstd disabled");
+        check(auto_lz4->charge.bytes() < sample.size() / 4, "shrunk LZ4 charge releases unused budget");
+        std::string out(sample.size(), '\0');
+        check(decompressor.decompress(auto_lz4->bytes, out, MediaCodec::Lz4) && out == sample, "reused LZ4 decode");
+
+        if (zstd_available()) {
+            const auto zstd_out = compressor.compress(sample, sample.size(), big_pool, MediaCodec::Zstd);
+            check(zstd_out && zstd_out->codec == MediaCodec::Zstd && zstd_out->bytes.size() < sample.size(),
+                  "Zstd compresses compressible payload");
+            check(zstd_out->charge.bytes() < sample.size() / 4, "shrunk Zstd charge releases unused budget");
+            std::fill(out.begin(), out.end(), '\0');
+            check(decompressor.decompress(zstd_out->bytes, out, MediaCodec::Zstd) && out == sample,
+                  "Zstd exact round trip");
+            check(!decompressor.decompress(zstd_out->bytes.substr(0, zstd_out->bytes.size() - 1), out, MediaCodec::Zstd),
+                  "Zstd rejects truncated block");
+            check(!decompressor.decompress(zstd_out->bytes, out, MediaCodec::Zstd, zstd_out->bytes.size() - 1),
+                  "Zstd enforces negotiated encoded_limit");
+            const auto auto_zstd = compressor.compress_auto(sample, sample.size(), big_pool, true, true);
+            check(auto_zstd && auto_zstd->codec == MediaCodec::Zstd, "auto prefers Zstd for large payloads");
+        }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

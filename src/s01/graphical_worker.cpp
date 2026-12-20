@@ -1,19 +1,26 @@
 #include "s01/local_worker.hpp"
 #include "s01/host_quota.hpp"
 #include "s01/transfer_deadline.hpp"
+#include "s01/unique_fd.hpp"
 
 #include "protocol/bytes.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/s04/presentation.hpp"
 
 #include <QApplication>
+#include <QMetaObject>
+#include <QTimer>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
-#include <mutex>
 #include <map>
+#include <mutex>
+#include <poll.h>
+#include <set>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace xgshell::s01::local {
 namespace {
@@ -22,23 +29,20 @@ using namespace protocol;
 using S = SessionStats;
 using namespace std::chrono_literals;
 
-// The protocol thread owns the ledger and assembly writes. The GUI thread
-// only reads complete bytes. A single atomic decides commit versus revocation
-// at the final GUI boundary, after the copy and before widget state changes.
+// Single atomic decides GUI commit versus protocol revocation at the final boundary.
 enum class Gate { Open, Revoked, Committed };
 struct Job {
-    // The I/O owner publishes assembly times before ready. The GUI
-    // publishes decode and commit times before gui_done.
     Deadline offered = Clock::now(), admitted{}, first_chunk{}, assembled{};
-    Deadline decoded_at{}, decode_start{}, committed_at{}, refresh_start{};
+    Deadline decode_start{}, decoded_at{}, commit_start{}, committed_at{}, refresh_start{};
     bool timed_out = false;
     s04::FullFrame frame;
     std::uint64_t transfer = 0;
     std::uint32_t length = 0;
     std::atomic<Gate> gate{Gate::Open};
-    std::atomic<bool> ready{false}, gui_done{false};
+    std::atomic<bool> decode_enqueued{false}, decode_done{false}, gui_done{false};
+    bool decode_ok = false;
     bool inspected = false;
-    bool prepared = false, accepted = false, first = false;
+    bool prepared = false, accepted = false, first = false, invalidated = false;
     std::shared_ptr<const s04::FullPermit> permit;
     bool cursor = false;
     unsigned hot_x = 0, hot_y = 0;
@@ -46,28 +50,37 @@ struct Job {
     Reservation loan;
     std::string bytes;
     std::string decoded;
-    std::uint32_t decoded_length = 0; // Zero for raw media.
-
-    std::optional<std::string_view> pixels() {
-        if (!decoded_length) return bytes;
-        if (!decompress_blocks(bytes, decoded)) return {};
-        return decoded;
-    }
+    std::size_t read = 0;
+    std::optional<TransferDeadline> deadline;
+    MediaCodec codec = MediaCodec::Raw;
+    std::uint32_t decoded_length = 0;
+    std::uint32_t encoded_limit = reference_profile.encoded;
 };
 
 class GraphicalWorker final : public WorkerBackend {
 public:
-    GraphicalWorker(std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start)
-        : pool_(local_media_mib * 1024U * 1024U), identity_(launch.id), start_(start),
+    GraphicalWorker(QApplication* app, std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start)
+        : app_(app), pool_(local_media_mib * 1024U * 1024U), identity_(launch.id), start_(start),
           show_damage_(launch.show_damage),
+          decoder_([this] { decoder_loop(); }),
           io_([this, link = std::move(channel), launch, start]() mutable {
               run(std::move(link), launch, start);
           }) {}
     ~GraphicalWorker() override {
         stop_reason_ = 2;
-        io_.join();
-        gui_.reset(); // Destroy widgets while their action queue still exists.
+        io_wake_.notify();
+        if (io_.joinable()) io_.join();
+        {
+            std::lock_guard<std::mutex> lock(decode_mutex_);
+            decoder_stop_ = true;
+        }
+        decode_cv_.notify_all();
+        if (decoder_.joinable()) decoder_.join();
+        gui_.reset(); // Destroy widgets on the GUI thread while action queue still exists.
     }
+
+    int wake_fd() const override { return ipc_wake_.fd(); }
+    void drain_wake() override { ipc_wake_.drain(); }
 
     SessionStats statistics() override {
         SessionStats copy;
@@ -86,102 +99,187 @@ public:
         state_.diagnostic.clear();
         return snapshot;
     }
+
     void service_gui() {
-        std::shared_ptr<Job> job;
+        std::vector<std::shared_ptr<Job>> active_jobs;
         std::deque<Notice> notices;
+        std::deque<std::shared_ptr<const s04::FullPermit>> stale_permits;
+        Profile profile{};
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            job = job_;
+            active_jobs.reserve(jobs_.size());
+            for (const auto& [_, job] : jobs_) active_jobs.push_back(job);
             notices.swap(notices_);
+            stale_permits.swap(stale_permits_);
+            profile = profile_;
         }
         if (!gui_ && !notices.empty()) {
             s04::PresentStatus status{};
-            gui_ = s04::Presentation::open(identity_, profile_, pool_, status, show_damage_);
+            gui_ = s04::Presentation::open(identity_, profile, pool_, status, show_damage_);
             if (!gui_) {
                 stop_reason_ = 4;
+                io_wake_.notify();
                 return;
             }
             gui_->on_action([this](s04::Action action) { enqueue(action); });
             gui_->on_close([this](auto id, auto epoch) { enqueue({id, epoch, 0, s04::ActionKind::Close}); });
         }
+        if (gui_) {
+            for (const auto& permit : stale_permits) gui_->cancel(permit);
+        }
         for (const auto& item : notices) {
             const auto& surface = item.surface;
             if (item.type == Opcode::CursorState) gui_->show_cursor(surface.id, surface.counted);
             else if (item.type == Opcode::WindowCreate) {
-                if (gui_->announce(surface) != s04::PresentStatus::Accepted) stop_reason_ = 4;
+                if (gui_->announce(surface) != s04::PresentStatus::Accepted) {
+                    stop_reason_ = 4;
+                    io_wake_.notify();
+                }
             } else if (item.type == Opcode::WindowDestroy) gui_->destroy(surface.id);
             else if (item.type == Opcode::SourceInvalidate) {
                 if (surface.active) gui_->update_surface(surface);
                 else gui_->withdraw(surface.id, surface.epoch);
+            } else if (item.type == Opcode::WindowMeta || item.type == Opcode::WindowGeometry) {
+                gui_->update_surface(surface);
+            } else if (item.type == Opcode::RequestState) {
+                gui_->refresh_result(surface.id, false);
             }
-            else if (item.type == Opcode::WindowMeta || item.type == Opcode::WindowGeometry) gui_->update_surface(surface);
-            else if (item.type == Opcode::RequestState) gui_->refresh_result(surface.id, false);
         }
-        if (job && gui_) service_widget(*job);
-        QApplication::processEvents(QEventLoop::AllEvents, 2);
+        if (!gui_) return;
+        for (const auto& job : active_jobs) {
+            if (!job->cursor && !job->inspected) prepare_widget(*job);
+        }
+        std::set<std::uint64_t> blocked_sources;
+        for (const auto& job : active_jobs) {
+            if (job->gui_done.load(std::memory_order_acquire)) continue;
+            if (job->cursor) {
+                commit_cursor(*job);
+                continue;
+            }
+            if (job->gate.load(std::memory_order_acquire) == Gate::Revoked) {
+                if (auto permit = copy_permit(*job)) gui_->cancel(permit);
+                job->gui_done.store(true, std::memory_order_release);
+                io_wake_.notify();
+                continue;
+            }
+            if (blocked_sources.count(job->frame.id)) continue;
+            if (job->decode_done.load(std::memory_order_acquire)) {
+                commit_widget(*job);
+            } else {
+                blocked_sources.insert(job->frame.id);
+            }
+        }
     }
+
     void stop(unsigned reason, Deadline) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (job_) {
-            auto expected = Gate::Open;
-            job_->gate.compare_exchange_strong(expected, Gate::Revoked);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [_, job] : jobs_) {
+                auto expected = Gate::Open;
+                job->gate.compare_exchange_strong(expected, Gate::Revoked);
+            }
         }
         unsigned expected = 0;
         stop_reason_.compare_exchange_strong(expected, reason);
+        io_wake_.notify();
+        wake_gui();
     }
 
 private:
-    void service_widget(Job& job) {
-        if (job.cursor) {
-            if (job.gui_done) return;
-            if (job.gate == Gate::Revoked) job.gui_done = true;
-            else if (job.ready) {
-                auto expected = Gate::Open;
-                const auto pixels = job.pixels();
-                job.accepted = pixels && job.gate.compare_exchange_strong(expected, Gate::Committed) &&
-                    gui_->prepare_cursor(job.frame.id, job.frame.width, job.frame.height, job.hot_x, job.hot_y,
-                                         *pixels, job.cursor_charge);
-                job.gui_done = true;
-            }
-            return;
+    void wake_gui() {
+        if (app_ && !gui_wake_pending_.exchange(true, std::memory_order_acq_rel)) {
+            QMetaObject::invokeMethod(app_, [this] {
+                gui_wake_pending_.store(false, std::memory_order_release);
+                service_gui();
+            }, Qt::QueuedConnection);
         }
-        if (!job.inspected) {
-            job.inspected = true;
-            s04::PreparedFull prepared{s04::PresentStatus::Stale, {}};
-            if (job.gate == Gate::Open) {
-                if (gui_->geometry(job.frame.id, job.frame.epoch, job.frame.width, job.frame.height) ==
-                    s04::PresentStatus::Accepted && (!job.frame.request ||
-                    gui_->expect_refresh(job.frame.id, job.frame.epoch, job.frame.request) == s04::PresentStatus::Accepted)) {
-                    prepared = gui_->prepare(job.frame);
-                }
+    }
+
+    std::shared_ptr<const s04::FullPermit> copy_permit(const Job& job) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return job.permit;
+    }
+
+    void decoder_loop() {
+        for (;;) {
+            std::shared_ptr<Job> job;
+            {
+                std::unique_lock<std::mutex> lock(decode_mutex_);
+                decode_cv_.wait(lock, [&] { return decoder_stop_ || !decode_queue_.empty(); });
+                if (decoder_stop_ && decode_queue_.empty()) return;
+                job = std::move(decode_queue_.front());
+                decode_queue_.pop_front();
             }
+            if (job->gate.load(std::memory_order_acquire) == Gate::Open) {
+                job->decode_start = Clock::now();
+                job->decode_ok = decompressor_.decompress(job->bytes, job->decoded, job->codec, job->encoded_limit);
+                job->decoded_at = Clock::now();
+            }
+            job->decode_done.store(true, std::memory_order_release);
+            wake_gui();
+            io_wake_.notify();
+        }
+    }
+
+    void prepare_widget(Job& job) {
+        job.inspected = true;
+        s04::PreparedFull prepared{s04::PresentStatus::Stale, {}};
+        if (job.gate.load(std::memory_order_acquire) == Gate::Open) {
+            if (gui_->geometry(job.frame.id, job.frame.epoch, job.frame.width, job.frame.height) ==
+                s04::PresentStatus::Accepted && (!job.frame.request ||
+                gui_->expect_refresh(job.frame.id, job.frame.epoch, job.frame.request) == s04::PresentStatus::Accepted)) {
+                prepared = gui_->prepare(job.frame);
+            }
+        }
+        {
             std::lock_guard<std::mutex> lock(mutex_);
-            job.permit = std::move(prepared.permit);
+            if (job.gate.load(std::memory_order_acquire) == Gate::Revoked) {
+                if (prepared.permit) gui_->cancel(prepared.permit);
+                job.gui_done.store(true, std::memory_order_release);
+            } else {
+                job.permit = std::move(prepared.permit);
+            }
             job.prepared = true;
         }
-        if (job.gui_done) return;
-        if (job.gate == Gate::Revoked) {
-            if (gui_ && job.permit) gui_->cancel(job.permit);
-            job.gui_done = true;
-        } else if (job.ready) {
-            job.decode_start = Clock::now();
-            const auto pixels = job.pixels();
-            job.decoded_at = Clock::now();
-            if (!pixels) {
-                gui_->cancel(job.permit);
-                job.gui_done = true;
-                return;
-            }
-            const auto result = gui_->commit(job.permit, *pixels, [&] {
-                auto expected = Gate::Open;
-                return job.gate.compare_exchange_strong(expected, Gate::Committed);
-            });
-            job.committed_at = Clock::now();
-            job.accepted = result.status == s04::PresentStatus::Accepted;
-            job.first = result.first.has_value();
-            if (job.frame.request && job.accepted) gui_->refresh_result(job.frame.id, true);
-            job.gui_done = true;
+        io_wake_.notify();
+    }
+
+    void commit_cursor(Job& job) {
+        if (job.gate.load(std::memory_order_acquire) == Gate::Revoked) {
+            job.gui_done.store(true, std::memory_order_release);
+            io_wake_.notify();
+            return;
         }
+        if (!job.decode_done.load(std::memory_order_acquire)) return;
+        auto expected = Gate::Open;
+        const std::string_view pixels = job.decoded_length ? std::string_view(job.decoded) : std::string_view(job.bytes);
+        job.accepted = job.decode_ok && job.gate.compare_exchange_strong(expected, Gate::Committed) &&
+            gui_->prepare_cursor(job.frame.id, job.frame.width, job.frame.height, job.hot_x, job.hot_y,
+                                 pixels, job.cursor_charge);
+        job.gui_done.store(true, std::memory_order_release);
+        io_wake_.notify();
+    }
+
+    void commit_widget(Job& job) {
+        auto permit = copy_permit(job);
+        if (!job.decode_ok || !permit) {
+            if (permit) gui_->cancel(permit);
+            job.gui_done.store(true, std::memory_order_release);
+            io_wake_.notify();
+            return;
+        }
+        const std::string_view pixels = job.decoded_length ? std::string_view(job.decoded) : std::string_view(job.bytes);
+        job.commit_start = Clock::now();
+        const auto result = gui_->commit(permit, pixels, [&] {
+            auto expected = Gate::Open;
+            return job.gate.compare_exchange_strong(expected, Gate::Committed);
+        });
+        job.committed_at = Clock::now();
+        job.accepted = result.status == s04::PresentStatus::Accepted;
+        job.first = result.first.has_value();
+        if (job.frame.request && job.accepted) gui_->refresh_result(job.frame.id, true);
+        job.gui_done.store(true, std::memory_order_release);
+        io_wake_.notify();
     }
 
     static s04::SurfaceRole surface_role(unsigned role) {
@@ -206,27 +304,35 @@ private:
     };
 
     WireError notice(Opcode type, const s04::Surface& surface) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (notices_.size() >= 128) return WireError::TransferResource;
-        notices_.push_back({type, surface});
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (notices_.size() >= 128) return WireError::TransferResource;
+            notices_.push_back({type, surface});
+        }
+        wake_gui();
         return WireError::None;
     }
 
     void enqueue(s04::Action action) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        // Only unpublished consecutive motion may be coalesced.
-        if (!actions_.empty() && action.kind == s04::ActionKind::Motion) {
-            auto& last = actions_.back();
-            if (last.kind == action.kind && last.id == action.id && last.context == action.context) {
-                last = action;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            // Only unpublished consecutive motion may be coalesced.
+            if (!actions_.empty() && action.kind == s04::ActionKind::Motion) {
+                auto& last = actions_.back();
+                if (last.kind == action.kind && last.id == action.id && last.context == action.context) {
+                    last = action;
+                    io_wake_.notify();
+                    return;
+                }
+            }
+            if (actions_.size() >= 128) {
+                stop_reason_ = 4;
+                io_wake_.notify();
                 return;
             }
+            actions_.push_back(action);
         }
-        if (actions_.size() >= 128) {
-            stop_reason_ = 4;
-            return;
-        }
-        actions_.push_back(action);
+        io_wake_.notify();
     }
 
     void send_action(SessionController& peer, Deadline now) {
@@ -311,75 +417,106 @@ private:
         }
     }
 
-    WireError window_fact(Opcode opcode, std::string_view payload) {
+    void revoke_source_jobs(std::uint64_t source_id) {
+        bool any = false;
+        for (const auto& [_, job] : jobs_) {
+            if (!job->cursor && job->frame.id == source_id) {
+                job->invalidated = true;
+                auto expected = Gate::Open;
+                job->gate.compare_exchange_strong(expected, Gate::Revoked);
+                any = true;
+            }
+        }
+        if (any) wake_gui();
+    }
+
+    WireError window_fact(Opcode opcode, std::string_view payload, const Profile& limits) {
         Reader reader(payload);
         const auto event = reader.u64();
         if (event != last_event_ + 1) return WireError::InvalidState;
         last_event_ = event;
         if (opcode == Opcode::ManagedCount) return WireError::None;
         if (opcode == Opcode::CursorState) {
+            const auto parsed = parse_cursor_state(payload);
+            if (!parsed) return parsed.error();
             s04::Surface cursor;
-            cursor.id = reader.u64();
-            reader.u64();
-            cursor.counted = reader.u8();
+            cursor.id = parsed->shape;
+            cursor.counted = parsed->visible;
             return notice(opcode, cursor);
         }
-        const auto id = reader.u64(), epoch = reader.u64();
-        if (opcode == Opcode::WindowCreate) {
-            if (views_.size() >= 32 || id <= newest_) return WireError::InvalidState;
-            newest_ = id;
-            auto& surface = views_[id].surface;
-            surface.id = id;
-            surface.epoch = epoch;
-        }
-        const auto found = views_.find(id);
-        if (found == views_.end() || epoch != found->second.surface.epoch) return WireError::InvalidState;
-        auto& view = found->second;
-        auto& surface = view.surface;
-        surface.context = event;
         if (opcode == Opcode::WindowCreate || opcode == Opcode::WindowMeta) {
-            const auto role = reader.u8(), state = reader.u8();
-            const auto flags = reader.u16();
-            surface.role = surface_role(role);
-            surface.counted = flags & 4;
-            surface.modal = flags & 2;
-            surface.owner = reader.u64();
-            // Validate remote ownership before making native transient links.
-            for (auto ancestor = surface.owner; ancestor; ) {
-                if (ancestor == id) return WireError::InvalidState;
+            const auto parsed = parse_window_meta(payload, limits);
+            if (!parsed) return parsed.error();
+            if (opcode == Opcode::WindowCreate) {
+                if (views_.size() >= limits.managed + limits.ephemeral || parsed->id <= newest_) {
+                    return WireError::InvalidState;
+                }
+                newest_ = parsed->id;
+                auto& surface = views_[parsed->id].surface;
+                surface.id = parsed->id;
+                surface.epoch = parsed->epoch;
+            }
+            const auto found = views_.find(parsed->id);
+            if (found == views_.end() || parsed->epoch != found->second.surface.epoch) {
+                return WireError::InvalidState;
+            }
+            auto& view = found->second;
+            auto& surface = view.surface;
+            surface.context = event;
+            surface.role = surface_role(parsed->role);
+            surface.counted = (parsed->flags & 4) != 0;
+            surface.modal = (parsed->flags & 2) != 0;
+            surface.owner = parsed->owner;
+            for (auto ancestor = surface.owner; ancestor;) {
+                if (ancestor == parsed->id) return WireError::InvalidState;
                 const auto parent = views_.find(ancestor);
                 if (parent == views_.end()) return WireError::InvalidState;
                 ancestor = parent->second.surface.owner;
             }
-            reader.take(30);
-            surface.title = reader.counted();
-            surface.active = state == 1;
+            surface.title = std::string(parsed->title);
+            surface.active = parsed->state == 1;
             if (!surface.active) view.width = view.height = 0;
             return notice(opcode, surface);
         }
         if (opcode == Opcode::WindowGeometry) {
-            if (view.width) return WireError::InvalidState;
-            surface.x = reader.i32();
-            surface.y = reader.i32();
-            reader.take(8);
-            view.width = reader.u32();
-            view.height = reader.u32();
-            return notice(opcode, surface);
-        }
-        if (job_ && !job_->cursor && job_->frame.id == id) {
-            invalidated_ = true;
-            auto expected = Gate::Open;
-            job_->gate.compare_exchange_strong(expected, Gate::Revoked);
+            const auto parsed = parse_window_geometry(payload, limits);
+            if (!parsed) return parsed.error();
+            const auto found = views_.find(parsed->id);
+            if (found == views_.end() || parsed->epoch != found->second.surface.epoch || found->second.width) {
+                return WireError::InvalidState;
+            }
+            auto& view = found->second;
+            view.surface.context = event;
+            view.surface.x = parsed->x;
+            view.surface.y = parsed->y;
+            view.width = parsed->width;
+            view.height = parsed->height;
+            return notice(opcode, view.surface);
         }
         if (opcode == Opcode::SourceInvalidate) {
-            surface.epoch = reader.u64();
-            surface.active = reader.u16() == 1; // Geometry changes invalidate pixels without unmapping the widget.
-            if (surface.epoch <= epoch) return WireError::InvalidState;
+            const auto parsed = parse_source_invalidate(payload);
+            if (!parsed) return parsed.error();
+            const auto found = views_.find(parsed->id);
+            if (found == views_.end() || parsed->old_epoch != found->second.surface.epoch) {
+                return WireError::InvalidState;
+            }
+            revoke_source_jobs(parsed->id);
+            auto& view = found->second;
+            view.surface.context = event;
+            view.surface.epoch = parsed->new_epoch;
+            view.surface.active = parsed->reason == 1;
             view.width = view.height = 0;
             clear_refresh(view);
             view.awaiting = true;
+            return notice(opcode, view.surface);
         }
-        const auto error = notice(opcode, surface);
+        const auto id = reader.u64(), epoch = reader.u64();
+        const auto found = views_.find(id);
+        if (found == views_.end() || epoch != found->second.surface.epoch) return WireError::InvalidState;
+        auto& view = found->second;
+        view.surface.context = event;
+        revoke_source_jobs(id);
+        const auto error = notice(opcode, view.surface);
         if (opcode == Opcode::WindowDestroy) {
             clear_refresh(view);
             views_.erase(found);
@@ -415,89 +552,126 @@ private:
         }
         case Opcode::WindowMeta: case Opcode::CursorState:
         case Opcode::WindowCreate: case Opcode::WindowGeometry: case Opcode::WindowDestroy:
-        case Opcode::SourceInvalidate: case Opcode::ManagedCount:
-            if (!last_event_) profile_ = peer.selection()->effective;
-            return window_fact(opcode, payload);
+        case Opcode::SourceInvalidate: case Opcode::ManagedCount: {
+            const auto& limits = peer.selection()->effective;
+            if (!last_event_) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                profile_ = limits;
+            }
+            return window_fact(opcode, payload, limits);
+        }
         case Opcode::Offer: {
-            Reader reader(payload);
-            const auto id = reader.u64();
-            const auto* info = peer.transfers()->descriptor(id);
-            if (job_ || !info) return WireError::InvalidState;
+            const auto& sel = *peer.selection();
+            const auto parsed = parse_offer(payload, sel.effective, sel.enabled);
+            if (!parsed) return parsed.error();
+            const auto& offer = *parsed;
+            const auto* info = peer.transfers()->descriptor(offer.id);
+            if (!info || jobs_.count(offer.id) || jobs_.size() >= sel.effective.slots) return WireError::InvalidState;
             if (info->kind == MediaKind::Cursor) {
                 auto job = std::make_shared<Job>();
                 job->cursor = true;
-                job->transfer = id;
-                job->length = info->encoded;
-                job->decoded_length = info->compressed ? info->decoded : 0;
-                job->frame.id = info->source;
-                job->frame.width = info->width;
-                job->frame.height = info->height;
-                reader.take(40);
-                job->hot_x = reader.u16();
-                job->hot_y = reader.u16();
-                job->cursor_charge = pool_.reserve(3ULL * info->decoded);
+                job->transfer = offer.id;
+                job->length = offer.encoded;
+                job->codec = offer.codec;
+                job->decoded_length = offer.codec != MediaCodec::Raw ? offer.decoded : 0;
+                job->encoded_limit = sel.effective.encoded;
+                job->frame.id = offer.source;
+                job->frame.width = offer.width;
+                job->frame.height = offer.height;
+                job->hot_x = offer.hot_x;
+                job->hot_y = offer.hot_y;
+                job->cursor_charge = pool_.reserve(3ULL * offer.decoded);
                 job->prepared = true;
-                invalidated_ = false;
-                std::lock_guard<std::mutex> lock(mutex_);
-                job_ = std::move(job);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    jobs_.emplace(offer.id, std::move(job));
+                }
                 return WireError::None;
             }
-            const auto found = views_.find(info->source);
+            const auto found = views_.find(offer.source);
             if (found == views_.end()) return WireError::InvalidState;
             auto& view = found->second;
-            if (info->epoch != view.surface.epoch || (info->request && view.refresh != info->request) ||
-                info->width != view.width || info->height != view.height || !view.width) return WireError::InvalidState;
-            invalidated_ = false;
-            const bool region = info->kind == MediaKind::Region;
-            reader.take(region ? 60 : 68);
-            const auto stride = region ? 0 : reader.u32();
-            const auto format = reader.u8();
+            if (offer.epoch != view.surface.epoch || (offer.request && view.refresh != offer.request) ||
+                offer.width != view.width || offer.height != view.height || !view.width) return WireError::InvalidState;
             auto job = std::make_shared<Job>();
-            job->transfer = id;
-            job->length = info->encoded;
-            job->decoded_length = info->compressed ? info->decoded : 0;
-            if (info->request) job->refresh_start = view.refresh_start;
-            job->frame = {identity_, info->source, info->epoch, info->generation, info->sequence,
-                          info->capture, info->request, info->width, info->height, stride,
-                          format == 2 ? s04::FullFrame::Format::PremultipliedRgba32 : s04::FullFrame::Format::Rgb24};
-            if (region) {
-                const auto count = reader.u16(); // Already bounded by the wire validator.
-                job->frame.regions.reserve(count);
-                for (unsigned i = 0; i < count; ++i) {
-                    job->frame.regions.push_back({reader.u32(), reader.u32(), reader.u32(), reader.u32(), reader.u32()});
+            job->transfer = offer.id;
+            job->length = offer.encoded;
+            job->codec = offer.codec;
+            job->decoded_length = offer.codec != MediaCodec::Raw ? offer.decoded : 0;
+            job->encoded_limit = sel.effective.encoded;
+            if (offer.request) job->refresh_start = view.refresh_start;
+            job->frame = {identity_, offer.source, offer.epoch, offer.generation, offer.sequence,
+                          offer.capture, offer.request, offer.width, offer.height, offer.stride,
+                          offer.format == 2 ? s04::FullFrame::Format::PremultipliedRgba32
+                                            : s04::FullFrame::Format::Rgb24};
+            if (!offer.regions.empty()) {
+                job->frame.regions.reserve(offer.regions.size());
+                for (const auto& r : offer.regions) {
+                    job->frame.regions.push_back({r.x, r.y, r.width, r.height, r.stride});
                 }
             }
-            if (!reader.done()) return WireError::InvalidPayload;
-            std::lock_guard<std::mutex> lock(mutex_);
-            job_ = std::move(job);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                jobs_.emplace(offer.id, std::move(job));
+            }
+            wake_gui();
             return WireError::None;
         }
-        case Opcode::End:
-            if (!job_) return WireError::InvalidState;
-            // End was validated by the ledger. Further application bytes
-            // cannot touch the assembly shared with the GUI.
-            job_->assembled = Clock::now();
-            job_->ready = true;
-            return WireError::None;
-        case Opcode::Abort:
-            if (job_) {
-                auto expected = Gate::Open;
-                job_->gate.compare_exchange_strong(expected, Gate::Revoked);
+        case Opcode::End: {
+            const auto id = Reader(payload).u64();
+            const auto it = jobs_.find(id);
+            if (it == jobs_.end()) return WireError::InvalidState;
+            auto& job = it->second;
+            // End was validated by the ledger so assembly bytes are now immutable.
+            job->assembled = Clock::now();
+            if (!job->decoded_length) {
+                job->decode_ok = true;
+                job->decode_done.store(true, std::memory_order_release);
+                wake_gui();
+            } else {
+                job->decode_enqueued.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(decode_mutex_);
+                    decode_queue_.push_back(job);
+                }
+                decode_cv_.notify_one();
             }
             return WireError::None;
+        }
+        case Opcode::Abort: {
+            const auto id = Reader(payload).u64();
+            const auto it = jobs_.find(id);
+            if (it != jobs_.end()) {
+                auto expected = Gate::Open;
+                it->second->gate.compare_exchange_strong(expected, Gate::Revoked);
+                wake_gui();
+            }
+            return WireError::None;
+        }
 
         default: return WireError::None;
         }
     }
 
-    void service_transfer(SessionController& peer, Deadline now) {
-        if (!job_ || peer.ended()) return;
-        auto& job = *job_;
+    void service_transfers(SessionController& peer, Deadline now) {
+        if (jobs_.empty() || peer.ended()) return;
+        std::vector<std::uint64_t> ids;
+        ids.reserve(jobs_.size());
+        for (const auto& [id, _] : jobs_) ids.push_back(id);
+        for (const auto id : ids) {
+            if (peer.ended()) return;
+            const auto it = jobs_.find(id);
+            if (it == jobs_.end()) continue;
+            service_single_transfer(peer, *it->second, now);
+        }
+    }
+
+    void service_single_transfer(SessionController& peer, Job& job, Deadline now) {
         auto* ledger = peer.transfers();
         const auto progress = ledger->progress(job.transfer);
         if (!progress) return;
-        if (!deadline_) deadline_.emplace(now);
-        const auto limit = deadline_->observe(*progress, now);
+        if (!job.deadline) job.deadline.emplace(now);
+        const auto limit = job.deadline->observe(*progress, now);
         if (limit != MediaDeadline::Live && !job.timed_out) {
             job.timed_out = true;
             ++timeouts_;
@@ -506,10 +680,10 @@ private:
             peer.media_failure(limit == MediaDeadline::Timeout ? 9 : 10, now);
             return;
         }
-        const bool stop = peer.stopping() || invalidated_ || limit == MediaDeadline::Cancel;
+        const bool stop = peer.stopping() || job.invalidated || limit == MediaDeadline::Cancel;
         if (stop) {
             auto expected = Gate::Open;
-            job.gate.compare_exchange_strong(expected, Gate::Revoked);
+            if (job.gate.compare_exchange_strong(expected, Gate::Revoked)) wake_gui();
         }
         if (!progress->admitted) {
             const bool lost_dependency = (!views_.count(job.frame.id) || views_.at(job.frame.id).awaiting) && !job.frame.regions.empty();
@@ -527,13 +701,17 @@ private:
                 peer.media_control({Opcode::Reject, job.transfer, 0,
                                     stop ? MediaReason::Canceled : job.frame.regions.empty() ? MediaReason::Resource
                                                                                            : MediaReason::Dependency}, now);
-                job.gate = Gate::Revoked;
+                job.gate.store(Gate::Revoked, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (job.permit) stale_permits_.push_back(std::exchange(job.permit, {}));
+                }
+                wake_gui();
                 finish_transfer(peer, job, false, now, S::Rejected);
                 return;
             }
             job.loan = ledger->hold_object(job.transfer);
-            // Construct at the final size. Growing an empty string in place
-            // may overallocate for small compressed regions.
+            // Construct at exact size so small compressed regions do not overallocate capacity.
             job.bytes = std::string(job.length, '\0');
             job.decoded = std::string(job.decoded_length, '\0');
             const auto heap_capacity = [](const std::string& buffer) {
@@ -546,15 +724,20 @@ private:
             if (peer.media_control({Opcode::Admit, job.transfer}, now)) job.admitted = Clock::now();
             return;
         }
-        if (stop && !progress->canceled && job.gate == Gate::Revoked && !progress->barrier) {
+        if (stop && !progress->canceled && job.gate.load(std::memory_order_acquire) == Gate::Revoked && !progress->barrier) {
             if (!peer.media_control({Opcode::Cancel, job.transfer, 0, MediaReason::Canceled}, now)) return;
         }
         if (progress->complete > progress->credited) {
             if (!peer.media_control({Opcode::CreditReturn, job.transfer, progress->complete}, now)) return;
         }
-        if (!progress->barrier || !job.gui_done) return;
+        const bool decode_ready = !job.decode_enqueued.load(std::memory_order_acquire) ||
+            job.decode_done.load(std::memory_order_acquire);
+        if (!progress->barrier || !job.gui_done.load(std::memory_order_acquire) || !decode_ready) return;
+        const auto permit = copy_permit(job);
         const bool accepted = !progress->canceled && job.accepted &&
-            ledger->present(job.transfer, job.cursor ? job.cursor_charge : job.permit->reservation(), [](const MediaOffer&) { return true; }) == WireError::None;
+            (job.cursor || static_cast<bool>(permit)) &&
+            ledger->present(job.transfer, job.cursor ? job.cursor_charge : permit->reservation(),
+                            [](const MediaOffer&) { return true; }) == WireError::None;
         std::string{}.swap(job.bytes);
         std::string{}.swap(job.decoded);
         job.loan = {};
@@ -566,7 +749,10 @@ private:
             : accepted ? MediaOutcome::Accepted : MediaOutcome::Rejected;
         const auto reason = progress->canceled ? MediaReason::Canceled : accepted ? MediaReason::None : MediaReason::Decode;
         const bool settled = peer.media_control({Opcode::Settled, job.transfer, progress->complete, reason, outcome}, now);
-        job.permit.reset(); // Persistent Qt backing keeps its own copy of the charge.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job.permit.reset(); // Persistent Qt backing keeps its own copy of the charge.
+        }
         if (settled && accepted && job.first) peer.first_content_accepted(now);
         finish_transfer(peer, job, accepted, now, progress->canceled ? S::Canceled : S::Discarded);
     }
@@ -574,14 +760,14 @@ private:
     void finish_transfer(SessionController& peer, const Job& job, bool accepted, Deadline now, S::Field unsuccessful) {
         const bool region = !job.frame.regions.empty();
         auto found = views_.find(job.frame.id);
-        if (!job.cursor && found != views_.end() && !invalidated_) {
+        if (!job.cursor && found != views_.end() && !job.invalidated) {
             if (!region && accepted) found->second.awaiting = false;
             if (job.frame.request) {
                 clear_refresh(found->second);
                 if (!accepted) notice(Opcode::RequestState, found->second.surface);
             }
         }
-        if (region && !accepted && found != views_.end() && !found->second.awaiting && !peer.stopping() && !peer.ended() && !invalidated_) {
+        if (region && !accepted && found != views_.end() && !found->second.awaiting && !peer.stopping() && !peer.ended() && !job.invalidated) {
             found->second.awaiting = true;
             std::string request;
             append(request, job.frame.id);
@@ -590,6 +776,7 @@ private:
             append(request, std::uint16_t{3}); // Lost update dependency.
             peer.publish(Opcode::ResyncRequired, request, now);
         }
+        const auto transfer_id = job.transfer;
         std::lock_guard<std::mutex> lock(mutex_);
         if (!job.cursor) {
             if (job.admitted != Deadline{}) stats_.times[S::Admission].add(job.admitted - job.offered);
@@ -606,7 +793,7 @@ private:
                     stats_[S::Lz4Encoded] += job.length;
                     stats_.times[S::Decode].add(job.decoded_at - job.decode_start);
                 }
-                stats_.times[S::Commit].add(job.committed_at - job.decoded_at);
+                stats_.times[S::Commit].add(job.committed_at - job.commit_start);
                 if (job.first) {
                     stats_[S::FirstCommit] = std::chrono::duration_cast<std::chrono::microseconds>(
                         job.committed_at - start_).count();
@@ -614,9 +801,7 @@ private:
                 if (job.frame.request) stats_.times[S::Refresh].add(job.committed_at - job.refresh_start);
             }
         }
-        job_.reset();
-        read_ = 0;
-        deadline_.reset();
+        jobs_.erase(transfer_id);
     }
 
     void snapshot(SshChannel& channel, SessionController& peer, bool debug) {
@@ -645,55 +830,79 @@ private:
             state.detail = "SSH stream closed; check destination, host trust and authentication";
         }
         if (debug) state.diagnostic = channel.take_diagnostics();
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto now = Clock::now();
-        const auto us = [](Clock::duration d) {
-            return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
-        };
-        stats_[S::Uptime] = us(now - start_);
-        stats_[S::Stopping] = state.stopping;
-        stats_[S::Failure] = static_cast<unsigned>(peer.failure());
-        const auto& traffic = peer.traffic();
-        stats_[S::Received] = traffic.received;
-        stats_[S::Sent] = traffic.sent;
-        stats_[S::Heartbeats] = traffic.challenges;
-        stats_[S::HeartbeatTimeouts] = traffic.timeouts;
-        if (traffic.replies > stats_.times[S::Heartbeat].total)
-            stats_.times[S::Heartbeat].add(traffic.last_round_trip);
-        stats_[S::Refreshes] = refreshes_;
-        stats_[S::RefreshPending] = refresh_pending_;
-        stats_[S::Warnings] = warnings_;
-        stats_[S::RemoteError] = peer.peer_error() ? peer.peer_error()->code : 0;
-        stats_[S::TransferTimeouts] = timeouts_;
-        stats_[S::Pending] = job_ != nullptr;
-        stats_[S::PendingBytes] = job_ ? job_->length : 0;
-        stats_[S::PendingAge] = job_ ? us(now - job_->offered) : 0;
-        if (auto* ledger = peer.transfers()) {
-            stats_[S::Available] = ledger->available();
-            stats_[S::Outstanding] = peer.selection()->effective.credit - ledger->available();
+        bool notify_ipc = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto now = Clock::now();
+            const auto us = [](Clock::duration d) {
+                return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+            };
+            stats_[S::Uptime] = us(now - start_);
+            stats_[S::Stopping] = state.stopping;
+            stats_[S::Failure] = static_cast<unsigned>(peer.failure());
+            const auto& traffic = peer.traffic();
+            stats_[S::Received] = traffic.received;
+            stats_[S::Sent] = traffic.sent;
+            stats_[S::Heartbeats] = traffic.challenges;
+            stats_[S::HeartbeatTimeouts] = traffic.timeouts;
+            if (traffic.replies > stats_.times[S::Heartbeat].total)
+                stats_.times[S::Heartbeat].add(traffic.last_round_trip);
+            stats_[S::Refreshes] = refreshes_;
+            stats_[S::RefreshPending] = refresh_pending_;
+            stats_[S::Warnings] = warnings_;
+            stats_[S::RemoteError] = peer.peer_error() ? peer.peer_error()->code : 0;
+            stats_[S::TransferTimeouts] = timeouts_;
+            stats_[S::Pending] = !jobs_.empty();
+            std::uint64_t pending_bytes = 0;
+            std::uint64_t oldest_age = 0;
+            for (const auto& [_, job] : jobs_) {
+                pending_bytes += job->length;
+                oldest_age = std::max<std::uint64_t>(oldest_age, static_cast<std::uint64_t>(us(now - job->offered)));
+            }
+            stats_[S::PendingBytes] = pending_bytes;
+            stats_[S::PendingAge] = oldest_age;
+            if (auto* ledger = peer.transfers()) {
+                stats_[S::Available] = ledger->available();
+                stats_[S::Outstanding] = peer.selection()->effective.credit - ledger->available();
+            }
+            notify_ipc = state.ended || !state.diagnostic.empty() || state.stage != state_.stage ||
+                state.accepted_content != state_.accepted_content || state.stopping != state_.stopping ||
+                state.error != state_.error || state.stop_request != state_.stop_request;
+            state_ = std::move(state);
         }
-        state_ = std::move(state);
+        if (notify_ipc) ipc_wake_.notify();
     }
 
     void run(std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start) {
         try {
             Hello capabilities;
+            capabilities.ceiling = goyshell_profile();
+            capabilities.supported |= pipelined_regions_capability;
             if (lz4_available()) capabilities.supported |= lz4_capability;
+            if (zstd_available()) capabilities.supported |= zstd_capability;
             SessionController peer(Role::Client, start, launch.timing, launch.request, capabilities);
             FrameSink sink;
             sink.frame = [&](const Header& header, std::string_view body) {
                 return on_frame(peer, header.opcode, body);
             };
             sink.begin_chunk = [&](const ChunkPrefix& chunk) {
-                if (!job_ || chunk.transfer != job_->transfer || chunk.offset != read_ ||
-                    chunk.bytes > job_->bytes.size() - read_) return WireError::TransferState;
+                const auto it = jobs_.find(chunk.transfer);
+                if (it == jobs_.end()) return WireError::TransferState;
+                auto& job = *it->second;
+                if (chunk.offset != job.read || chunk.bytes > job.bytes.size() - job.read) {
+                    return WireError::TransferState;
+                }
+                active_chunk_transfer_ = chunk.transfer;
                 return WireError::None;
             };
             sink.chunk_data = [&](std::string_view data, bool) {
-                if (!job_ || data.size() > job_->bytes.size() - read_) return WireError::TransferState;
-                if (!read_) job_->first_chunk = Clock::now();
-                std::memcpy(job_->bytes.data() + read_, data.data(), data.size());
-                read_ += data.size();
+                const auto it = jobs_.find(active_chunk_transfer_);
+                if (it == jobs_.end()) return WireError::TransferState;
+                auto& job = *it->second;
+                if (data.size() > job.bytes.size() - job.read) return WireError::TransferState;
+                if (!job.read) job.first_chunk = Clock::now();
+                std::memcpy(job.bytes.data() + job.read, data.data(), data.size());
+                job.read += data.size();
                 return WireError::None;
             };
             peer.enable_media(pool_, std::move(sink));
@@ -702,22 +911,43 @@ private:
                 if (const auto stop = stop_reason_.load()) peer.request_stop(stop, now);
                 send_action(peer, now);
                 advance_client(*channel, peer, now);
-                service_transfer(peer, now);
-                // A transfer deadline can end the session after the normal
-                // I/O pass. Reap SSH before publishing the terminal status.
+                service_transfers(peer, now);
+                if (!peer.ended() && !peer.outgoing().empty()) advance_client(*channel, peer, Clock::now());
+                // Reap SSH before publishing terminal status when a transfer deadline ends the session.
                 if (peer.ended() && !peer.local_cleanup_complete().has_value()) {
-                    advance_client(*channel, peer, now);
+                    advance_client(*channel, peer, Clock::now());
                 }
                 snapshot(*channel, peer, launch.request.debug);
-                if (!peer.ended()) std::this_thread::sleep_for(2ms);
+                if (!peer.ended()) {
+                    bool has_actions = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        has_actions = !actions_.empty();
+                    }
+                    const int timeout_ms = (has_actions && peer.started() && !peer.stopping() && peer.outgoing().empty()) ? 0 : 20;
+                    pollfd fds[] = {
+                        {channel->protocol_fd(), static_cast<short>(POLLIN | (!peer.outgoing().empty() ? POLLOUT : 0)), 0},
+                        {channel->diagnostics_fd(), POLLIN, 0},
+                        {io_wake_.fd(), POLLIN, 0},
+                    };
+                    const int ready = ::poll(fds, 3, timeout_ms);
+                    if (ready > 0 && (fds[2].revents & POLLIN)) io_wake_.drain();
+                }
             } while (!peer.ended());
         } catch (...) {
             channel->stop();
-            std::lock_guard<std::mutex> lock(mutex_);
-            state_.ended = true;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                state_.ended = true;
+            }
+            ipc_wake_.notify();
         }
     }
 
+    QApplication* app_ = nullptr;
+    std::atomic<bool> gui_wake_pending_{false};
+    EventFd io_wake_;
+    EventFd ipc_wake_;
     ReservationPool pool_;
     s04::SessionIdentity identity_;
     const Deadline start_;
@@ -725,20 +955,25 @@ private:
     SessionStats stats_;
     std::uint64_t refreshes_ = 0, refresh_pending_ = 0, timeouts_ = 0, warnings_ = 0;
     std::mutex mutex_;
-    std::shared_ptr<Job> job_;
+    std::map<std::uint64_t, std::shared_ptr<Job>> jobs_;
     WorkerState state_;
     std::atomic<unsigned> stop_reason_{0};
     std::unique_ptr<s04::Presentation> gui_;
+    BlockDecompressor decompressor_;
+    std::mutex decode_mutex_;
+    std::condition_variable decode_cv_;
+    std::deque<std::shared_ptr<Job>> decode_queue_;
+    bool decoder_stop_ = false;
     std::deque<s04::Action> actions_;
     std::deque<Notice> notices_;
+    std::deque<std::shared_ptr<const s04::FullPermit>> stale_permits_;
     std::map<std::pair<bool, unsigned>, std::uint64_t> held_;
     std::map<std::uint64_t, s04::Action> pending_;
     std::map<std::uint64_t, View> views_;
     Profile profile_{};
     std::uint64_t last_event_ = 0, newest_ = 0;
-    bool invalidated_ = false;
-    std::size_t read_ = 0;
-    std::optional<TransferDeadline> deadline_;
+    std::uint64_t active_chunk_transfer_ = 0;
+    std::thread decoder_;
     std::thread io_;
 };
 
@@ -752,11 +987,10 @@ int run_graphical_worker(Connection launcher, const LaunchOptions& launch,
     qputenv("QT_QPA_PLATFORM", "xcb");
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
-    GraphicalWorker backend(std::move(channel), launch, start);
+    GraphicalWorker backend(&app, std::move(channel), launch, start);
     std::atomic<bool> finished{false};
     int result = 1;
-    // A slow paint must not prevent terminal loss from reaching the SSH
-    // owner. The GUI, local IPC, and protocol keep separate event loops.
+    // Separate GUI, IPC, and protocol loops so a slow paint cannot delay SSH cleanup.
     std::thread ipc([&] {
         try {
             result = serve_worker(std::move(launcher), launch, backend);
@@ -764,12 +998,14 @@ int run_graphical_worker(Connection launcher, const LaunchOptions& launch,
             backend.stop(4, Clock::now());
         }
         finished = true;
+        QMetaObject::invokeMethod(&app, "quit", Qt::QueuedConnection);
+    });
+    QTimer::singleShot(0, &app, [&] {
+        if (finished) app.quit();
+        else backend.service_gui();
     });
     try {
-        while (!finished) {
-            backend.service_gui();
-            std::this_thread::sleep_for(2ms);
-        }
+        app.exec();
     } catch (...) {
         backend.stop(4, Clock::now());
     }

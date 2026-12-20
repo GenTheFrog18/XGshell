@@ -81,6 +81,9 @@ int probe(const std::string& mode, int inherited_fd) {
         std::cout << descendant << '\n';
         return 17;
     }
+    if (mode == "--fd3") {
+        return ::write(3, "ok\n", 3) == 3 ? 0 : 47;
+    }
     return 46;
 }
 
@@ -160,6 +163,33 @@ void verify(const std::string& program, const fs::path& scratch) {
             "unrelated process was affected by group cleanup");
     unrelated.stop();
 
+    // Regression: a CLOEXEC descriptor already sitting at fd 3 must stay open in the child.
+    int fd3_pipe[2]{};
+    require(::pipe2(fd3_pipe, O_CLOEXEC) == 0, "create fd3 regression pipe");
+    int saved_fd3 = -1;
+    if (fd3_pipe[1] != 3) {
+        saved_fd3 = ::fcntl(3, F_DUPFD_CLOEXEC, 10);
+        require(::dup3(fd3_pipe[1], 3, O_CLOEXEC) == 3, "pin CLOEXEC pipe writer to fd 3");
+        ::close(fd3_pipe[1]);
+        fd3_pipe[1] = 3;
+    }
+    {
+        TestChild fd3_child;
+        std::string fd3_error;
+        require(spawn_child(fd3_child.child, {program, "--fd3"}, {}, -1, 3, &fd3_error), fd3_error);
+        ::close(fd3_pipe[1]);
+        if (saved_fd3 >= 0) {
+            ::dup3(saved_fd3, 3, O_CLOEXEC);
+            ::close(saved_fd3);
+        }
+        char buf[8]{};
+        const auto got = ::read(fd3_pipe[0], buf, sizeof(buf));
+        ::close(fd3_pipe[0]);
+        require(got == 3 && std::string_view(buf, 3) == "ok\n", "child did not inherit CLOEXEC fd 3");
+        require(wait_for_status(fd3_child.child) == 0, "fd3 child exit status");
+        fd3_child.stop();
+    }
+
     TestChild lost;
     lost.launch({"/bin/true"});
     require(wait_for_status(lost.child) == 0, "observe child before simulating external reap");
@@ -173,7 +203,9 @@ void verify(const std::string& program, const fs::path& scratch) {
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--io") return probe(argv[1], std::stoi(argv[2]));
-    if (argc == 2 && std::string(argv[1]) == "--orphan") return probe(argv[1], -1);
+    if (argc == 2 && (std::string(argv[1]) == "--orphan" || std::string(argv[1]) == "--fd3")) {
+        return probe(argv[1], -1);
+    }
     try {
         Scratch scratch;
         verify(fs::absolute(argv[0]).string(), scratch.path);

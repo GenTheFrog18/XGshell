@@ -335,9 +335,9 @@ void exercise_input(Display* display, Window window, const fs::path& runtime, co
             x >= 0 && y >= 0 && x + 601 <= 1280 && y + 401 <= 920) {
             auto* image = XGetImage(display, root, x, y, 601, 401, AllPlanes, ZPixmap);
             restored = image != nullptr;
-            for (int y = 0; y < 401 && restored; ++y) {
-                for (int x = 0; x < 601; ++x) {
-                    if (XGetPixel(image, x, y) != 0x1234de) { restored = false; break; }
+            for (int py = 0; py < 401 && restored; ++py) {
+                for (int px = 0; px < 601; ++px) {
+                    if (XGetPixel(image, px, py) != 0x1234de) { restored = false; break; }
                 }
             }
             if (image) XDestroyImage(image);

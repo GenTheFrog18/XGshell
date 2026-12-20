@@ -1,10 +1,12 @@
 #include "xgshell/s01/session_controller.hpp"
 
 #include "protocol/bytes.hpp"
+#include "s01/unique_fd.hpp"
 
+#include <array>
 #include <cerrno>
+#include <cstring>
 #include <limits>
-#include <sys/random.h>
 #include <utility>
 
 namespace xgshell::s01 {
@@ -286,13 +288,13 @@ void SessionController::tick(Deadline now) {
     }
     if (grace_due_ && now >= *grace_due_) request_stop(1, now);
     if (ping_due_ && now >= *ping_due_ && !challenge_) {
+        std::array<std::uint8_t, sizeof(std::uint64_t)> random_bytes{};
         std::uint64_t nonce = 0;
-        ssize_t count;
-        do {
-            count = ::getrandom(&nonce, sizeof(nonce), GRND_NONBLOCK);
-        } while (count < 0 && errno == EINTR);
-        if (serial_ == std::numeric_limits<std::uint64_t>::max() ||
-            count != static_cast<ssize_t>(sizeof(nonce)) || !nonce) {
+        for (int tries = 0; tries < 4 && !nonce; ++tries) {
+            if (!fill_random(random_bytes)) break;
+            std::memcpy(&nonce, random_bytes.data(), sizeof(nonce));
+        }
+        if (serial_ == std::numeric_limits<std::uint64_t>::max() || !nonce) {
             fail(SessionFailure::Resource, true, now);
             return;
         }
@@ -491,16 +493,29 @@ void SessionController::report_exit(RemoteExit result, Deadline now) {
 void advance_client(SshChannel& channel, SessionController& controller, Deadline now) {
     controller.tick(now);
     std::string data;
-    if (!controller.ended()) {
+    // Drain up to 16 socket chunks per turn so throughput is never capped by loop cadence.
+    for (int i = 0; i < 16 && !controller.ended(); ++i) {
         const auto in = channel.read_ready(data);
-        if (in.status == SshStatus::Ok) controller.receive(data, now);
-        else if (in.status != SshStatus::WouldBlock) controller.transport_lost(in.status == SshStatus::Eof, now);
+        if (in.status == SshStatus::Ok) {
+            controller.receive(data, now);
+        } else {
+            if (in.status != SshStatus::WouldBlock) {
+                controller.transport_lost(in.status == SshStatus::Eof, now);
+            }
+            break;
+        }
     }
-    if (const auto pending = controller.outgoing(); !pending.empty()) {
+    for (int i = 0; i < 16; ++i) {
+        const auto pending = controller.outgoing();
+        if (pending.empty()) break;
         std::size_t wrote = 0;
         const auto out = channel.write_ready(pending, wrote);
-        if (out.status == SshStatus::Ok) controller.written(wrote, now);
-        else if (out.status != SshStatus::WouldBlock) controller.transport_lost(false, now);
+        if (out.status == SshStatus::Ok) {
+            controller.written(wrote, now);
+        } else {
+            if (out.status != SshStatus::WouldBlock) controller.transport_lost(false, now);
+            break;
+        }
     }
     if (controller.ended() && !controller.local_cleanup_) {
         controller.local_cleanup_ = channel.stop().status == SshStatus::Ok;

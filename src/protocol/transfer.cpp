@@ -32,15 +32,23 @@ ReservationPool::ReservationPool(std::uint64_t capacity) : state_(std::make_shar
 
 Reservation ReservationPool::reserve(std::uint64_t bytes) const {
     if (bytes == 0) return {};
-    auto charge = std::make_shared<Reservation::Charge>(state_);
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    if (bytes > state_->capacity - state_->used) return {};
-    state_->used += bytes;
-    state_->peak = std::max(state_->peak, state_->used);
-    charge->bytes = bytes;
-    Reservation result;
-    result.charge_ = std::move(charge);
-    return result;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (bytes > state_->capacity - state_->used) return {};
+        state_->used += bytes;
+        state_->peak = std::max(state_->peak, state_->used);
+    }
+    try {
+        auto charge = std::make_shared<Reservation::Charge>(state_);
+        charge->bytes = bytes;
+        Reservation result;
+        result.charge_ = std::move(charge);
+        return result;
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->used -= bytes;
+        throw;
+    }
 }
 
 std::uint64_t ReservationPool::used() const {
@@ -64,7 +72,8 @@ MediaOffer read_offer(std::string_view payload) {
     MediaOffer offer;
     offer.id = reader.u64();
     offer.kind = static_cast<MediaKind>(reader.u8());
-    offer.compressed = reader.u8() == 1;
+    offer.codec = static_cast<MediaCodec>(reader.u8());
+    offer.compressed = offer.codec != MediaCodec::Raw;
     reader.u16();
     offer.encoded = reader.u32();
     offer.decoded = reader.u32();
@@ -140,22 +149,34 @@ TransferLedger::TransferLedger(Role local, Profile profile, std::uint64_t enable
     const auto staging = local_ == Role::Server
         ? 2U * (profile_.chunk + chunk_prefix_size + header_size) : profile_.credit;
     staging_ = pool_.reserve(staging);
-    recent_.reserve(profile_.transfers);
 }
 
 WireError TransferLedger::offer(std::string_view payload, Reservation sender_object,
                                 std::string sender_bytes) {
     if (!ready()) return WireError::TransferResource;
-    std::string checked;
-    const auto error = encode_frame(Opcode::Offer, payload, Role::Server, profile_, enabled_, checked);
+    const auto error = validate_offer_payload(payload, profile_, enabled_);
     if (error != WireError::None) return error;
     const auto offer = read_offer(payload);
     if (offer.id <= newest_) return WireError::TransferState;
+    const bool allow_pipelined = (enabled_ & pipelined_regions_capability) != 0;
     std::size_t pending = 0;
+    std::size_t same_source_active = 0;
     for (const auto& item : active_) {
-        if (same_source(item.second.offer, offer)) return WireError::TransferState;
         if (!item.second.admitted) ++pending;
+        if (!same_source(item.second.offer, offer)) continue;
+        if (!allow_pipelined || offer.kind != MediaKind::Region) return WireError::TransferState;
+        const auto& prev = item.second.offer;
+        const auto base = accepted_full_.find(offer.source);
+        const bool full_ready = base != accepted_full_.end() &&
+            base->second.first == offer.epoch && base->second.second == offer.generation;
+        if (!full_ready || prev.kind != MediaKind::Region || prev.epoch != offer.epoch ||
+            prev.generation != offer.generation || prev.sequence >= offer.sequence ||
+            item.second.canceled) {
+            return WireError::TransferState;
+        }
+        ++same_source_active;
     }
+    if (same_source_active >= profile_.slots) return WireError::TransferResource;
     if (pending >= profile_.offers || active_.size() >= profile_.transfers) return WireError::TransferResource;
     if (local_ == Role::Server && (!pool_.owns(sender_object) || sender_object.bytes() < sender_bytes.capacity() ||
                                   sender_bytes.size() != offer.encoded)) {
@@ -417,7 +438,19 @@ WireError TransferLedger::duplicate(const MediaControl& message) {
 }
 
 void TransferLedger::retire(std::map<std::uint64_t, Transfer>::iterator item, const MediaControl& terminal) {
-    if (recent_.size() == profile_.transfers) recent_.erase(recent_.begin());
+    const auto& offer = item->second.offer;
+    if (offer.kind == MediaKind::Full) {
+        if (terminal.opcode == Opcode::Settled && terminal.outcome == MediaOutcome::Accepted) {
+            accepted_full_[offer.source] = {offer.epoch, offer.generation};
+        } else {
+            const auto found = accepted_full_.find(offer.source);
+            if (found != accepted_full_.end() && found->second.first == offer.epoch &&
+                found->second.second == offer.generation) {
+                accepted_full_.erase(found);
+            }
+        }
+    }
+    if (recent_.size() == profile_.transfers) recent_.pop_front();
     recent_.push_back({terminal, item->second.barrier, item->second.peer_cancel});
     active_.erase(item);
 }

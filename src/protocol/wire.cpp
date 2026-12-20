@@ -91,7 +91,7 @@ Profile get_profile(Reader& reader) {
 }
 
 bool advertised(const Hello& hello) {
-    constexpr auto understood = core_capabilities | lz4_capability;
+    constexpr auto understood = core_capabilities | optional_capabilities;
     constexpr auto audio = std::uint64_t{0x80};
     return (hello.mandatory & core_capabilities) == core_capabilities &&
            (hello.mandatory & ~hello.supported) == 0 &&
@@ -100,7 +100,7 @@ bool advertised(const Hello& hello) {
 
 bool selectable(std::uint64_t mask) {
     return (mask & core_capabilities) == core_capabilities &&
-           !(mask & ~(core_capabilities | lz4_capability));
+           !(mask & ~(core_capabilities | optional_capabilities));
 }
 
 bool in_range(std::uint64_t value, std::uint64_t least, std::uint64_t most) {
@@ -218,41 +218,92 @@ bool valid_input(Reader& reader) {
     }
 }
 
-bool valid_offer(Reader& reader, const Profile& profile, std::uint64_t enabled) {
-    if (reader.u64() == 0) return false;
+bool valid_offer(Reader& reader, const Profile& profile, std::uint64_t enabled,
+                 ParsedOffer* out = nullptr) {
+    const auto id = reader.u64();
+    if (id == 0) return false;
     const auto kind = reader.u8();
     const auto codec = reader.u8();
     const auto reserved = reader.u16();
     const auto encoded = reader.u32();
     const auto decoded = reader.u32();
-    if (!in_range(kind, 1, 3) || codec > 1 || (codec == 1 && !(enabled & lz4_capability)) ||
+    const bool codec_ok = codec == 0 ||
+        (codec == 1 && (enabled & lz4_capability)) ||
+        (codec == 2 && (enabled & zstd_capability));
+    if (!in_range(kind, 1, 3) || !codec_ok ||
         reserved != 0 || !in_range(encoded, 1, profile.encoded) ||
         !in_range(decoded, 1, profile.decoded) || (codec == 0 && encoded != decoded)) return false;
+    if (out) {
+        *out = ParsedOffer{};
+        out->id = id;
+        out->kind = kind;
+        out->codec = static_cast<MediaCodec>(codec);
+        out->encoded = encoded;
+        out->decoded = decoded;
+    }
     if (kind == 3) {
-        if (!positive_ids(reader, 2)) return false;
+        const auto source = reader.u64();
+        const auto capture = reader.u64();
+        if (!source || !capture) return false;
         const auto width = reader.u32();
         const auto height = reader.u32();
         const auto stride = reader.u32();
-        return in_range(width, 1, 256) && in_range(height, 1, 256) && stride == width * 4 &&
-               static_cast<std::uint64_t>(stride) * height == decoded &&
-               reader.u16() < width && reader.u16() < height && reader.u8() == 2;
+        const auto hot_x = reader.u16();
+        const auto hot_y = reader.u16();
+        const auto format = reader.u8();
+        if (!in_range(width, 1, 256) || !in_range(height, 1, 256) || stride != width * 4 ||
+            static_cast<std::uint64_t>(stride) * height != decoded ||
+            hot_x >= width || hot_y >= height || format != 2) return false;
+        if (out) {
+            out->source = source;
+            out->capture = capture;
+            out->width = width;
+            out->height = height;
+            out->stride = stride;
+            out->hot_x = hot_x;
+            out->hot_y = hot_y;
+            out->format = format;
+        }
+        return true;
     }
-    if (!positive_ids(reader, 3)) return false;
+    const auto source = reader.u64();
+    const auto epoch = reader.u64();
+    const auto generation = reader.u64();
     const auto sequence = reader.u64();
-    if ((sequence == 0) != (kind == 1) || reader.u64() == 0) return false;
-    if (kind == 1) reader.u64(); // optional refresh request
+    const auto capture = reader.u64();
+    if (!source || !epoch || !generation || (sequence == 0) != (kind == 1) || !capture) return false;
+    const auto request = kind == 1 ? reader.u64() : 0;
     const auto width = reader.u32();
     const auto height = reader.u32();
     if (!dimensions(width, height, profile)) return false;
+    if (out) {
+        out->source = source;
+        out->epoch = epoch;
+        out->generation = generation;
+        out->sequence = sequence;
+        out->capture = capture;
+        out->request = request;
+        out->width = width;
+        out->height = height;
+    }
     if (kind == 1) {
         const auto stride = reader.u32();
         const auto format = reader.u8();
-        return in_range(format, 1, 2) && stride == width * (format + 2U) &&
-               static_cast<std::uint64_t>(stride) * height == decoded;
+        if (!in_range(format, 1, 2) || stride != width * (format + 2U) ||
+            static_cast<std::uint64_t>(stride) * height != decoded) return false;
+        if (out) {
+            out->stride = stride;
+            out->format = format;
+        }
+        return true;
     }
     const auto format = reader.u8();
     const auto count = reader.u16();
     if (!in_range(format, 1, 2) || !in_range(count, 1, profile.regions)) return false;
+    if (out) {
+        out->format = format;
+        out->regions.reserve(count);
+    }
     std::array<Rect, 64> rectangles{};
     std::uint64_t total = 0;
     for (unsigned i = 0; i < count; ++i) {
@@ -265,6 +316,10 @@ bool valid_offer(Reader& reader, const Profile& profile, std::uint64_t enabled) 
             if (overlaps(rect, rectangles[j])) return false;
         }
         rectangles[i] = rect;
+        if (out) {
+            out->regions.push_back({static_cast<std::uint32_t>(rect.x), static_cast<std::uint32_t>(rect.y),
+                                    rect.width, rect.height, stride});
+        }
         total += static_cast<std::uint64_t>(stride) * rect.height;
         if (total > decoded) return false;
     }
@@ -591,6 +646,169 @@ WireError parse_ack(std::string_view bytes, Acknowledgment& result) {
 
 WireError parse_launch(std::string_view bytes, const Profile& profile, LaunchRequest& result) {
     return decode_launch(bytes, profile, &result);
+}
+
+WireError validate_offer_payload(std::string_view payload, const Profile& profile, std::uint64_t enabled) {
+    if (!valid_profile(profile)) return WireError::InvalidProfile;
+    if (payload.size() < 53 || payload.size() > 1351 || payload.size() > profile.outer) {
+        return WireError::InvalidLength;
+    }
+    Reader reader(payload);
+    return valid_offer(reader, profile, enabled) && reader.done()
+        ? WireError::None : WireError::InvalidPayload;
+}
+
+std::expected<ParsedOffer, WireError> parse_offer(std::string_view payload, const Profile& profile,
+                                                  std::uint64_t enabled) {
+    if (!valid_profile(profile)) return std::unexpected(WireError::InvalidProfile);
+    if (payload.size() < 53 || payload.size() > 1351 || payload.size() > profile.outer) {
+        return std::unexpected(WireError::InvalidLength);
+    }
+    Reader reader(payload);
+    ParsedOffer out;
+    if (!valid_offer(reader, profile, enabled, &out) || !reader.done()) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
+    return out;
+}
+
+std::expected<ParsedWindowMeta, WireError> parse_window_meta(std::string_view payload, const Profile& profile) {
+    Reader reader(payload);
+    ParsedWindowMeta out;
+    out.event = reader.u64();
+    out.id = reader.u64();
+    out.epoch = reader.u64();
+    out.role = reader.u8();
+    out.state = reader.u8();
+    out.flags = reader.u16();
+    out.owner = reader.u64();
+    out.input_target = reader.u64();
+    const auto anchor = get_rect(reader);
+    reader.i32();
+    const auto grab = reader.u8();
+    const auto reserved = reader.u8();
+    out.title = reader.counted();
+    out.wm_class = reader.counted();
+    const bool valid = out.event && out.id && out.epoch && in_range(out.role, 1, 9) &&
+        in_range(out.state, 1, 4) && !(out.flags & ~0x0f) &&
+        (!(out.flags & 4) || (out.role <= 5 && out.state <= 2)) && grab <= 4 && reserved == 0 &&
+        ((anchor.x == 0 && anchor.y == 0 && anchor.width == 0 && anchor.height == 0) ||
+         dimensions(anchor.width, anchor.height, profile)) &&
+        valid_text(out.title) && valid_text(out.wm_class) && reader.done();
+    if (!valid) return std::unexpected(WireError::InvalidPayload);
+    return out;
+}
+
+std::expected<ParsedWindowGeometry, WireError> parse_window_geometry(std::string_view payload,
+                                                                     const Profile& profile) {
+    Reader reader(payload);
+    ParsedWindowGeometry out;
+    out.event = reader.u64();
+    out.id = reader.u64();
+    out.epoch = reader.u64();
+    const auto root = get_rect(reader);
+    out.x = static_cast<std::int32_t>(root.x);
+    out.y = static_cast<std::int32_t>(root.y);
+    out.root_width = root.width;
+    out.root_height = root.height;
+    out.width = reader.u32();
+    out.height = reader.u32();
+    if (!out.event || !out.id || !out.epoch || !dimensions(out.width, out.height, profile) ||
+        !dimensions(out.root_width, out.root_height, profile) || !reader.done()) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
+    return out;
+}
+
+std::expected<ParsedSourceInvalidate, WireError> parse_source_invalidate(std::string_view payload) {
+    Reader reader(payload);
+    ParsedSourceInvalidate out;
+    out.event = reader.u64();
+    out.id = reader.u64();
+    out.old_epoch = reader.u64();
+    out.new_epoch = reader.u64();
+    out.reason = reader.u16();
+    if (!out.event || !out.id || !out.old_epoch || out.new_epoch <= out.old_epoch ||
+        out.new_epoch - out.old_epoch != 1 || !in_range(out.reason, 1, 5) || !reader.done()) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
+    return out;
+}
+
+std::expected<ParsedCursorState, WireError> parse_cursor_state(std::string_view payload) {
+    Reader reader(payload);
+    ParsedCursorState out;
+    out.event = reader.u64();
+    out.shape = reader.u64();
+    out.context = reader.u64();
+    const auto visible = reader.u8();
+    if (!out.event || visible > 1 || !reader.done()) return std::unexpected(WireError::InvalidPayload);
+    out.visible = visible != 0;
+    return out;
+}
+
+std::expected<ParsedInput, WireError> parse_input(std::string_view payload) {
+    Reader reader(payload);
+    ParsedInput out;
+    out.request = reader.u64();
+    out.window = reader.u64();
+    out.epoch = reader.u64();
+    out.context = reader.u64();
+    out.kind = reader.u8();
+    out.space = reader.u8();
+    out.mods = reader.u16();
+    out.x = reader.i32();
+    out.y = reader.i32();
+    if (out.request == 0 || !in_range(out.kind, 1, 8) || out.space > 3 || (out.mods & ~0x7f) ||
+        (out.space == 0 && (out.x != 0 || out.y != 0))) return std::unexpected(WireError::InvalidPayload);
+    if (!(out.kind == 8 && out.window == 0 && out.epoch == 0 && out.context == 0) &&
+        (out.window == 0 || out.epoch == 0 || out.context == 0)) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
+    if ((out.kind <= 3 || out.kind == 8) && out.space != 0) return std::unexpected(WireError::InvalidPayload);
+    if ((out.kind == 4 || out.kind == 5 || out.kind == 7) && out.space == 0) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
+    switch (out.kind) {
+    case 1:
+    case 2:
+        out.related_request = reader.u64();
+        out.code = reader.u16();
+        out.keysym = reader.u32();
+        out.layout_group = reader.u32();
+        out.key_flags = reader.u8();
+        if (!out.related_request || (out.kind == 1 && out.related_request != out.request) ||
+            !out.code || !out.keysym || !out.layout_group || out.key_flags > 3) {
+            return std::unexpected(WireError::InvalidPayload);
+        }
+        break;
+    case 3:
+        out.related_request = reader.u64();
+        if (!out.related_request) return std::unexpected(WireError::InvalidPayload);
+        break;
+    case 5:
+        out.related_request = reader.u64();
+        out.code = reader.u16();
+        if (out.related_request != out.request || !in_range(out.code, 1, 32)) {
+            return std::unexpected(WireError::InvalidPayload);
+        }
+        break;
+    case 6:
+        out.related_request = reader.u64();
+        out.code = reader.u16();
+        if (!out.related_request || !in_range(out.code, 1, 32)) {
+            return std::unexpected(WireError::InvalidPayload);
+        }
+        break;
+    case 7:
+        out.dx = reader.i32();
+        out.dy = reader.i32();
+        break;
+    default:
+        break;
+    }
+    if (!reader.done()) return std::unexpected(WireError::InvalidPayload);
+    return out;
 }
 
 WireError encode_frame(Opcode opcode, std::string_view payload, Role sender,

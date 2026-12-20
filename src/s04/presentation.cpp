@@ -154,15 +154,27 @@ public:
     }
     const protocol::Reservation& charge() const { return backing_.charge; }
     void apply(const FullFrame& frame, std::string_view bytes, unsigned channels) {
+        const auto box = viewport();
+        const auto img_size = backing_.image.size();
+        QRect dirty;
         for (const auto& rect : frame.regions) {
             for (unsigned row = 0; row < rect.height; ++row) {
                 auto* target = backing_.image.scanLine(static_cast<int>(rect.y + row)) + rect.x * channels;
                 std::memcpy(target, bytes.data(), rect.stride);
                 bytes.remove_prefix(rect.stride);
             }
+            if (!box.isEmpty() && !img_size.isEmpty()) {
+                const auto left = qint64(rect.x) * box.width() / img_size.width();
+                const auto top = qint64(rect.y) * box.height() / img_size.height();
+                const auto right = (qint64(rect.x + rect.width) * box.width() - 1) / img_size.width();
+                const auto bottom = (qint64(rect.y + rect.height) * box.height() - 1) / img_size.height();
+                dirty |= QRect(QPoint(static_cast<int>(left), static_cast<int>(top)),
+                               QPoint(static_cast<int>(right), static_cast<int>(bottom))).translated(box.topLeft());
+            }
         }
-        if (damage_) damage_->add(viewport(), backing_.image.size(), frame.regions);
-        update();
+        if (damage_) damage_->add(box, img_size, frame.regions);
+        if (!dirty.isEmpty()) update(dirty.adjusted(-2, -2, 2, 2));
+        else update();
     }
     void anchor_to(QWidget* owner, QPoint offset) {
         if (anchor_) anchor_->removeEventFilter(this);
@@ -182,7 +194,6 @@ public:
         send_ = std::move(send);
         setMouseTracking(true);
         setFocusPolicy(Qt::StrongFocus);
-        if (!ordinary(surface.role)) setWindowFlag(Qt::WindowDoesNotAcceptFocus);
         if (menu_ || !ordinary(surface.role)) return;
         menu_ = new QMenu(this);
         auto* refresh = menu_->addAction("Refresh Image from Remote");
@@ -301,7 +312,9 @@ protected:
         painter.setCompositionMode(QPainter::CompositionMode_Source);
         painter.fillRect(rect(), testAttribute(Qt::WA_TranslucentBackground) ? Qt::transparent : Qt::black);
         if (backing_.image.isNull()) return;
-        painter.drawImage(viewport(), backing_.image);
+        const auto box = viewport();
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, box.size() != backing_.image.size());
+        painter.drawImage(box, backing_.image);
         if (damage_) damage_->paint(painter);
     }
 private:
@@ -348,11 +361,19 @@ struct Presentation::State {
     struct Entry {
         Surface surface;
         std::unique_ptr<SurfaceWidget> widget;
-        std::weak_ptr<const FullPermit> pending;
+        std::deque<std::weak_ptr<const FullPermit>> pending;
         unsigned width = 0, height = 0;
         std::uint64_t generation = 0, sequence = 0, capture = 0, refresh = 0;
         FullFrame::Format format{};
         bool active = true;
+
+        void prune_pending() {
+            while (!pending.empty() && pending.front().expired()) pending.pop_front();
+        }
+        bool has_pending() {
+            prune_pending();
+            return !pending.empty();
+        }
     };
 
     State(SessionIdentity id, protocol::Profile limits, protocol::ReservationPool budget)
@@ -363,17 +384,18 @@ struct Presentation::State {
         entry.active = active;
         entry.width = entry.height = 0;
         entry.generation = entry.sequence = entry.refresh = 0;
-        entry.pending.reset();
+        entry.pending.clear();
         entry.widget->clear(!active);
     }
 
-    PresentStatus check(const FullFrame& frame, const Entry& entry) const {
+    PresentStatus check(const FullFrame& frame, const Entry& entry, std::uint64_t expected_sequence,
+                        std::uint64_t min_capture) const {
         if (frame.session != session) return PresentStatus::WrongSession;
         const bool region = !frame.regions.empty();
-        if (!entry.active || entry.surface.epoch != frame.epoch || frame.capture <= entry.capture ||
+        if (!entry.active || entry.surface.epoch != frame.epoch || frame.capture <= min_capture ||
             frame.request != entry.refresh) return PresentStatus::Stale;
         if (region ? (!entry.generation || frame.generation != entry.generation || frame.format != entry.format ||
-                      frame.request || !frame.sequence || frame.sequence - 1 != entry.sequence)
+                      frame.request || !frame.sequence || frame.sequence != expected_sequence)
                    : frame.generation <= entry.generation) return PresentStatus::Stale;
         if (entry.surface.role == SurfaceRole::Popup || entry.surface.role == SurfaceRole::Tooltip) {
             const auto owner = entries.find(entry.surface.owner);
@@ -478,7 +500,7 @@ bool Presentation::prepare_cursor(std::uint64_t shape, unsigned width, unsigned 
         !state_->pool.owns(charge) || charge.bytes() < bytes.size()) return false;
     const QImage image(reinterpret_cast<const uchar*>(bytes.data()), width, height,
                        QImage::Format_RGBA8888_Premultiplied);
-    auto pixmap = QPixmap::fromImage(image.copy());
+    auto pixmap = QPixmap::fromImage(image);
     if (pixmap.isNull()) return false;
     state_->pending_cursor = {std::move(charge), shape, QCursor(pixmap, x, y)};
     return true;
@@ -574,6 +596,7 @@ PresentStatus Presentation::destroy(Lifetime id) {
     for (auto& [child_id, entry] : state_->entries) {
         if (child_id != id && entry.surface.owner == id) {
             entry.surface.owner = 0;
+            entry.widget->anchor_to(nullptr, {});
             entry.widget->windowHandle()->setTransientParent(nullptr);
             if (!ordinary(entry.surface.role)) state_->fence(entry, entry.surface.epoch, false);
         }
@@ -590,7 +613,7 @@ PresentStatus Presentation::expect_refresh(Lifetime id, std::uint64_t epoch, std
     }
     if (!request) return PresentStatus::Invalid;
     auto& entry = found->second;
-    if (entry.refresh || !entry.pending.expired()) return PresentStatus::Busy;
+    if (entry.refresh || entry.has_pending()) return PresentStatus::Busy;
     entry.refresh = request;
     return PresentStatus::Accepted;
 }
@@ -601,16 +624,25 @@ PreparedFull Presentation::prepare(const FullFrame& frame) try {
     const auto found = state_->entries.find(frame.id);
     if (found == state_->entries.end()) return {PresentStatus::Stale, {}};
     auto& entry = found->second;
-    const auto status = state_->check(frame, entry);
+    entry.prune_pending();
+    const bool region = !frame.regions.empty();
+    std::uint64_t expected_seq = entry.sequence + 1;
+    std::uint64_t min_capture = entry.capture;
+    if (!entry.pending.empty()) {
+        if (!region || entry.pending.size() >= state_->profile.slots) return {PresentStatus::Busy, {}};
+        const auto tail = entry.pending.back().lock();
+        if (!tail || tail->frame().regions.empty()) return {PresentStatus::Busy, {}};
+        expected_seq = tail->frame().sequence + 1;
+        min_capture = tail->frame().capture;
+    }
+    const auto status = state_->check(frame, entry, expected_seq, min_capture);
     if (status != PresentStatus::Accepted) return {status, {}};
-    if (!entry.pending.expired()) return {PresentStatus::Busy, {}};
 
-    // Qt aligns each scanline even when the incoming RGB24 rows are tight.
     const auto padded = (static_cast<std::uint64_t>(frame.stride) + 3U) & ~std::uint64_t{3};
     auto charge = frame.regions.empty() ? state_->pool.reserve(padded * frame.height) : entry.widget->charge();
     if (!charge) return {PresentStatus::Resource, {}};
     auto permit = std::shared_ptr<const FullPermit>(new FullPermit(frame, std::move(charge)));
-    entry.pending = permit;
+    entry.pending.push_back(permit);
     return {PresentStatus::Accepted, std::move(permit)};
 } catch (const std::bad_alloc&) {
     return {PresentStatus::Resource, {}};
@@ -621,8 +653,12 @@ PresentStatus Presentation::cancel(const std::shared_ptr<const FullPermit>& perm
     if (!permit) return PresentStatus::Invalid;
     if (permit->frame().session != state_->session) return PresentStatus::WrongSession;
     const auto found = state_->entries.find(permit->frame().id);
-    if (found == state_->entries.end() || found->second.pending.lock() != permit) return PresentStatus::Stale;
-    found->second.pending.reset();
+    if (found == state_->entries.end()) return PresentStatus::Stale;
+    auto& queue = found->second.pending;
+    auto it = std::find_if(queue.begin(), queue.end(), [&](const auto& w) { return w.lock() == permit; });
+    if (it == queue.end()) return PresentStatus::Stale;
+    // Canceling a region invalidates any later pipelined regions that depended on it.
+    queue.erase(it, queue.end());
     return PresentStatus::Accepted;
 }
 
@@ -633,19 +669,25 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
     const auto& frame = permit->frame();
     if (frame.session != state_->session) return {PresentStatus::WrongSession, {}};
     const auto found = state_->entries.find(frame.id);
-    if (found == state_->entries.end() || found->second.pending.lock() != permit) return {PresentStatus::Stale, {}};
+    if (found == state_->entries.end()) return {PresentStatus::Stale, {}};
     auto& entry = found->second;
-    const auto status = state_->check(frame, entry);
+    entry.prune_pending();
+    if (entry.pending.empty() || entry.pending.front().lock() != permit) return {PresentStatus::Stale, {}};
+    const auto status = state_->check(frame, entry, entry.sequence + 1, entry.capture);
     if (status != PresentStatus::Accepted) return {status, {}};
-    entry.pending.reset();
+    entry.pending.pop_front();
     const bool alpha = frame.format == FullFrame::Format::PremultipliedRgba32;
     if (bytes.size() != payload_size(frame) ||
-        (alpha && !premultiplied(bytes))) return {PresentStatus::Invalid, {}};
+        (alpha && !premultiplied(bytes))) {
+        entry.pending.clear();
+        return {PresentStatus::Invalid, {}};
+    }
 
     if (!frame.regions.empty()) {
-        // The GUI owns the backing exclusively. Validate the whole update
-        // before changing any pixels, and never process events mid-copy.
-        if (still_current && !still_current()) return {PresentStatus::Stale, {}};
+        if (still_current && !still_current()) {
+            entry.pending.clear();
+            return {PresentStatus::Stale, {}};
+        }
         entry.widget->apply(frame, bytes, channels(frame.format));
         entry.sequence = frame.sequence;
         entry.capture = frame.capture;
@@ -657,10 +699,14 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
     if (next.image.isNull() || static_cast<std::uint64_t>(next.image.sizeInBytes()) != next.charge.bytes()) {
         return {PresentStatus::Resource, {}};
     }
-    for (unsigned y = 0; y < frame.height; ++y) {
-        auto* row = next.image.scanLine(static_cast<int>(y));
-        std::memcpy(row, bytes.data() + static_cast<std::size_t>(y) * frame.stride, frame.stride);
-        std::memset(row + frame.stride, 0, static_cast<std::size_t>(next.image.bytesPerLine()) - frame.stride);
+    if (static_cast<std::size_t>(next.image.bytesPerLine()) == frame.stride) {
+        std::memcpy(next.image.bits(), bytes.data(), bytes.size());
+    } else {
+        for (unsigned y = 0; y < frame.height; ++y) {
+            auto* row = next.image.scanLine(static_cast<int>(y));
+            std::memcpy(row, bytes.data() + static_cast<std::size_t>(y) * frame.stride, frame.stride);
+            std::memset(row + frame.stride, 0, static_cast<std::size_t>(next.image.bytesPerLine()) - frame.stride);
+        }
     }
 
     // The GUI thread owns this whole commit. No event loop is entered between

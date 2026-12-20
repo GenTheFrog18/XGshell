@@ -1,4 +1,5 @@
 #include "xgshell/s03/full_capture.hpp"
+#include "xgshell/s03/damage_planner.hpp"
 
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
@@ -32,13 +33,16 @@ bool eligible(const s02::WindowRecord& record) {
     const bool visible_popup = record.state == s02::WindowState::Discovered &&
         (record.role == s02::WindowRole::Popup || record.role == s02::WindowRole::Tooltip ||
          record.role == s02::WindowRole::Splash);
-    return (record.state == s02::WindowState::Normal || visible_popup) && record.role != s02::WindowRole::Unknown &&
-        record.observation.mapped && !record.observation.input_only && !record.observation.wm_frame_or_internal;
+    return (record.state == s02::WindowState::Normal || visible_popup) &&
+        record.role != s02::WindowRole::Unknown &&
+        record.observation.mapped && !record.observation.input_only &&
+        !record.observation.wm_frame_or_internal;
 }
 
 bool fits(const s02::Rect& geometry, const CaptureLimits& limits) {
     return geometry.width > 0 && geometry.height > 0 &&
-        geometry.width <= std::min(limits.axis, 65535U) && geometry.height <= std::min(limits.axis, 65535U) &&
+        geometry.width <= std::min(limits.axis, 65535U) &&
+        geometry.height <= std::min(limits.axis, 65535U) &&
         static_cast<std::uint64_t>(geometry.width) * geometry.height <= limits.area;
 }
 
@@ -52,39 +56,12 @@ struct PixmapOwner {
 
 struct ImageOwner {
     XImage* value = nullptr;
-    ~ImageOwner() { if (value) XDestroyImage(value); }
-};
-
-struct SharedImage {
-    X11WindowObserver& observer;
-    ImageOwner image;
-    XShmSegmentInfo segment{};
-    bool attached = false, removed = false;
-    explicit SharedImage(X11WindowObserver& display) : observer(display) { segment.shmid = -1; }
-    ~SharedImage() {
-        if (attached) observer.checked_request(0, [&](Display* d) { XShmDetach(d, &segment); });
-        if (image.value) image.value->data = nullptr; // SysV storage is released with shmdt.
-        if (segment.shmaddr) ::shmdt(segment.shmaddr);
-        if (segment.shmid >= 0 && !removed) ::shmctl(segment.shmid, IPC_RMID, nullptr);
-    }
-    bool allocate(Visual* visual, unsigned depth, unsigned width, unsigned height,
-                  std::size_t stride, std::size_t size) {
-        image.value = XShmCreateImage(observer.display(), visual, depth, ZPixmap, nullptr,
-                                      &segment, width, height);
-        if (!image.value || image.value->bytes_per_line != static_cast<int>(stride)) return false;
-        segment.shmid = ::shmget(IPC_PRIVATE, size, IPC_CREAT | 0600);
-        if (segment.shmid < 0) return false;
-        void* mapped = ::shmat(segment.shmid, nullptr, 0);
-        if (mapped == reinterpret_cast<void*>(-1)) return false;
-        segment.shmaddr = static_cast<char*>(mapped);
-        image.value->data = segment.shmaddr;
-        Bool ok = False;
-        const auto result = observer.checked_request(0, [&](Display* d) { ok = XShmAttach(d, &segment); });
-        attached = ok && result == X11Request::Complete;
-        // Once the server has attached, mark the segment for automatic removal.
-        // It survives until both mappings are gone, including on process exit.
-        removed = ::shmctl(segment.shmid, IPC_RMID, nullptr) == 0;
-        return attached && removed;
+    bool external_data = false;
+    ~ImageOwner() {
+        if (value) {
+            if (external_data) value->data = nullptr;
+            XDestroyImage(value);
+        }
     }
 };
 
@@ -92,10 +69,16 @@ struct Layout {
     std::array<unsigned, 4> shifts{};
     unsigned channels = 3;
     unsigned bpp = 0;
-    std::size_t stride = 0;
+    unsigned scanline_pad = 32;
 };
 
-std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr, unsigned width) {
+std::size_t stride_for(const Layout& layout, unsigned width) noexcept {
+    const auto row_bits = static_cast<std::uint64_t>(width) * layout.bpp;
+    return static_cast<std::size_t>(((row_bits + layout.scanline_pad - 1) / layout.scanline_pad) *
+                                    layout.scanline_pad / 8);
+}
+
+std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr) {
     if (!attr.visual || attr.visual->c_class != TrueColor || (attr.depth != 24 && attr.depth != 32)) return {};
     const auto* format = XRenderFindVisualFormat(display, attr.visual);
     if (!format || format->type != PictTypeDirect || format->depth != attr.depth) return {};
@@ -128,35 +111,63 @@ std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr
         if ((bits != 24 && bits != 32) || (pad != 8 && pad != 16 && pad != 32) ||
             (bits == 24 && occupied > 0xffffffU)) return {};
         layout.bpp = static_cast<unsigned>(bits);
-        const auto row_bits = static_cast<std::uint64_t>(width) * bits;
-        layout.stride = static_cast<std::size_t>(((row_bits + pad - 1) / pad) * pad / 8);
+        layout.scanline_pad = static_cast<unsigned>(pad);
         return layout;
     }
     return {};
 }
 
-bool normalize(const XImage& raw, const Layout& layout, unsigned width, unsigned height,
-               std::vector<std::uint8_t>& pixels) {
+bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, unsigned height,
+                    std::size_t raw_stride, std::uint8_t* dst) {
     if (!raw.data || raw.format != ZPixmap || raw.xoffset != 0 || raw.width != static_cast<int>(width) ||
         raw.height != static_cast<int>(height) || raw.bits_per_pixel != static_cast<int>(layout.bpp) ||
-        raw.bytes_per_line != static_cast<int>(layout.stride) ||
+        raw.bytes_per_line != static_cast<int>(raw_stride) ||
         (raw.byte_order != LSBFirst && raw.byte_order != MSBFirst)) return false;
+
+    // Fast path for native little-endian BGRX32/BGRA32 used by standard Xvfb visuals.
+    const bool fast_bgr32 = raw.byte_order == LSBFirst && layout.bpp == 32 &&
+        layout.shifts[0] == 16 && layout.shifts[1] == 8 && layout.shifts[2] == 0 &&
+        (layout.channels == 3 || layout.shifts[3] == 24);
+    if (fast_bgr32 && layout.channels == 3) {
+        for (unsigned y = 0; y < height; ++y) {
+            const auto* src = reinterpret_cast<const std::uint8_t*>(raw.data) + y * raw_stride;
+            for (unsigned x = 0; x < width; ++x, src += 4, dst += 3) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            }
+        }
+        return true;
+    }
+    if (fast_bgr32 && layout.channels == 4) {
+        for (unsigned y = 0; y < height; ++y) {
+            const auto* src = reinterpret_cast<const std::uint8_t*>(raw.data) + y * raw_stride;
+            for (unsigned x = 0; x < width; ++x, src += 4, dst += 4) {
+                const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
+                if (std::max({r, g, b}) > a) return false;
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = a;
+            }
+        }
+        return true;
+    }
+
     const auto octets = layout.bpp / 8;
-    std::size_t out = 0;
     for (unsigned y = 0; y < height; ++y) {
-        auto* source = reinterpret_cast<const unsigned char*>(raw.data) + y * layout.stride;
-        for (unsigned x = 0; x < width; ++x, source += octets) {
+        const auto* source = reinterpret_cast<const unsigned char*>(raw.data) + y * raw_stride;
+        for (unsigned x = 0; x < width; ++x, source += octets, dst += layout.channels) {
             std::uint32_t pixel = 0;
             for (unsigned b = 0; b < octets; ++b) {
                 const auto at = raw.byte_order == LSBFirst ? b : octets - b - 1;
                 pixel |= static_cast<std::uint32_t>(source[at]) << (8 * b);
             }
             for (unsigned c = 0; c < layout.channels; ++c) {
-                pixels[out + c] = static_cast<std::uint8_t>(pixel >> layout.shifts[c]);
+                dst[c] = static_cast<std::uint8_t>(pixel >> layout.shifts[c]);
             }
             if (layout.channels == 4 &&
-                std::max({pixels[out], pixels[out + 1], pixels[out + 2]}) > pixels[out + 3]) return false;
-            out += layout.channels;
+                std::max({dst[0], dst[1], dst[2]}) > dst[3]) return false;
         }
     }
     return true;
@@ -164,8 +175,59 @@ bool normalize(const XImage& raw, const Layout& layout, unsigned width, unsigned
 
 }  // namespace
 
+// Reuses one attached SysV shared-memory buffer across frames to avoid per-frame shmget/XShmAttach churn.
+struct FullCapture::ShmCache {
+    X11WindowObserver& observer;
+    XShmSegmentInfo segment{};
+    std::size_t capacity = 0;
+    bool attached = false;
+    bool removed = false;
+
+    explicit ShmCache(X11WindowObserver& display) : observer(display) { segment.shmid = -1; }
+    ~ShmCache() { release(); }
+
+    void release() {
+        if (attached) observer.checked_request(0, [&](Display* d) { XShmDetach(d, &segment); });
+        attached = false;
+        if (segment.shmaddr) ::shmdt(segment.shmaddr);
+        segment.shmaddr = nullptr;
+        if (segment.shmid >= 0 && !removed) ::shmctl(segment.shmid, IPC_RMID, nullptr);
+        segment.shmid = -1;
+        removed = false;
+        capacity = 0;
+    }
+
+    bool ensure(std::size_t needed, std::size_t cap_limit) {
+        if (needed == 0 || needed > cap_limit) return false;
+        if (attached && capacity >= needed) return true;
+        release();
+        const std::size_t alloc_size = std::min(cap_limit, std::max<std::size_t>(needed, 65536));
+        segment.shmid = ::shmget(IPC_PRIVATE, alloc_size, IPC_CREAT | 0600);
+        if (segment.shmid < 0) return false;
+        void* mapped = ::shmat(segment.shmid, nullptr, 0);
+        if (mapped == reinterpret_cast<void*>(-1)) {
+            ::shmctl(segment.shmid, IPC_RMID, nullptr);
+            segment.shmid = -1;
+            return false;
+        }
+        segment.shmaddr = static_cast<char*>(mapped);
+        segment.readOnly = False;
+        Bool ok = False;
+        const auto result = observer.checked_request(0, [&](Display* d) { ok = XShmAttach(d, &segment); });
+        attached = ok && result == X11Request::Complete;
+        removed = ::shmctl(segment.shmid, IPC_RMID, nullptr) == 0;
+        if (!attached || !removed) {
+            release();
+            return false;
+        }
+        capacity = alloc_size;
+        return true;
+    }
+};
+
 FullCapture::FullCapture(X11WindowObserver& observer, protocol::ReservationPool pool, CaptureLimits limits)
-    : observer_(observer), pool_(std::move(pool)), limits_(limits) {}
+    : observer_(observer), pool_(std::move(pool)), limits_(limits),
+      shm_cache_(std::make_unique<ShmCache>(observer)) {}
 
 std::unique_ptr<FullCapture> FullCapture::open(X11WindowObserver& observer, protocol::ReservationPool pool,
                                                CaptureStatus& status, CaptureLimits limits) {
@@ -179,7 +241,7 @@ std::unique_ptr<FullCapture> FullCapture::open(X11WindowObserver& observer, prot
             (caps.composite_major > 0 || caps.composite_minor >= 2) &&
             XDamageQueryExtension(d, &owner->damage_event_, &error) &&
             XDamageQueryVersion(d, &caps.damage_major, &caps.damage_minor) && caps.damage_major >= 1 &&
-            XFixesQueryExtension(d, &event, &error) &&
+            XFixesQueryExtension(d, &owner->fixes_event_, &error) &&
             XFixesQueryVersion(d, &caps.fixes_major, &caps.fixes_minor) && caps.fixes_major >= 2 &&
             XRenderQueryExtension(d, &event, &error);
         Bool pixmaps = False;
@@ -192,6 +254,7 @@ std::unique_ptr<FullCapture> FullCapture::open(X11WindowObserver& observer, prot
 
 FullCapture::~FullCapture() {
     if (watching_damage_) observer_.on_extension_event({});
+    shm_cache_.reset();
     while (!redirected_.empty()) forget(redirected_.begin()->first);
 }
 
@@ -203,8 +266,6 @@ void FullCapture::forget(s02::LifetimeId id) {
     redirected_.erase(found);
     if (source.damage) observer_.checked_request(source.damage, [&](Display* d) { XDamageDestroy(d, source.damage); });
     const auto current = observer_.registry().find(xid);
-    // Destroying a window also releases its redirection. Do not touch a
-    // replacement window that acquired the same numeric XID.
     if (current && current->lifetime_id == id) {
         observer_.checked_request(xid, [&](Display* d) { XCompositeUnredirectWindow(d, xid, CompositeRedirectAutomatic); });
     }
@@ -253,8 +314,9 @@ CaptureStatus FullCapture::track_damage(s02::LifetimeId id, std::uint64_t epoch)
     if (status != CaptureStatus::Captured) return status;
     auto& source = redirected_.at(id);
     if (source.damage) return CaptureStatus::Captured;
+    // DeltaRectangles keeps exact disjoint regions in Xorg; NonEmpty collapses to a bounding box.
     const auto result = observer_.checked_request(source.xid, [&](Display* d) {
-        source.damage = XDamageCreate(d, source.xid, XDamageReportNonEmpty);
+        source.damage = XDamageCreate(d, source.xid, XDamageReportDeltaRectangles);
     });
     if (result != X11Request::Complete) {
         source.damage = 0;
@@ -296,57 +358,66 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     const auto& geometry = record.observation.geometry;
     if (attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
         geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return {CaptureStatus::Stale, {}};
-    s02::Rect area_to_read{0, 0, geometry.width, geometry.height};
+
+    std::vector<s02::Rect> areas;
     const auto tracked = redirected_.find(id);
     if (tracked != redirected_.end() && tracked->second.damage) {
         auto& source = tracked->second;
         if (changed_only && !source.changed) return {CaptureStatus::Unchanged, {}};
         source.changed = false;
-        XRectangle extent{};
-        int count = 0;
+        std::vector<s02::Rect> raw_rects;
         request = observer_.checked_request(source.xid, [&](Display* d) {
             if (!changed_only) {
                 XDamageSubtract(d, source.damage, 0, 0);
                 return;
             }
             const auto region = XFixesCreateRegion(d, nullptr, 0);
-            // Clear before reading. New drawing will be reported again.
-            // Fetch only the bounding rectangle, even for fragmented paint.
             XDamageSubtract(d, source.damage, 0, region);
-            XFixesRegionExtents(d, region, region);
+            int count = 0;
             auto rects = std::unique_ptr<XRectangle, decltype(&XFree)>(
                 XFixesFetchRegion(d, region, &count), XFree);
             XFixesDestroyRegion(d, region);
-            if (rects && count == 1) extent = *rects;
+            if (rects && count > 0) {
+                raw_rects.reserve(static_cast<std::size_t>(count));
+                for (int i = 0; i < count; ++i) {
+                    raw_rects.push_back({rects.get()[i].x, rects.get()[i].y,
+                                         rects.get()[i].width, rects.get()[i].height});
+                }
+            }
         });
         if (request != X11Request::Complete) return {status_for(request), {}};
         if (changed_only) {
-            if (count == 0) return {CaptureStatus::Unchanged, {}};
-            if (count != 1 || !extent.width || !extent.height) return {CaptureStatus::X11Failure, {}};
-            const auto left = std::max<int>(0, extent.x), top = std::max<int>(0, extent.y);
-            const auto right = std::min<int>(geometry.width, extent.x + extent.width);
-            const auto bottom = std::min<int>(geometry.height, extent.y + extent.height);
-            if (left >= right || top >= bottom) return {CaptureStatus::Unchanged, {}};
-            area_to_read = {left, top, static_cast<unsigned>(right - left), static_cast<unsigned>(bottom - top)};
+            DamageMergePolicy policy;
+            policy.max_regions = limits_.max_regions;
+            const auto plan = plan_damage(raw_rects, geometry.width, geometry.height, policy);
+            if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};
+            areas = plan.rects;
         }
     } else if (changed_only) {
         return {CaptureStatus::Unavailable, {}};
     }
-    const auto width = area_to_read.width, height = area_to_read.height;
-    const auto area = static_cast<std::uint64_t>(width) * height;
+    if (!changed_only) areas.push_back({0, 0, geometry.width, geometry.height});
     if (attr.border_width > 32767) return {CaptureStatus::ResourceLimit, {}};
 
     std::optional<Layout> layout;
-    request = observer_.checked_request(xid, [&](Display* d) { layout = layout_for(d, attr, width); });
+    request = observer_.checked_request(xid, [&](Display* d) { layout = layout_for(d, attr); });
     if (request != X11Request::Complete) return {status_for(request), {}};
     if (!layout) return {CaptureStatus::Unsupported, {}};
-    const auto bytes = area * layout->channels;
-    const auto scratch_bytes = static_cast<std::uint64_t>(layout->stride) * height;
-    if (bytes > limits_.image_bytes || scratch_bytes > limits_.image_bytes ||
-        bytes > std::numeric_limits<std::size_t>::max() || scratch_bytes > std::numeric_limits<std::size_t>::max() ||
+
+    std::uint64_t total_bytes = 0;
+    std::uint64_t max_scratch = 0;
+    for (const auto& area : areas) {
+        const auto area_bytes = static_cast<std::uint64_t>(area.width) * area.height * layout->channels;
+        const auto rect_scratch = static_cast<std::uint64_t>(stride_for(*layout, area.width)) * area.height;
+        total_bytes += area_bytes;
+        max_scratch = std::max(max_scratch, rect_scratch);
+    }
+    if (total_bytes == 0 || total_bytes > limits_.image_bytes || max_scratch > limits_.image_bytes ||
+        total_bytes > std::numeric_limits<std::size_t>::max() ||
+        max_scratch > std::numeric_limits<std::size_t>::max() ||
         serial_ == std::numeric_limits<std::uint64_t>::max()) return {CaptureStatus::ResourceLimit, {}};
-    auto output_charge = pool_.reserve(bytes);
-    const auto scratch_charge = pool_.reserve(scratch_bytes);
+    auto output_charge = pool_.reserve(total_bytes);
+    const auto scratch_charge = pool_.reserve(max_scratch);
     if (!output_charge || !scratch_charge) return {CaptureStatus::ResourceLimit, {}};
 
     state = redirect(record);
@@ -354,7 +425,6 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     PixmapOwner pixmap{observer_};
     request = observer_.checked_request(xid, [&](Display* d) { pixmap.value = XCompositeNameWindowPixmap(d, xid); });
     if (request != X11Request::Complete || !pixmap.value) {
-        // A failed asynchronous naming request may still return an unused XID.
         pixmap.value = 0;
         return {request == X11Request::Complete ? CaptureStatus::Unavailable : status_for(request), {}};
     }
@@ -370,53 +440,72 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     if (!got || root != observer_.root() || depth != static_cast<unsigned>(attr.depth) ||
         pw != geometry.width + 2 * inset || ph != geometry.height + 2 * inset) return {CaptureStatus::Stale, {}};
 
-    const auto offset_x = area_to_read.x + inset;
-    const auto offset_y = area_to_read.y + inset;
-
     auto image = std::make_shared<FullImage>();
     image->reservation_ = std::move(output_charge);
-    image->pixels_.resize(static_cast<std::size_t>(bytes));
-    bool copied = false;
+    image->pixels_.resize(static_cast<std::size_t>(total_bytes));
+
     const bool prefer_shm = preference == ReadPreference::PreferSharedMemory;
-    if (prefer_shm && capabilities_.shared_memory) {
-        SharedImage shared(observer_);
-        if (shared.allocate(attr.visual, depth, width, height, layout->stride, scratch_bytes)) {
-            request = observer_.checked_request(pixmap.value, [&](Display* d) {
-                got = XShmGetImage(d, pixmap.value, shared.image.value, offset_x, offset_y, AllPlanes);
-            });
-            if (request == X11Request::Complete && got) {
-                copied = normalize(*shared.image.value, *layout, width, height, image->pixels_);
-                if (!copied) return {CaptureStatus::Unsupported, {}};
-                image->method_ = ReadMethod::SharedMemory;
+    bool use_shm = prefer_shm && capabilities_.shared_memory &&
+                   shm_cache_->ensure(static_cast<std::size_t>(max_scratch),
+                                      static_cast<std::size_t>(limits_.image_bytes));
+    std::size_t write_offset = 0;
+    bool used_shm = false;
+    bool fell_back = false;
+
+    for (const auto& area : areas) {
+        const auto raw_stride = stride_for(*layout, area.width);
+        const auto offset_x = static_cast<int>(area.x + inset);
+        const auto offset_y = static_cast<int>(area.y + inset);
+        auto* dst = image->pixels_.data() + write_offset;
+        bool copied = false;
+        if (use_shm) {
+            ImageOwner shm_img{XShmCreateImage(observer_.display(), attr.visual, depth, ZPixmap,
+                                               shm_cache_->segment.shmaddr, &shm_cache_->segment,
+                                               area.width, area.height), true};
+            if (shm_img.value && shm_img.value->bytes_per_line == static_cast<int>(raw_stride)) {
+                request = observer_.checked_request(pixmap.value, [&](Display* d) {
+                    got = XShmGetImage(d, pixmap.value, shm_img.value, offset_x, offset_y, AllPlanes);
+                });
+                if (request == X11Request::Complete && got) {
+                    if (!normalize_into(*shm_img.value, *layout, area.width, area.height, raw_stride, dst)) {
+                        return {CaptureStatus::Unsupported, {}};
+                    }
+                    copied = true;
+                    used_shm = true;
+                }
             }
+            if (!copied) use_shm = false;
         }
+        if (!copied) {
+            ImageOwner raw;
+            request = observer_.checked_request(pixmap.value, [&](Display* d) {
+                raw.value = XGetImage(d, pixmap.value, offset_x, offset_y, area.width, area.height, AllPlanes, ZPixmap);
+            });
+            if (request != X11Request::Complete) return {status_for(request), {}};
+            if (!raw.value) return {CaptureStatus::X11Failure, {}};
+            if (!normalize_into(*raw.value, *layout, area.width, area.height, raw_stride, dst)) {
+                return {CaptureStatus::Unsupported, {}};
+            }
+            if (prefer_shm) fell_back = true;
+        }
+        write_offset += static_cast<std::size_t>(area.width) * area.height * layout->channels;
     }
-    if (!copied) {
-        // Release SHM before allocating conventional XImage storage. One
-        // scratch reservation covers either path, never both at once.
-        ImageOwner raw;
-        request = observer_.checked_request(pixmap.value, [&](Display* d) {
-            raw.value = XGetImage(d, pixmap.value, offset_x, offset_y, width, height, AllPlanes, ZPixmap);
-        });
-        if (request != X11Request::Complete) return {status_for(request), {}};
-        if (!raw.value) return {CaptureStatus::X11Failure, {}};
-        if (!normalize(*raw.value, *layout, width, height, image->pixels_)) return {CaptureStatus::Unsupported, {}};
-        image->fallback_ = prefer_shm;
-    }
-    // The X server can resize, unmap or recycle the window while pixels were
-    // being read. Reconcile before handing an immutable buffer to the caller.
+
     s02::WindowRecord latest;
     state = current(id, epoch, latest);
     if (state != CaptureStatus::Captured) return {state, {}};
     if (latest.observation.xid != xid || latest.observation.geometry != geometry) return {CaptureStatus::Stale, {}};
+
     image->lifetime_ = id;
     image->epoch_ = epoch;
     image->serial_ = ++serial_;
     image->width_ = geometry.width;
     image->height_ = geometry.height;
-    image->stride_ = width * layout->channels;
-    if (changed_only) image->region_ = area_to_read;
+    image->stride_ = areas.size() == 1 ? areas.front().width * layout->channels : 0;
+    if (changed_only) image->regions_ = std::move(areas);
     image->format_ = layout->channels == 4 ? PixelFormat::PremultipliedRgba32 : PixelFormat::Rgb24;
+    image->method_ = used_shm && !fell_back ? ReadMethod::SharedMemory : ReadMethod::GetImage;
+    image->fallback_ = fell_back;
     return {CaptureStatus::Captured, std::move(image)};
 } catch (const std::bad_alloc&) {
     return {CaptureStatus::ResourceLimit, {}};

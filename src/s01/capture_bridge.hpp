@@ -1,6 +1,8 @@
 #pragma once
 
 #include "s01/child_process.hpp"
+#include "s01/unique_fd.hpp"
+#include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/protocol/transfer.hpp"
 
 #include <atomic>
@@ -21,6 +23,7 @@ struct CapturedWindow {
     std::int32_t x = 0, y = 0;
     std::uint8_t format = 0, role = 0;
     bool can_close = false, cursor = false;
+    protocol::MediaCodec codec = protocol::MediaCodec::Raw;
     std::uint32_t compressed_size = 0;
     std::uint64_t refresh = 0;
     std::uint64_t generation = 0, sequence = 0;
@@ -29,7 +32,16 @@ struct CapturedWindow {
     bool active = true, counted = true, modal = false;
     protocol::Opcode event = protocol::Opcode::Offer;
     std::string payload;
-    std::optional<DamageRect> region;
+    std::vector<DamageRect> regions;
+
+    [[nodiscard]] std::uint32_t decoded_bytes() const noexcept {
+        if (cursor) return stride * height;
+        if (regions.empty()) return stride * height;
+        const std::uint32_t channels = format + 2U;
+        std::uint64_t sum = 0;
+        for (const auto& r : regions) sum += static_cast<std::uint64_t>(r.width) * channels * r.height;
+        return static_cast<std::uint32_t>(sum);
+    }
 };
 
 // The Xlib subprocess may block. Only this bridge's parent owns its PID,
@@ -38,19 +50,34 @@ class CaptureBridge {
 public:
     explicit CaptureBridge(protocol::ReservationPool pool) : pool_(std::move(pool)) {}
     ~CaptureBridge();
-    bool start(const SessionResources& resources, std::uint32_t compression_limit, int quota_fd);
+    bool start(const SessionResources& resources, const protocol::Profile& profile,
+               bool allow_lz4, bool allow_zstd, bool allow_pipelined, int quota_fd);
     bool step();
     bool stop();
     std::optional<CapturedWindow> take();
     bool command(protocol::Opcode opcode, std::string_view bytes);
+    int pipe_fd() const noexcept { return pipe_; }
+    int ready_wake_fd() const noexcept { return ready_wake_.fd(); }
+    void drain_ready_wake() const noexcept { ready_wake_.drain(); }
+    void notify_ready_wake() const noexcept { ready_wake_.notify(); }
+    int cmd_wake_fd() const noexcept { return cmd_wake_.fd(); }
+    void drain_cmd_wake() const noexcept { cmd_wake_.drain(); }
+    void notify_cmd_wake() const noexcept { cmd_wake_.notify(); }
     unsigned error_code() const { return error_code_; }
     unsigned managed() const { return managed_.load(); }
 private:
     protocol::ReservationPool pool_;
+    protocol::Profile profile_{protocol::reference_profile};
     OwnedProcess child_;
     int pipe_ = -1;
+    EventFd ready_wake_;
+    EventFd cmd_wake_;
     unsigned error_code_ = 13;
     std::uint32_t compression_limit_ = 0;
+    bool allow_lz4_ = false;
+    bool allow_zstd_ = false;
+    bool allow_pipelined_ = false;
+    protocol::BlockCompressor compressor_;
     std::optional<CapturedWindow> incoming_;
     std::size_t received_ = 0;
     std::mutex mutex_;

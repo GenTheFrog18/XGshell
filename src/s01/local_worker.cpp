@@ -201,8 +201,8 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
             return cleanup_complete ? 0 : 1;
         }
 
-        if (!state.ended && listener) {
-            if (auto peer = directory.accept(listener.get()); peer && requests.size() < 8) {
+        if (!state.ended && listener && requests.size() < 8) {
+            if (auto peer = directory.accept(listener.get())) {
                 requests.push_back({Connection(std::move(peer), false), now + 5s});
             }
         }
@@ -247,7 +247,23 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
             if (it->replied && it->connection.flush() != Progress::Wait) it = requests.erase(it);
             else ++it;
         }
-        std::this_thread::sleep_for(10ms);
+        std::vector<pollfd> watch;
+        watch.reserve(12);
+        const int wake = backend.wake_fd();
+        if (wake >= 0) watch.push_back({wake, POLLIN, 0});
+        if (initial) watch.push_back({initial->fd(), static_cast<short>(POLLIN | (initial->pending() ? POLLOUT : 0)), 0});
+        if (attached) watch.push_back({attached->fd(), static_cast<short>(POLLIN | (attached->pending() ? POLLOUT : 0)), 0});
+        if (!state.ended && listener && requests.size() < 8) watch.push_back({listener.get(), POLLIN, 0});
+        for (const auto& req : requests) {
+            watch.push_back({req.connection.fd(),
+                             static_cast<short>(req.replied ? POLLOUT : POLLIN), 0});
+        }
+        if (!watch.empty()) {
+            const int ready = ::poll(watch.data(), static_cast<nfds_t>(watch.size()), 20);
+            if (ready > 0 && wake >= 0 && (watch.front().revents & POLLIN)) backend.drain_wake();
+        } else {
+            std::this_thread::sleep_for(10ms);
+        }
     }
 }
 

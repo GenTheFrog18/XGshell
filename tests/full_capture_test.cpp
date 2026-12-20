@@ -181,6 +181,42 @@ void capture_pixels(X11WindowObserver& observer, FullCapture& capturer, Reservat
         }
     }
 
+    // Two separate X11 draws in distant corners must stay separate instead of inflating to the full bounding box.
+    {
+        const GC gc = XCreateGC(draw, window, 0, nullptr);
+        XSetForeground(draw, gc, 0x10a030);
+        XFillRectangle(draw, window, gc, 0, 0, 10, 10);
+        XSetForeground(draw, gc, 0x20b040);
+        XFillRectangle(draw, window, gc, 120, 80, 10, 10);
+        XFreeGC(draw, gc);
+        XSync(draw, False);
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        CaptureResult multi{CaptureStatus::Unchanged, {}};
+        do {
+            multi = capturer.capture_changes(record.lifetime_id, record.geometry_epoch);
+            if (multi.image) break;
+            std::this_thread::sleep_for(10ms);
+        } while (std::chrono::steady_clock::now() < until);
+        if (!multi.image || multi.image->regions().size() != 2 ||
+            multi.image->pixels().size() != 2 * 10 * 10 * 3) {
+            std::cerr << "multi regions=" << (multi.image ? multi.image->regions().size() : 0)
+                      << " pixels=" << (multi.image ? multi.image->pixels().size() : 0);
+            if (multi.image) {
+                for (const auto& r : multi.image->regions()) {
+                    std::cerr << " [" << r.x << "," << r.y << " " << r.width << "x" << r.height << "]";
+                }
+            }
+            std::cerr << '\n';
+            check(false, "disjoint damage preserves two compact rectangles");
+        }
+        const std::array<std::uint8_t, 3> first_rgb{0x10, 0xa0, 0x30};
+        const std::array<std::uint8_t, 3> second_rgb{0x20, 0xb0, 0x40};
+        for (std::size_t i = 0; i < 300; ++i) {
+            check(multi.image->pixels()[i] == first_rgb[i % 3], "first disjoint rect pixels match");
+            check(multi.image->pixels()[300 + i] == second_rgb[i % 3], "second disjoint rect pixels match");
+        }
+    }
+
     XSetWindowAttributes cover_attrs{};
     cover_attrs.override_redirect = True;
     cover_attrs.background_pixel = 0x11ff11;

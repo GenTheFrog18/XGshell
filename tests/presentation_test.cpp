@@ -310,6 +310,69 @@ void verify_budget() {
           "allocation failure retains last complete frame");
 }
 
+void verify_pipelining_and_popup_update() {
+    PresentStatus status{};
+    ReservationPool pool(4096);
+    auto client = Presentation::open(session, goyshell_profile(), pool, status);
+    check(client && status == PresentStatus::Accepted, "open multi-slot presentation owner");
+    check(client->announce({1, 1, SurfaceRole::Normal, 0, true, "Host"}) == PresentStatus::Accepted &&
+          client->announce({2, 1, SurfaceRole::Popup, 1, false, "Menu"}) == PresentStatus::Accepted,
+          "announce host and popup");
+    check(client->geometry(1, 1, 3, 2) == PresentStatus::Accepted &&
+          client->geometry(2, 1, 3, 2) == PresentStatus::Accepted, "set geometries");
+    check(put(*client, rgb(1), rgb_bytes(10, 20, 30)).status == PresentStatus::Accepted &&
+          put(*client, rgb(2), rgb_bytes(40, 50, 60)).status == PresentStatus::Accepted,
+          "present initial frames");
+    auto* host = widget(*client, 1);
+    auto* popup = widget(*client, 2);
+    check(popup->isVisible(), "popup visible after initial commit");
+    // Updating live popup metadata must not hide an already visible popup.
+    client->update_surface({2, 1, SurfaceRole::Popup, 1, false, "Menu updated", 10, 20, true});
+    check(popup->isVisible(), "live popup remains visible after metadata update");
+
+    auto r1 = rgb(1, 1, 1, 2);
+    r1.stride = 0;
+    r1.sequence = 1;
+    r1.regions = {{0, 0, 1, 1, 3}};
+    auto r2 = rgb(1, 1, 1, 3);
+    r2.stride = 0;
+    r2.sequence = 2;
+    r2.regions = {{2, 1, 1, 1, 3}};
+    auto r_gap = rgb(1, 1, 1, 4);
+    r_gap.stride = 0;
+    r_gap.sequence = 4;
+    r_gap.regions = {{1, 0, 1, 1, 3}};
+
+    auto p1 = client->prepare(r1);
+    auto p2 = client->prepare(r2);
+    check(p1.status == PresentStatus::Accepted && p1.permit &&
+          p2.status == PresentStatus::Accepted && p2.permit, "prepare two pipelined regions");
+    check(client->prepare(r_gap).status == PresentStatus::Stale, "reject sequence gap in pipeline");
+    check(client->commit(p2.permit, std::string("\x77\x88\x99", 3)).status == PresentStatus::Stale,
+          "forbid out-of-order pipelined commit");
+    check(client->commit(p1.permit, std::string("\x11\x22\x33", 3)).status == PresentStatus::Accepted &&
+          client->commit(p2.permit, std::string("\x77\x88\x99", 3)).status == PresentStatus::Accepted,
+          "commit pipelined regions in FIFO order");
+    const auto img = painted(*host);
+    check(img.pixelColor(0, 0) == QColor(0x11, 0x22, 0x33) &&
+          img.pixelColor(2, 1) == QColor(0x77, 0x88, 0x99) &&
+          img.pixelColor(1, 0) == QColor(10, 20, 30), "both pipelined updates applied");
+
+    auto r3 = r1;
+    r3.sequence = 3;
+    r3.capture = 4;
+    auto r4 = r2;
+    r4.sequence = 4;
+    r4.capture = 5;
+    auto p3 = client->prepare(r3);
+    auto p4 = client->prepare(r4);
+    check(p3.status == PresentStatus::Accepted && p4.status == PresentStatus::Accepted,
+          "prepare second pipelined pair");
+    check(client->cancel(p3.permit) == PresentStatus::Accepted, "cancel earlier pipelined region");
+    check(client->commit(p4.permit, std::string("\xaa\xbb\xcc", 3)).status == PresentStatus::Stale,
+          "canceling earlier region invalidates dependent later region");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -332,6 +395,7 @@ int main(int argc, char** argv) {
                 verify_native();
                 verify_budget();
                 verify_damage();
+                verify_pipelining_and_popup_update();
             }
         }
         if (display) display->stop();

@@ -1,14 +1,15 @@
 #include "child_process.hpp"
+#include "unique_fd.hpp"
 
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <fcntl.h>
 #include <spawn.h>
-#include <sstream>
 #include <string_view>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -63,17 +64,42 @@ struct ProcessStat {
 
 ProcessStat proc_stat(const std::filesystem::path& path) {
     ProcessStat result;
-    std::ifstream input(path / "stat");
-    std::string line;
-    if (!std::getline(input, line)) return result;
+    const auto stat_path = path / "stat";
+    UniqueFd fd(::open(stat_path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!fd) return result;
+    std::array<char, 1024> buf{};
+    const auto n = ::read(fd.get(), buf.data(), buf.size());
+    if (n <= 0) return result;
+    const std::string_view line(buf.data(), static_cast<std::size_t>(n));
     const auto end = line.rfind(") ");
-    if (end == std::string::npos) return result;
-    std::istringstream fields(line.substr(end + 2));
-    pid_t parent = 0;
-    if (!(fields >> result.state >> parent >> result.group >> result.session)) return {};
-    std::string ignored;
-    for (int i = 7; i <= 21; ++i) fields >> ignored;
-    fields >> result.start;
+    if (end == std::string_view::npos || end + 2 >= line.size()) return result;
+    auto rest = line.substr(end + 2);
+    auto next_field = [&]() -> std::string_view {
+        while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+        const auto sep = rest.find(' ');
+        const auto token = sep == std::string_view::npos ? rest : rest.substr(0, sep);
+        rest = sep == std::string_view::npos ? std::string_view{} : rest.substr(sep + 1);
+        return token;
+    };
+    const auto parse_i64 = [](std::string_view token, std::int64_t& out) {
+        if (token.empty()) return false;
+        const auto res = std::from_chars(token.data(), token.data() + token.size(), out);
+        return res.ec == std::errc{} && res.ptr == token.data() + token.size();
+    };
+    const auto state_tok = next_field();
+    std::int64_t parent = 0, group = 0, session = 0;
+    if (state_tok.size() != 1 || !parse_i64(next_field(), parent) ||
+        !parse_i64(next_field(), group) || !parse_i64(next_field(), session)) return {};
+    result.state = state_tok.front();
+    result.group = static_cast<pid_t>(group);
+    result.session = static_cast<pid_t>(session);
+    for (int i = 7; i <= 21; ++i) (void)next_field();
+    const auto start_tok = next_field();
+    if (!start_tok.empty()) {
+        std::uint64_t ticks = 0;
+        const auto res = std::from_chars(start_tok.data(), start_tok.data() + start_tok.size(), ticks);
+        if (res.ec == std::errc{} && res.ptr == start_tok.data() + start_tok.size()) result.start = ticks;
+    }
     return result;
 }
 
@@ -131,6 +157,25 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
     auto& file = actions.value;
     auto& attr = attributes.value;
 
+    // Relocate any inherited source fd at <= 3 so dup2 never hits the POSIX dup2(fd, fd) CLOEXEC no-op.
+    std::vector<UniqueFd> relocated;
+    const auto safe_source = [&](int fd) -> int {
+        if (fd < 0 || fd > 3) return fd;
+        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, 4);
+        if (moved < 0) return -1;
+        relocated.emplace_back(moved);
+        return moved;
+    };
+    const int safe_in = streams ? safe_source(streams->input) : -1;
+    const int safe_out = streams ? safe_source(streams->output) : -1;
+    const int safe_err = streams ? safe_source(streams->diagnostics) : -1;
+    const int safe_log = streams ? -1 : safe_source(log_fd);
+    const int safe_disp = safe_source(display_fd);
+    if ((streams && (safe_in < 0 || safe_out < 0 || safe_err < 0)) ||
+        (!streams && log_fd >= 0 && safe_log < 0) || (display_fd >= 0 && safe_disp < 0)) {
+        return fail(error, "prepare child descriptors", errno ? errno : EBADF);
+    }
+
     sigset_t mask, defaults;
     ::sigemptyset(&mask);
     ::sigfillset(&defaults);
@@ -140,19 +185,19 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
     if (result == 0) result = posix_spawnattr_setflags(
         &attr, (private_session ? POSIX_SPAWN_SETSID : 0) | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
     if (result == 0) result = streams
-        ? posix_spawn_file_actions_adddup2(&file, streams->input, 0)
+        ? posix_spawn_file_actions_adddup2(&file, safe_in, 0)
         : posix_spawn_file_actions_addopen(&file, 0, "/dev/null", O_RDONLY, 0);
     if (result == 0) result = streams
-        ? posix_spawn_file_actions_adddup2(&file, streams->output, 1)
-        : log_fd < 0
+        ? posix_spawn_file_actions_adddup2(&file, safe_out, 1)
+        : safe_log < 0
         ? posix_spawn_file_actions_addopen(&file, 1, "/dev/null", O_WRONLY, 0)
-        : posix_spawn_file_actions_adddup2(&file, log_fd, 1);
-    if (result == 0) result = posix_spawn_file_actions_adddup2(&file, streams ? streams->diagnostics : 1, 2);
-    if (result == 0 && display_fd >= 0) {
-        result = posix_spawn_file_actions_adddup2(&file, display_fd, 3);
+        : posix_spawn_file_actions_adddup2(&file, safe_log, 1);
+    if (result == 0) result = posix_spawn_file_actions_adddup2(&file, streams ? safe_err : 1, 2);
+    if (result == 0 && safe_disp >= 0) {
+        result = posix_spawn_file_actions_adddup2(&file, safe_disp, 3);
     }
     if (result == 0) {
-        result = posix_spawn_file_actions_addclosefrom_np(&file, display_fd < 0 ? 3 : 4);
+        result = posix_spawn_file_actions_addclosefrom_np(&file, safe_disp < 0 ? 3 : 4);
     }
     if (result != 0) return fail(error, "configure child launch", result);
 

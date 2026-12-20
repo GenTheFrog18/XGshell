@@ -9,6 +9,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -179,7 +180,11 @@ void verify_observer(const std::string& display, const std::string& authority,
             std::cerr << name << " client=" << window << " type=" << type << " format=" << format
                       << " items=" << count;
             if (data && format == 32) {
-                for (unsigned long i = 0; i < count; ++i) std::cerr << ' ' << reinterpret_cast<unsigned long*>(data)[i];
+                for (unsigned long i = 0; i < count; ++i) {
+                    unsigned long item = 0;
+                    std::memcpy(&item, data + i * sizeof(item), sizeof(item));
+                    std::cerr << ' ' << item;
+                }
             }
             std::cerr << '\n';
             if (data) XFree(data);
