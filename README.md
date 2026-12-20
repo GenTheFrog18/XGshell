@@ -2,21 +2,22 @@
 
 > I maintain `goyshell` (`constantines`) as my experimental branch with `GenTheFrog`. Everything here still works with `main`.
 
-Run any Linux desktop app from another PC over SSH like it is sitting on your own desk.
+Run any Linux desktop app from another PC over SSH like it sits on your own desk.
 
-Normal `ssh -X` crawls on real internet. Remote desktop apps need open ports and extra logins. I built `goyshell` to send only the exact pixels that change over your normal SSH login.
+Normal `ssh -X` crawls on real internet. Remote desktop apps need open ports and extra logins. I built `goyshell` to send changed pixels and live app audio over your normal SSH login.
 
-- Exact pixel checks stop browser redraw lag and green terminal bars.
-- Text stays sharp at 1x and 2x screen sizes.
-- Everything rides over key-based SSH with zero open ports and private displays.
+- App audio works out of the box with low-lag Opus sound, lossless mode, and opt-in mic forwarding.
+- Smart video mode speeds up moving screens and snaps back to sharp lossless text when motion stops.
+- Graphics card drawing turns on automatically when supported and falls back to fast CPU drawing on VMs.
+- Native Wayland, a system tray icon, and auto-reconnect keep your app alive through Wi-Fi drops.
 - Older `main` servers and clients keep working with zero setup changes.
 
 ```text
 Your PC (xgshell)                      Remote PC (xgshell-server)
 
-  App windows      <--- pixels ------  Private remote display
-  Keys and mouse   ---- input ------>  Remote app
-                   '--- one SSH ---'
+  App windows + sound  <--- pixels + audio --  Private remote display + audio
+  Keys, mouse, mic     ---- input + mic ---->  Remote app
+                       '----- one SSH ------'
 ```
 
 ## Speed and safety
@@ -25,29 +26,31 @@ I ran `main` and `goyshell` back to back on the same 4-core Linux PC.
 
 | Test | `main` | `goyshell` | Gain |
 | --- | ---: | ---: | --- |
-| Local network (0 ms ping) | 137 ms | **2.1 ms** | **65x faster**, 85% less data |
-| Home internet (20 ms ping) | 182 ms | **23.2 ms** | **7.8x faster**, 80% less data |
-| Mobile hotspot (400 ms ping) | 1,339 ms | **403 ms** | **3.3x faster**, 30% less data |
+| Local network (0 ms ping) | 137.1 ms | **2.1 ms** | **65x faster**, 85% less data |
+| Home internet (20 ms ping) | 181.9 ms | **23.1 ms** | **7.9x faster**, 80% less data |
+| Mobile hotspot (400 ms ping) | 1,339.5 ms | **403.2 ms** | **3.3x faster**, 30% less data |
 | Browser full repaint (1080p, tiny icon) | 6,075 KiB | **1.7 KiB** | **99.97% less data** |
-| Memory use (1,500 updates) | 132 MiB | **0 KiB/update** | No leak |
-| All 29 speed and safety tests | 17 / 24 | **29 / 29** | All pass |
+| Live 1080p fast-motion video encode | Not built | **1.4 ms** | **98.4% less data** (95 KiB) |
+| Live stereo app audio (10 ms frame) | Not built | **0.07 ms** | **89.5% less data** (201 B) |
+| Memory use (1,500 updates) | 131.8 MiB | **0 KiB/update** | No leak (130.6 MiB peak) |
+| All 32 speed, crash, and safety tests | 17 / 24 | **32 / 32** | All pass |
 
-Read my [full speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) for all 17 tests, or my [security audit](docs/security/SECURITY-REPORT.md) for all 9 fixes.
+Read my [full speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) for all benchmarks and tuning rounds, or my [security audit](docs/security/SECURITY-REPORT.md) for all 9 fixes.
 
 ## Install
 
-You need Linux on both PCs and working key-based SSH login. The remote server needs zero Qt packages.
+You need Linux on both PCs and working key-based SSH login. The remote server needs zero Qt or OpenGL packages.
 
-Install packages on your desktop PC (Debian or Ubuntu).
+Install packages on your desktop PC (Debian or Ubuntu). Add `qt6-wayland` for native Wayland and `libopus0` plus `libpulse0` for audio.
 
 ```sh
-sudo apt install build-essential cmake qt6-base-dev qt6-qpa-plugins liblz4-dev libzstd-dev openssh-client
+sudo apt install build-essential cmake qt6-base-dev qt6-qpa-plugins qt6-wayland liblz4-dev libzstd-dev libjpeg62-turbo-dev libopus0 libpulse0 openssh-client
 ```
 
-Install packages on the remote server (Debian or Ubuntu).
+Install packages on the remote server (Debian or Ubuntu). Add `libopus0`, `libpulse0`, and `pulseaudio-utils` if you want app audio.
 
 ```sh
-sudo apt install build-essential cmake libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev libxext-dev libxtst-dev liblz4-dev libzstd-dev openssh-server xvfb openbox xauth
+sudo apt install build-essential cmake libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev libxext-dev libxtst-dev liblz4-dev libzstd-dev libjpeg62-turbo-dev libopus0 libpulse0 pulseaudio-utils openssh-server xvfb openbox xauth
 ```
 
 Build outside this folder so git stays clean.
@@ -91,19 +94,22 @@ xgshell user@host -- xterm
 
 Close the window to quit the app. Press `Ctrl+C` in the terminal to stop the session and clean up. Add `--debug` if startup fails and you need SSH logs.
 
-| What you want | Command or shortcut |
+| What you want | Command or option |
 | --- | --- |
 | Run an app | `xgshell DEST -- PROGRAM [ARG ...]` |
 | Run an exact path | `xgshell --exec-path /usr/bin/xterm DEST -- [ARG ...]` |
+| Pick audio mode | `--audio=opus` (default), `--audio=lossless`, `--audio=off` |
+| Turn on microphone | `--mic` (off by default for privacy) |
+| Pick image mode | `--quality=auto` (default), `--quality=lossless`, `--video` |
+| Pick screen drawing | `--renderer=auto` (default), `--renderer=gpu`, `--renderer=cpu` |
+| Change reconnect wait | `--reconnect-timeout 300` (default) or `--no-reconnect` |
+| Hide system tray icon | `--no-tray` |
 | Run in background | `xgshell --detach DEST -- PROGRAM [ARG ...]` |
-| Check session status | `xgshell status SESSION_ID` |
-| Watch live stats | `xgshell stats SESSION_ID [--jsonl] [--once]` |
+| Check status or live stats | `xgshell status SESSION_ID` or `xgshell stats SESSION_ID` |
 | Re-open a session | `xgshell attach SESSION_ID` |
-| Highlight changed areas | `xgshell --show-damage DEST -- PROGRAM [ARG ...]` |
-| Open window menu | `Ctrl+Alt+M` |
-| Force full redraw | `Ctrl+Shift+F5` |
+| Window menu or full redraw | `Ctrl+Alt+M` or `Ctrl+Shift+F5` |
 
-If a window does not show up, run `xgshell` inside your desktop terminal. If SSH blocks login, run `ssh -G DEST` and turn off forwarding, proxy, or custom commands for that host. If a window looks stuck, press `Ctrl+Shift+F5`.
+If a window does not show up, run `xgshell` inside your desktop terminal. If SSH blocks login, run `ssh -G DEST` and turn off forwarding, proxy, or custom commands for that host. If a window looks stuck, press `Ctrl+Shift+F5` or click Refresh in the tray icon.
 
 <details>
 <summary>Run tests and benchmarks</summary>
@@ -132,8 +138,8 @@ cmake --build ../build-bench -j
 
 | Guide | What is inside |
 | --- | --- |
-| [Branch report](docs/GOYSHELL-REPORT.md) | What I changed on `goyshell`, spec checks, and next features |
-| [Speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) | How I got 65x speed and how I tested all 17 benchmarks |
+| [Branch report](docs/GOYSHELL-REPORT.md) | What I built on `goyshell`, spec checks, and remaining ideas |
+| [Speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) | How I got 65x speed, tuning rounds, and all 32 gates |
 | [Security audit](docs/security/SECURITY-REPORT.md) | Threat map, 9 bugs I fixed, and attack test results |
 | [Live stats](docs/performance.md) | How I read `xgshell stats` to spot lag or packet loss |
 | [Security policy](SECURITY.md) | How to report a security bug to `GenTheFrog` or me privately |
@@ -143,7 +149,7 @@ cmake --build ../build-bench -j
 
 - [ISO C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines) and [SEI CERT C++](https://wiki.sei.cmu.edu/confluence/display/cplusplus)
 - [OpenSSF Compiler Hardening Guide](https://best.openssf.org/Compiler-Hardening-Guides/Compiler-Options-Hardening-Guide-for-C-and-C++.html) and [NASA/JPL Power of 10](https://en.wikipedia.org/wiki/The_Power_of_10:_Rules_for_Developing_Safety-Critical_Code)
-- [Google Engineering Practices](https://google.github.io/eng-practices/)
+- [Google Engineering Practices](https://google.github.io/eng-practices/) and [RFC 6716 Opus](https://datatracker.ietf.org/doc/html/rfc6716)
 - [FIRST CVSS v4.0](https://www.first.org/cvss/v4.0/specification-document), [MITRE CWE Top 25](https://cwe.mitre.org/top25/), [OWASP ASVS v5.0](https://owasp.org/www-project-application-security-verification-standard/), [OWASP Threat Modeling](https://owasp.org/www-community/Threat_Modeling), and [NIST SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final)
 
 </details>

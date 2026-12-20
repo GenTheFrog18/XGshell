@@ -75,8 +75,8 @@ In `XGS-SEC-07` (1.0 Low, CWE-367), a local app able to edit your SSH config bet
 | --- | --- | --- |
 | Login | System SSH handles keys, host checks, and encryption. XGshell disables password prompts, forwarding, and proxy shortcuts. | Trusts your SSH setup and known-hosts file. |
 | Starting apps | Client calls one fixed server path. App names and flags travel as binary data with zero command shell. | Remote apps run under your normal remote account. |
-| Screen data | Every message checks headers, size caps, text, and exact pixel sizes before copying memory. Bad data ends the session. | A hacked server can show junk pixels or drop the session, while client memory stays safe. |
-| Private files | Remote display has no network port and uses a random token. Local session files live in owner-only folders with user-ID checks. | Apps running as root or your own user already own your desktop. |
+| Screen and media | Every pixel, JPEG, audio, and resume frame checks headers and size caps before copying memory. Bad data ends the session. | A hacked server can show junk pixels or drop sound, while client memory stays safe. |
+| Reconnect and audio | Resume sockets live in owner-only folders with peer user-ID checks, constant-time 256-bit tokens, and 3-strike lockouts. Mic is off by default. | Apps running as root or your own user already own your desktop. |
 | Memory caps | Image buffers stay inside fixed pools and a 2 GiB user cap. Release programs ship with memory-safety guards on. | Big 4K windows still use real RAM up to the cap. |
 
 | Threat | What happens | Defense |
@@ -100,11 +100,11 @@ In `XGS-SEC-07` (1.0 Low, CWE-367), a local app able to edit your SSH config bet
 
 I ran every security test on a 4-core Linux PC with live memory and math checkers turned on.
 
-My attack suite (`xgshell-bench-security`) passed all 5 parts. I sent 50,000 broken network messages (49,576 blocked, 0 crashes), 15 memory bombs (0 leaked bytes), 6 credit and slot tricks, 32 SSH and launch path tricks, and 4 symlink, folder-rights, and 2 GiB cap tricks.
+My attack suite (`xgshell-bench-security`) passed all 5 parts under live memory checkers. I sent 50,000 broken network messages including audio, quality, and resume frames (49,576 blocked, 0 crashes), 18 LZ4, Zstd, and JPEG memory bombs (0 leaked bytes), 6 credit and slot tricks, 32 SSH and launch path tricks, and 4 symlink, folder-rights, and 2 GiB cap tricks.
 
-I also ran a 2.1M random fuzzer across all 7 input readers. That run caught `XGS-SEC-09` live. After my fix, all 2.1M runs finished with zero crashes, zero math errors, and zero leaks.
+I also ran all 28 Debug tests and all 28 memory-checked tests (including audio codec and jitter, hybrid JPEG video, and reconnect handover), plus a 2.1M random fuzzer across input readers. Zero crashes, zero math errors, and zero XGshell memory leaks appeared.
 
-All 6 live crash tests also pass. I tested odd window sizes, 50 churning popups, stuck keys, one-way drops, and sudden forced kills with zero leftover apps or files. Static checks found zero errors across all 52 C++ source and header files, and binary checks proved zero Qt libraries in `xgshell-server`.
+All 6 live crash tests also pass. I tested odd window sizes, 50 churning popups, stuck keys, one-way drops, and sudden forced kills with zero leftover apps or files. Split Release binary checks proved zero Qt and zero OpenGL libraries in `xgshell-server`.
 
 <details>
 <summary>Run my security test suite yourself</summary>
