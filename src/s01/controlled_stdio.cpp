@@ -17,6 +17,7 @@
 #include <poll.h>
 #include <sys/random.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 
@@ -354,11 +355,20 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
 
     const auto flush_outgoing = [&] {
         for (int i = 0; i < 16 && output_open && !peer.outgoing().empty(); ++i) {
-            const auto bytes = peer.outgoing();
-            const auto count = ::write(STDOUT_FILENO, bytes.data(), bytes.size());
+            std::array<std::string_view, 8> parts{};
+            const auto part_count = peer.outgoing_batch(parts.data(), parts.size());
+            if (part_count == 0) break;
+            std::array<iovec, 8> iov{};
+            for (std::size_t p = 0; p < part_count; ++p) {
+                iov[p].iov_base = const_cast<char*>(parts[p].data());
+                iov[p].iov_len = parts[p].size();
+            }
+            const auto count = part_count == 1
+                ? ::write(STDOUT_FILENO, parts[0].data(), parts[0].size())
+                : ::writev(STDOUT_FILENO, iov.data(), static_cast<int>(part_count));
             if (count > 0) {
                 const auto written_at = Clock::now();
-                peer.written(static_cast<std::size_t>(count), written_at);
+                peer.written_batch(static_cast<std::size_t>(count), written_at);
                 if (graphics) {
                     slice.advance(runtime, peer, written_at);
                     peer.schedule_media(written_at);

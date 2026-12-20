@@ -98,6 +98,39 @@ std::string_view SessionController::outgoing() const {
     return std::string_view(item.frame).substr(item.written);
 }
 
+std::size_t SessionController::outgoing_batch(std::string_view* parts, std::size_t max_parts) const {
+    if (!parts || max_parts == 0) return 0;
+    if (!selected_media_.empty()) {
+        parts[0] = selected_media_;
+        return 1;
+    }
+    std::size_t count = 0;
+    std::size_t total = 0;
+    for (const auto& item : output_) {
+        if (count >= max_parts) break;
+        const auto view = std::string_view(item.frame).substr(item.written);
+        if (count > 0 && total + view.size() > 65536) break;
+        parts[count++] = view;
+        total += view.size();
+        if (item.opcode == Opcode::Hello || item.opcode == Opcode::Select ||
+            item.opcode == Opcode::HelloAck || item.opcode == Opcode::Launch) break;
+    }
+    return count;
+}
+
+void SessionController::written_batch(std::size_t bytes, Deadline now) {
+    while (bytes > 0) {
+        const auto next = outgoing();
+        if (next.empty()) {
+            fail(SessionFailure::Local, false, now);
+            return;
+        }
+        const auto step = std::min(bytes, next.size());
+        written(step, now);
+        bytes -= step;
+    }
+}
+
 void SessionController::written(std::size_t bytes, Deadline now) {
     if (bytes == 0) return;
     if (bytes > outgoing().size()) {
@@ -360,9 +393,33 @@ bool SessionController::publish(Opcode opcode, std::string_view payload, Deadlin
 bool SessionController::offer(std::string_view descriptor, Reservation charge, std::string bytes, Deadline now) {
     std::string frame;
     const auto error = codec_.send_offer(descriptor, std::move(charge), std::move(bytes), frame);
-    if (queue(Opcode::Offer, std::move(frame), error)) return true;
-    media_failure(5, now);
-    return false;
+    if (!queue(Opcode::Offer, std::move(frame), error)) {
+        media_failure(5, now);
+        return false;
+    }
+    // Coalesce Offer+Chunk+End for single-chunk fast-push updates into one pipe write.
+    if (role_ == Role::Server && selected_media_.empty() && transfers() && selection()) {
+        const auto id = Reader(descriptor).u64();
+        const auto* desc = transfers()->descriptor(id);
+        const auto progress = transfers()->progress(id);
+        const auto max_frames = control_frames - critical_frames;
+        const auto max_bytes = control_bytes - critical_bytes;
+        if (desc && progress && progress->admitted && !progress->barrier &&
+            desc->encoded <= selection()->effective.chunk && output_.size() + 2 <= max_frames &&
+            queued_bytes_ <= max_bytes && desc->encoded + 128 <= max_bytes - queued_bytes_) {
+            std::string_view chunk_view;
+            if (codec_.select_chunk(id, chunk_view) == WireError::None) {
+                std::string chunk_frame(chunk_view);
+                if (codec_.chunk_written() != WireError::None ||
+                    !queue(Opcode::Chunk, std::move(chunk_frame), WireError::None) ||
+                    !media_control({Opcode::End, id, desc->encoded}, now)) {
+                    media_failure(10, now);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool SessionController::media_control(const MediaControl& control, Deadline now) {
@@ -506,12 +563,13 @@ void advance_client(SshChannel& channel, SessionController& controller, Deadline
         }
     }
     for (int i = 0; i < 16; ++i) {
-        const auto pending = controller.outgoing();
-        if (pending.empty()) break;
+        std::array<std::string_view, 8> parts{};
+        const auto count = controller.outgoing_batch(parts.data(), parts.size());
+        if (count == 0) break;
         std::size_t wrote = 0;
-        const auto out = channel.write_ready(pending, wrote);
+        const auto out = channel.write_batch_ready(parts.data(), count, wrote);
         if (out.status == SshStatus::Ok) {
-            controller.written(wrote, now);
+            controller.written_batch(wrote, now);
         } else {
             if (out.status != SshStatus::WouldBlock) controller.transport_lost(false, now);
             break;

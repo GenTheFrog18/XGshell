@@ -15,6 +15,7 @@
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -341,6 +342,30 @@ SshResult SshChannel::write_ready(std::string_view bytes, std::size_t& written) 
         return {};
     }
     if (count < 0 && (errno == EINTR || errno == EAGAIN)) return {SshStatus::WouldBlock, ""};
+    close_write();
+    return {SshStatus::Io, "write SSH protocol stream"};
+}
+
+SshResult SshChannel::write_batch_ready(const std::string_view* parts, std::size_t count, std::size_t& written) {
+    written = 0;
+    if (state_->protocol.get() < 0 || !state_->write_open) return {SshStatus::Eof, "SSH protocol input closed"};
+    if (!parts || count == 0) return {};
+    if (count == 1) return write_ready(parts[0], written);
+    std::array<iovec, 8> iov{};
+    const std::size_t n = std::min(count, iov.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        iov[i].iov_base = const_cast<char*>(parts[i].data());
+        iov[i].iov_len = parts[i].size();
+    }
+    msghdr msg{};
+    msg.msg_iov = iov.data();
+    msg.msg_iovlen = n;
+    const auto sent = ::sendmsg(state_->protocol.get(), &msg, MSG_NOSIGNAL);
+    if (sent > 0) {
+        written = static_cast<std::size_t>(sent);
+        return {};
+    }
+    if (sent < 0 && (errno == EINTR || errno == EAGAIN)) return {SshStatus::WouldBlock, ""};
     close_write();
     return {SshStatus::Io, "write SSH protocol stream"};
 }

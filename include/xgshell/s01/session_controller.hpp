@@ -41,7 +41,9 @@ public:
     void tick(Deadline now);
     void transport_lost(bool can_report, Deadline now);
     std::string_view outgoing() const;
+    std::size_t outgoing_batch(std::string_view* parts, std::size_t max_parts) const;
     void written(std::size_t bytes, Deadline now);
+    void written_batch(std::size_t bytes, Deadline now);
     const std::optional<protocol::LaunchRequest>& launch() const { return launch_; }
 
     bool report_stage(unsigned stage, Deadline now);
