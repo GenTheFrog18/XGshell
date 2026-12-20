@@ -40,8 +40,11 @@ constexpr std::uint64_t core_capabilities = 0x3f;
 constexpr std::uint64_t lz4_capability = 0x40;
 constexpr std::uint64_t pipelined_regions_capability = 0x100;
 constexpr std::uint64_t zstd_capability = 0x200;
+constexpr std::uint64_t fast_small_push_capability = 0x400;
 constexpr std::uint64_t optional_capabilities =
-    lz4_capability | pipelined_regions_capability | zstd_capability;
+    lz4_capability | pipelined_regions_capability | zstd_capability | fast_small_push_capability;
+constexpr std::uint32_t fast_small_push_max_encoded = 65536;
+constexpr std::uint32_t fast_small_push_max_decoded = 524288;
 constexpr std::uint32_t header_size = 16;
 constexpr std::uint32_t chunk_prefix_size = 12;
 
@@ -68,6 +71,7 @@ constexpr Profile reference_profile{
 constexpr Profile goyshell_profile() noexcept {
     auto p = reference_profile;
     p.credit = 4U * 1024U * 1024U;
+    p.chunk = 65536;
     p.slots = 24;
     return p;
 }

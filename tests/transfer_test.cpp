@@ -525,6 +525,75 @@ void pipelined_same_source_regions() {
     }
 }
 
+void fast_small_push_regions() {
+    auto profile = small_profile();
+    profile.slots = 4;
+    profile.offers = 4;
+    profile.transfers = 4;
+    profile.credit = 32;
+    profile.chunk = 16;
+
+    const auto caps = core_capabilities | pipelined_regions_capability | fast_small_push_capability;
+    Peers peers(profile, 4096, caps);
+    // Initial Full must never auto-admit; explicit Admit is still required.
+    peers.offer(1, 1, 2, 1);
+    require(!peers.tx().progress(1)->admitted && !peers.rx().progress(1)->admitted,
+            "full frame never auto-admits");
+    peers.admit(1, 1);
+    {
+        Assembly assembly(8);
+        std::string_view selected;
+        while (assembly.copied < 8) {
+            ok(peers.server.select_chunk(1, selected), "select full chunk");
+            ok(peers.client.receive(selected, assembly.callbacks()), "receive full chunk");
+            ok(peers.server.chunk_written(), "complete full chunk");
+        }
+        peers.from_client({Opcode::CreditReturn, 1, 8});
+        peers.from_server({Opcode::End, 1, 8});
+        ok(peers.tx().release_object(1), "release full sender");
+        auto backing = peers.receiver_pool.reserve(8);
+        ok(peers.rx().present(1, backing, [](const MediaOffer&) { return true; }), "present full");
+        ok(peers.rx().release_object(1), "release full receiver");
+        peers.from_client({Opcode::Settled, 1, 8, MediaReason::None, MediaOutcome::Accepted});
+    }
+
+    // Small Region after settled Full auto-admits on both peers and streams in 1 flight.
+    std::string offer_frame;
+    auto charge = peers.sender_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
+    ok(peers.server.send_offer(region_offer(2, 1, 1, 2, 1), std::move(charge), std::string(8, '\x77'), offer_frame),
+       "send fast-push region offer");
+    require(peers.tx().progress(2)->admitted, "server auto-admits small region");
+    std::string_view chunk_frame;
+    ok(peers.server.select_chunk(2, chunk_frame), "server selects chunk without waiting for Admit");
+    std::string bundle = offer_frame;
+    bundle.append(chunk_frame);
+    ok(peers.server.chunk_written(), "complete fast-push chunk");
+    std::string end_frame;
+    ok(peers.server.send_transfer({Opcode::End, 2, 8}, end_frame), "send fast-push End");
+    bundle.append(end_frame);
+
+    Assembly assembly(8);
+    ok(peers.client.receive(bundle, assembly.callbacks()), "client receives Offer+Chunk+End in one flight");
+    require(assembly.copied == 8 && peers.rx().progress(2)->admitted && peers.rx().progress(2)->barrier,
+            "client auto-admitted and assembled fast-push in one flight");
+    ok(peers.tx().release_object(2), "release fast-push sender");
+    auto backing = peers.receiver_pool.reserve(8);
+    ok(peers.rx().present(2, backing, [](const MediaOffer&) { return true; }), "present fast-push");
+    ok(peers.rx().release_object(2), "release fast-push receiver");
+    peers.from_client({Opcode::CreditReturn, 2, 8});
+    peers.from_client({Opcode::Settled, 2, 8, MediaReason::None, MediaOutcome::Accepted});
+    require(peers.tx().available() == 32 && peers.rx().available() == 32, "fast-push credit balanced");
+
+    // Oversized region above profile.chunk must not auto-admit.
+    std::string big_offer;
+    auto big_charge = peers.sender_pool.reserve(std::max<std::size_t>(24, std::string{}.capacity()));
+    ok(peers.server.send_offer(region_offer(3, 1, 2, 6, 1), std::move(big_charge), std::string(24, '\x55'), big_offer),
+       "send oversized region offer");
+    ok(peers.client.receive(big_offer), "receive oversized region offer");
+    require(!peers.tx().progress(3)->admitted && !peers.rx().progress(3)->admitted,
+            "oversized region requires explicit Admit");
+}
+
 }  // namespace
 
 int main() {
@@ -534,7 +603,9 @@ int main() {
         shared_credit_and_pool();
         fair_sender_rotation();
         pipelined_same_source_regions();
+        fast_small_push_regions();
         require(valid_profile(goyshell_profile()) && goyshell_profile().slots == 24 &&
+                goyshell_profile().chunk == 65536 &&
                 goyshell_profile().credit == 4U * 1024U * 1024U, "goyshell high-BDP profile bounds");
         Peers largest(reference_profile, 128ULL * 1024 * 1024);
         transfer_full(largest, 1, 1, 3840, 2160, reference_profile.credit);

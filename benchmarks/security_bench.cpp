@@ -352,12 +352,63 @@ GateResult run_sec03_ledger_attacks() {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "offer flood exceeded cap"};
     }
     ++blocked;
+    // Attack 6: Fast-push slot flood past profile.slots must be rejected on Offer.
+    ReservationPool fp_pool(64ULL * 1024 * 1024);
+    auto fp_prof = goyshell_profile();
+    fp_prof.slots = 4;
+    const auto fp_caps = core_capabilities | pipelined_regions_capability | fast_small_push_capability;
+    TransferLedger fp_rx(Role::Client, fp_prof, fp_caps, fp_pool);
+    (void)fp_rx.offer(make_full(1, 99));
+    (void)fp_rx.reserve_receive(1, 0, [](const MediaOffer&) { return true; });
+    (void)fp_rx.control({Opcode::Admit, 1});
+    (void)fp_rx.begin_chunk({1, 0, 8});
+    (void)fp_rx.complete_chunk();
+    (void)fp_rx.free_staging(1, 8);
+    (void)fp_rx.control({Opcode::CreditReturn, 1, 8});
+    (void)fp_rx.control({Opcode::End, 1, 8});
+    auto fp_backing = fp_pool.reserve(8);
+    (void)fp_rx.present(1, fp_backing, [](const MediaOffer&) { return true; });
+    (void)fp_rx.release_object(1);
+    (void)fp_rx.control({Opcode::Settled, 1, 8, MediaReason::None, MediaOutcome::Accepted});
+    auto make_region = [](std::uint64_t id, std::uint64_t seq) {
+        std::string b;
+        append(b, id);
+        append(b, std::uint8_t{2});
+        append(b, std::uint8_t{0});
+        append(b, std::uint16_t{0});
+        append(b, std::uint32_t{8});
+        append(b, std::uint32_t{8});
+        append(b, std::uint64_t{99});
+        append(b, std::uint64_t{1});
+        append(b, std::uint64_t{1});
+        append(b, seq);
+        append(b, std::uint64_t{1 + seq});
+        append(b, std::uint32_t{2});
+        append(b, std::uint32_t{1});
+        append(b, std::uint8_t{2});
+        append(b, std::uint16_t{1});
+        append(b, std::uint32_t{0});
+        append(b, std::uint32_t{0});
+        append(b, std::uint32_t{2});
+        append(b, std::uint32_t{1});
+        append(b, std::uint32_t{8});
+        return b;
+    };
+    for (std::uint64_t i = 0; i < 4; ++i) {
+        if (fp_rx.offer(make_region(2 + i, 1 + i)) != WireError::None) {
+            return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "valid fast-push rejected"};
+        }
+    }
+    if (fp_rx.offer(make_region(6, 5)) == WireError::None) {
+        return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "fast-push exceeded slot cap"};
+    }
+    ++blocked;
     if (tx.available() != prof.credit || rx.available() != prof.credit) {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "credit unbalanced"};
     }
     return {"SEC-03", "TransferLedger credit/state exploits", true,
             static_cast<double>(blocked), static_cast<double>(blocked), "attacks",
-            "pre-admit, credit-inflation, early-settled, slot-flood all blocked"};
+            "pre-admit, credit-inflation, early-settled, slot-flood, offer-flood, fast-push-cap all blocked"};
 }
 
 GateResult run_sec04_ssh_and_launch_injection() {

@@ -610,11 +610,30 @@ private:
                     job->frame.regions.push_back({r.x, r.y, r.width, r.height, r.stride});
                 }
             }
+            const bool fast_admitted = [&] {
+                const auto p = peer.transfers()->progress(offer.id);
+                return p && p->admitted;
+            }();
+            if (fast_admitted) {
+                job->loan = peer.transfers()->hold_object(offer.id);
+                job->bytes = std::string(job->length, '\0');
+                job->decoded = std::string(job->decoded_length, '\0');
+                const auto heap_capacity = [](const std::string& buffer) {
+                    return buffer.capacity() > std::string{}.capacity() ? buffer.capacity() : 0;
+                };
+                if (!job->loan || heap_capacity(job->bytes) + heap_capacity(job->decoded) > job->loan.bytes()) {
+                    return WireError::TransferResource;
+                }
+                job->admitted = Clock::now();
+                if (peer.stopping() || view.awaiting) {
+                    job->gate.store(Gate::Revoked, std::memory_order_release);
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 jobs_.emplace(offer.id, std::move(job));
             }
-            wake_gui();
+            if (!fast_admitted) wake_gui();
             return WireError::None;
         }
         case Opcode::End: {
@@ -877,7 +896,7 @@ private:
         try {
             Hello capabilities;
             capabilities.ceiling = goyshell_profile();
-            capabilities.supported |= pipelined_regions_capability;
+            capabilities.supported |= pipelined_regions_capability | fast_small_push_capability;
             if (lz4_available()) capabilities.supported |= lz4_capability;
             if (zstd_available()) capabilities.supported |= zstd_capability;
             SessionController peer(Role::Client, start, launch.timing, launch.request, capabilities);

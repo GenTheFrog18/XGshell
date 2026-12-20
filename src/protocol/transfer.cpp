@@ -159,16 +159,22 @@ WireError TransferLedger::offer(std::string_view payload, Reservation sender_obj
     const auto offer = read_offer(payload);
     if (offer.id <= newest_) return WireError::TransferState;
     const bool allow_pipelined = (enabled_ & pipelined_regions_capability) != 0;
+    const auto base = accepted_full_.find(offer.source);
+    const bool full_ready = base != accepted_full_.end() &&
+        base->second.first == offer.epoch && base->second.second == offer.generation;
+    const bool fast_push = allow_pipelined && (enabled_ & fast_small_push_capability) != 0 &&
+        offer.kind == MediaKind::Region && full_ready &&
+        offer.encoded > 0 && offer.encoded <= std::min(fast_small_push_max_encoded, profile_.chunk) &&
+        offer.decoded > 0 && offer.decoded <= fast_small_push_max_decoded;
     std::size_t pending = 0;
+    std::size_t admitted_count = 0;
     std::size_t same_source_active = 0;
     for (const auto& item : active_) {
         if (!item.second.admitted) ++pending;
+        else ++admitted_count;
         if (!same_source(item.second.offer, offer)) continue;
         if (!allow_pipelined || offer.kind != MediaKind::Region) return WireError::TransferState;
         const auto& prev = item.second.offer;
-        const auto base = accepted_full_.find(offer.source);
-        const bool full_ready = base != accepted_full_.end() &&
-            base->second.first == offer.epoch && base->second.second == offer.generation;
         if (!full_ready || prev.kind != MediaKind::Region || prev.epoch != offer.epoch ||
             prev.generation != offer.generation || prev.sequence >= offer.sequence ||
             item.second.canceled) {
@@ -177,7 +183,10 @@ WireError TransferLedger::offer(std::string_view payload, Reservation sender_obj
         ++same_source_active;
     }
     if (same_source_active >= profile_.slots) return WireError::TransferResource;
-    if (pending >= profile_.offers || active_.size() >= profile_.transfers) return WireError::TransferResource;
+    if (fast_push && admitted_count >= profile_.slots) return WireError::TransferResource;
+    if ((!fast_push && pending >= profile_.offers) || active_.size() >= profile_.transfers) {
+        return WireError::TransferResource;
+    }
     if (local_ == Role::Server && (!pool_.owns(sender_object) || sender_object.bytes() < sender_bytes.capacity() ||
                                   sender_bytes.size() != offer.encoded)) {
         return WireError::TransferResource;
@@ -188,6 +197,14 @@ WireError TransferLedger::offer(std::string_view payload, Reservation sender_obj
     transfer.descriptor = payload;
     transfer.encoded = std::move(sender_bytes);
     transfer.object = std::move(sender_object);
+    if (fast_push) {
+        if (local_ == Role::Client) {
+            const auto objects = static_cast<std::uint64_t>(offer.encoded) + offer.decoded;
+            transfer.object = pool_.reserve(objects);
+            if (!transfer.object) return WireError::TransferResource;
+        }
+        transfer.admitted = true;
+    }
     active_.emplace(offer.id, std::move(transfer));
     newest_ = offer.id;
     return WireError::None;

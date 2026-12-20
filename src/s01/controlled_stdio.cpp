@@ -327,7 +327,8 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
     protocol::Hello capabilities;
     if (graphics) {
         capabilities.ceiling = protocol::goyshell_profile();
-        capabilities.supported |= protocol::pipelined_regions_capability;
+        capabilities.supported |= protocol::pipelined_regions_capability |
+                                  protocol::fast_small_push_capability;
         if (protocol::lz4_available()) capabilities.supported |= protocol::lz4_capability;
         if (protocol::zstd_available()) capabilities.supported |= protocol::zstd_capability;
     }
@@ -411,8 +412,12 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
                 const auto bytes = peer.outgoing();
                 const auto count = ::write(STDOUT_FILENO, bytes.data(), bytes.size());
                 if (count > 0) {
-                    peer.written(static_cast<std::size_t>(count), Clock::now());
-                    if (graphics) peer.schedule_media(Clock::now());
+                    const auto written_at = Clock::now();
+                    peer.written(static_cast<std::size_t>(count), written_at);
+                    if (graphics) {
+                        slice.advance(runtime, peer, written_at);
+                        peer.schedule_media(written_at);
+                    }
                 } else {
                     if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
                         output_open = false;
