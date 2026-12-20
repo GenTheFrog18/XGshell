@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace xgshell::s03 {
@@ -48,12 +49,13 @@ public:
     PixelFormat format() const { return format_; }
     ReadMethod method() const { return method_; }
     bool fell_back() const { return fallback_; }
-    const std::vector<std::uint8_t>& pixels() const { return pixels_; }
+    std::span<const std::uint8_t> pixels() const noexcept { return {pixels_.get(), pixel_bytes_}; }
 
 private:
     friend class FullCapture;
     protocol::Reservation reservation_;
-    std::vector<std::uint8_t> pixels_;
+    std::unique_ptr<std::uint8_t[]> pixels_;
+    std::size_t pixel_bytes_ = 0;
     s02::LifetimeId lifetime_ = 0;
     std::uint64_t epoch_ = 0, serial_ = 0;
     unsigned width_ = 0, height_ = 0, stride_ = 0;

@@ -133,6 +133,17 @@ void bgrx32_to_rgb24_ssse3(const std::uint8_t* src_base, std::size_t raw_stride,
     for (unsigned y = 0; y < height; ++y) {
         const auto* src = src_base + y * raw_stride;
         unsigned x = 0;
+        for (; x + 8 <= width; x += 8, src += 32, dst += 24) {
+            __m128i v0, v1;
+            std::memcpy(&v0, src, 16);
+            std::memcpy(&v1, src + 16, 16);
+            const __m128i rgb0 = _mm_shuffle_epi8(v0, mask);
+            const __m128i rgb1 = _mm_shuffle_epi8(v1, mask);
+            const __m128i out0 = _mm_or_si128(rgb0, _mm_slli_si128(rgb1, 12));
+            const auto out1 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(rgb1, 4)));
+            std::memcpy(dst, &out0, 16);
+            std::memcpy(dst + 16, &out1, 8);
+        }
         for (; x + 4 <= width; x += 4, src += 16, dst += 12) {
             __m128i v;
             std::memcpy(&v, src, 16);
@@ -548,7 +559,8 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
 
     auto image = std::make_shared<FullImage>();
     image->reservation_ = std::move(output_charge);
-    image->pixels_.resize(static_cast<std::size_t>(total_bytes));
+    image->pixel_bytes_ = static_cast<std::size_t>(total_bytes);
+    image->pixels_ = std::make_unique_for_overwrite<std::uint8_t[]>(image->pixel_bytes_);
 
     const bool prefer_shm = preference == ReadPreference::PreferSharedMemory;
     bool use_shm = prefer_shm && capabilities_.shared_memory &&
@@ -562,7 +574,7 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         const auto raw_stride = stride_for(*layout, area.width);
         const auto offset_x = static_cast<int>(area.x + inset);
         const auto offset_y = static_cast<int>(area.y + inset);
-        auto* dst = image->pixels_.data() + write_offset;
+        auto* dst = image->pixels_.get() + write_offset;
         bool copied = false;
         if (use_shm) {
             ImageOwner shm_img{XShmCreateImage(observer_.display(), attr.visual, depth, ZPixmap,
