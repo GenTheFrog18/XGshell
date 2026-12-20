@@ -53,7 +53,11 @@ struct PixmapOwner {
     X11WindowObserver& observer;
     Pixmap value = 0;
     ~PixmapOwner() {
-        if (value) observer.checked_request(value, [&](Display* d) { XFreePixmap(d, value); });
+        if (!value) return;
+        observer.checked_request(value, [&](Display* d) {
+            XFreePixmap(d, value);
+            XFlush(d);
+        }, false);
     }
 };
 
@@ -254,11 +258,18 @@ struct FullCapture::ShmCache {
     std::size_t capacity = 0;
     bool attached = false;
     bool removed = false;
+    XserverRegion damage_region = 0;
     std::vector<PixmapFormat> formats;
     std::map<std::pair<VisualID, int>, std::optional<Layout>> layouts;
 
     explicit ShmCache(X11WindowObserver& display) : observer(display) { segment.shmid = -1; }
-    ~ShmCache() { release(); }
+    ~ShmCache() {
+        if (damage_region) {
+            observer.checked_request(0, [&](Display* d) { XFixesDestroyRegion(d, damage_region); });
+            damage_region = 0;
+        }
+        release();
+    }
 
     void release() {
         if (attached) observer.checked_request(0, [&](Display* d) { XShmDetach(d, &segment); });
@@ -318,6 +329,7 @@ std::unique_ptr<FullCapture> FullCapture::open(X11WindowObserver& observer, prot
             XFixesQueryExtension(d, &owner->fixes_event_, &error) &&
             XFixesQueryVersion(d, &caps.fixes_major, &caps.fixes_minor) && caps.fixes_major >= 2 &&
             XRenderQueryExtension(d, &event, &error);
+        if (required) owner->shm_cache_->damage_region = XFixesCreateRegion(d, nullptr, 0);
         Bool pixmaps = False;
         caps.shared_memory = XShmQueryExtension(d) && XShmQueryVersion(d, &caps.shm_major, &caps.shm_minor, &pixmaps);
         int fmt_count = 0;
@@ -435,54 +447,54 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     s02::WindowRecord record;
     auto state = current(id, epoch, record);
     if (state != CaptureStatus::Captured) return {state, {}};
+    const auto tracked = redirected_.find(id);
+    if (changed_only) {
+        if (tracked == redirected_.end() || !tracked->second.damage) return {CaptureStatus::Unavailable, {}};
+        if (!tracked->second.changed) return {CaptureStatus::Unchanged, {}};
+    }
     const auto xid = record.observation.xid;
+    const auto& geometry = record.observation.geometry;
     XWindowAttributes attr{};
     Status got = 0;
-    auto request = observer_.checked_request(xid, [&](Display* d) { got = XGetWindowAttributes(d, xid, &attr); });
+    std::vector<s02::Rect> raw_rects;
+    bool clear_damage = tracked != redirected_.end() && tracked->second.damage;
+    auto request = observer_.checked_request(xid, [&](Display* d) {
+        if (clear_damage && !changed_only) {
+            tracked->second.changed = false;
+            XDamageSubtract(d, tracked->second.damage, 0, 0);
+        }
+        got = XGetWindowAttributes(d, xid, &attr);
+        if (!changed_only || !got || attr.map_state != IsViewable || attr.c_class != InputOutput ||
+            attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
+            geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return;
+        tracked->second.changed = false;
+        const auto region = shm_cache_->damage_region;
+        XDamageSubtract(d, tracked->second.damage, 0, region);
+        int count = 0;
+        auto rects = std::unique_ptr<XRectangle, decltype(&XFree)>(XFixesFetchRegion(d, region, &count), XFree);
+        if (rects && count > 0) {
+            raw_rects.reserve(static_cast<std::size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                raw_rects.push_back({rects.get()[i].x, rects.get()[i].y,
+                                     rects.get()[i].width, rects.get()[i].height});
+            }
+        }
+    }, false);
     if (request != X11Request::Complete) return {status_for(request), {}};
     if (!got || attr.map_state != IsViewable || attr.c_class != InputOutput) return {CaptureStatus::Unavailable, {}};
-    const auto& geometry = record.observation.geometry;
     if (attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
         geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return {CaptureStatus::Stale, {}};
 
     std::vector<s02::Rect> areas;
-    const auto tracked = redirected_.find(id);
-    if (tracked != redirected_.end() && tracked->second.damage) {
-        auto& source = tracked->second;
-        if (changed_only && !source.changed) return {CaptureStatus::Unchanged, {}};
-        source.changed = false;
-        std::vector<s02::Rect> raw_rects;
-        request = observer_.checked_request(source.xid, [&](Display* d) {
-            if (!changed_only) {
-                XDamageSubtract(d, source.damage, 0, 0);
-                return;
-            }
-            const auto region = XFixesCreateRegion(d, nullptr, 0);
-            XDamageSubtract(d, source.damage, 0, region);
-            int count = 0;
-            auto rects = std::unique_ptr<XRectangle, decltype(&XFree)>(
-                XFixesFetchRegion(d, region, &count), XFree);
-            XFixesDestroyRegion(d, region);
-            if (rects && count > 0) {
-                raw_rects.reserve(static_cast<std::size_t>(count));
-                for (int i = 0; i < count; ++i) {
-                    raw_rects.push_back({rects.get()[i].x, rects.get()[i].y,
-                                         rects.get()[i].width, rects.get()[i].height});
-                }
-            }
-        });
-        if (request != X11Request::Complete) return {status_for(request), {}};
-        if (changed_only) {
-            DamageMergePolicy policy;
-            policy.max_regions = limits_.max_regions;
-            const auto plan = plan_damage(raw_rects, geometry.width, geometry.height, policy);
-            if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};
-            areas = plan.rects;
-        }
-    } else if (changed_only) {
-        return {CaptureStatus::Unavailable, {}};
+    if (changed_only) {
+        DamageMergePolicy policy;
+        policy.max_regions = limits_.max_regions;
+        const auto plan = plan_damage(raw_rects, geometry.width, geometry.height, policy);
+        if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};
+        areas = plan.rects;
+    } else {
+        areas.push_back({0, 0, geometry.width, geometry.height});
     }
-    if (!changed_only) areas.push_back({0, 0, geometry.width, geometry.height});
     if (attr.border_width > 32767) return {CaptureStatus::ResourceLimit, {}};
 
     std::optional<Layout> layout;
@@ -518,19 +530,18 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     state = redirect(record);
     if (state != CaptureStatus::Captured) return {state, {}};
     PixmapOwner pixmap{observer_};
-    request = observer_.checked_request(xid, [&](Display* d) { pixmap.value = XCompositeNameWindowPixmap(d, xid); });
-    if (request != X11Request::Complete || !pixmap.value) {
-        pixmap.value = 0;
-        return {request == X11Request::Complete ? CaptureStatus::Unavailable : status_for(request), {}};
-    }
-
     Window root = 0;
     int x = 0, y = 0;
     unsigned pw = 0, ph = 0, border = 0, depth = 0;
-    request = observer_.checked_request(pixmap.value, [&](Display* d) {
-        got = XGetGeometry(d, pixmap.value, &root, &x, &y, &pw, &ph, &border, &depth);
-    });
-    if (request != X11Request::Complete) return {status_for(request), {}};
+    got = 0;
+    request = observer_.checked_request(xid, [&](Display* d) {
+        pixmap.value = XCompositeNameWindowPixmap(d, xid);
+        if (pixmap.value) got = XGetGeometry(d, pixmap.value, &root, &x, &y, &pw, &ph, &border, &depth);
+    }, false);
+    if (request != X11Request::Complete || !pixmap.value) {
+        if (request != X11Request::Complete) pixmap.value = 0;
+        return {request == X11Request::Complete ? CaptureStatus::Unavailable : status_for(request), {}};
+    }
     const auto inset = static_cast<unsigned>(attr.border_width);
     if (!got || root != observer_.root() || depth != static_cast<unsigned>(attr.depth) ||
         pw != geometry.width + 2 * inset || ph != geometry.height + 2 * inset) return {CaptureStatus::Stale, {}};
@@ -560,7 +571,7 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
             if (shm_img.value && shm_img.value->bytes_per_line == static_cast<int>(raw_stride)) {
                 request = observer_.checked_request(pixmap.value, [&](Display* d) {
                     got = XShmGetImage(d, pixmap.value, shm_img.value, offset_x, offset_y, AllPlanes);
-                });
+                }, false);
                 if (request == X11Request::Complete && got) {
                     if (!normalize_into(*shm_img.value, *layout, area.width, area.height, raw_stride, dst)) {
                         return {CaptureStatus::Unsupported, {}};
@@ -575,7 +586,7 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
             ImageOwner raw;
             request = observer_.checked_request(pixmap.value, [&](Display* d) {
                 raw.value = XGetImage(d, pixmap.value, offset_x, offset_y, area.width, area.height, AllPlanes, ZPixmap);
-            });
+            }, false);
             if (request != X11Request::Complete) return {status_for(request), {}};
             if (!raw.value) return {CaptureStatus::X11Failure, {}};
             if (!normalize_into(*raw.value, *layout, area.width, area.height, raw_stride, dst)) {

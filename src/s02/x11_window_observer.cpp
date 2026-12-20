@@ -57,7 +57,7 @@ private:
         if (scope->target_ != 0 && error->resourceid == scope->target_ &&
             (error->error_code == BadWindow || error->error_code == BadDrawable)) {
             scope->disappeared_ = true;
-        } else if (scope->error_.error_code == 0) {
+        } else if (!scope->disappeared_ && scope->error_.error_code == 0) {
             scope->error_ = *error;
         }
         return 0;
@@ -537,12 +537,13 @@ bool X11WindowObserver::has_pending_updates() const {
            XEventsQueued(display_, QueuedAlready) != 0;
 }
 
-X11Request X11WindowObserver::checked_request(Xid target, const std::function<void(Display*)>& operation) {
+X11Request X11WindowObserver::checked_request(Xid target, const std::function<void(Display*)>& operation,
+                                              bool sync) {
     if (connection_lost_ || transport_lost(display_)) return X11Request::Disconnected;
     X11IoErrors io_errors(display_);
     X11Errors errors(display_, target);
     operation(display_);
-    if (!connection_lost_) XSync(display_, False);
+    if (sync && !connection_lost_) XSync(display_, False);
     if (connection_lost_) return X11Request::Disconnected;
     if (errors.failed()) return X11Request::Failed;
     return errors.disappeared() ? X11Request::Unavailable : X11Request::Complete;

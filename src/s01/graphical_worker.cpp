@@ -675,6 +675,16 @@ private:
                 job->decode_ok = true;
                 job->decode_done.store(true, std::memory_order_release);
                 wake_gui();
+            } else if (job->decoded_length <= 65536) {
+                // Decode tiny updates inline to skip a worker thread wakeup on typing and UI changes.
+                if (job->gate.load(std::memory_order_acquire) == Gate::Open) {
+                    job->decode_start = Clock::now();
+                    job->decode_ok = io_decompressor_.decompress(
+                        job->bytes, job->decoded, job->codec, job->encoded_limit);
+                    job->decoded_at = Clock::now();
+                }
+                job->decode_done.store(true, std::memory_order_release);
+                wake_gui();
             } else {
                 job->decode_enqueued.store(true, std::memory_order_release);
                 {
@@ -1007,6 +1017,7 @@ private:
     std::atomic<unsigned> stop_reason_{0};
     std::unique_ptr<s04::Presentation> gui_;
     BlockDecompressor decompressor_;
+    BlockDecompressor io_decompressor_;
     std::mutex decode_mutex_;
     std::condition_variable decode_cv_;
     std::deque<std::shared_ptr<Job>> decode_queue_;

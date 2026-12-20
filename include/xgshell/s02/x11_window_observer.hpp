@@ -39,8 +39,8 @@ public:
     Display* display() const { return display_; }
     Xid root() const { return root_; }
     const WindowRegistry& registry() const { return registry_; }
-    // Use on the observer's Xlib owner only. The operation must not reenter it.
-    X11Request checked_request(Xid target, const std::function<void(Display*)>& operation);
+    // Use on the observer's Xlib owner only. Pass sync=false only when operation ends with an Xlib reply.
+    X11Request checked_request(Xid target, const std::function<void(Display*)>& operation, bool sync = true);
 
 private:
     X11WindowObserver(Display* display, WindowRegistry registry);

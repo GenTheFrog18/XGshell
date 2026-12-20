@@ -352,6 +352,27 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
     bool input_open = true, output_open = true;
     std::optional<Deadline> final_flush;
 
+    const auto flush_outgoing = [&] {
+        for (int i = 0; i < 16 && output_open && !peer.outgoing().empty(); ++i) {
+            const auto bytes = peer.outgoing();
+            const auto count = ::write(STDOUT_FILENO, bytes.data(), bytes.size());
+            if (count > 0) {
+                const auto written_at = Clock::now();
+                peer.written(static_cast<std::size_t>(count), written_at);
+                if (graphics) {
+                    slice.advance(runtime, peer, written_at);
+                    peer.schedule_media(written_at);
+                }
+            } else {
+                if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
+                    output_open = false;
+                    peer.transport_lost(false, Clock::now());
+                }
+                break;
+            }
+        }
+    };
+
     for (;;) {
         const auto now = Clock::now();
         peer.tick(now);
@@ -383,6 +404,7 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
             slice.advance(runtime, peer, now);
             peer.schedule_media(now);
         }
+        flush_outgoing();
         if (peer.ended()) {
             if (!final_flush) final_flush = now + 500ms;
             if ((!runtime.started() || runtime.result()) &&
@@ -414,26 +436,7 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
                 }
             }
         }
-        if (fds[1].revents) {
-            for (int i = 0; i < 16 && output_open && !peer.outgoing().empty(); ++i) {
-                const auto bytes = peer.outgoing();
-                const auto count = ::write(STDOUT_FILENO, bytes.data(), bytes.size());
-                if (count > 0) {
-                    const auto written_at = Clock::now();
-                    peer.written(static_cast<std::size_t>(count), written_at);
-                    if (graphics) {
-                        slice.advance(runtime, peer, written_at);
-                        peer.schedule_media(written_at);
-                    }
-                } else {
-                    if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
-                        output_open = false;
-                        peer.transport_lost(false, Clock::now());
-                    }
-                    break;
-                }
-            }
-        }
+        if (fds[1].revents) flush_outgoing();
     }
 
     const auto* result = runtime.result();
