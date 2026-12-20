@@ -653,7 +653,12 @@ bool CaptureBridge::step() {
                 const auto size = static_cast<std::size_t>(incoming_->decoded_bytes());
                 incoming_->charge = pool_.reserve(std::max(size, std::string{}.capacity()));
                 if (!incoming_->charge) return false;
-                incoming_->pixels = std::string(size, '\0');
+                if (size <= 64) {
+                    incoming_->pixels = std::string(size, '\0');
+                } else {
+                    incoming_->pixels.reserve(size);
+                    incoming_->pixels.resize_and_overwrite(size, [](char*, std::size_t count) noexcept { return count; });
+                }
                 if (incoming_->pixels.capacity() > incoming_->charge.bytes()) {
                     incoming_->charge = pool_.reserve(incoming_->pixels.capacity());
                     if (!incoming_->charge) return false;

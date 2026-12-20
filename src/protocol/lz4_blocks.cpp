@@ -2,6 +2,7 @@
 #include "bytes.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <new>
 
@@ -29,7 +30,15 @@ std::optional<CompressedBlocks> finalize_output(std::string& output, Reservation
     if (auto tight_charge = pool.reserve(std::max(output.size(), std::string{}.capacity()))) {
         std::string tight;
         try {
-            tight.assign(output.data(), output.size());
+            if (output.size() <= 64) {
+                tight = std::string(output.data(), output.size());
+            } else {
+                tight.reserve(output.size());
+                tight.resize_and_overwrite(output.size(), [&](char* dst, std::size_t n) noexcept {
+                    std::memcpy(dst, output.data(), n);
+                    return n;
+                });
+            }
         } catch (const std::bad_alloc&) {
             return CompressedBlocks{std::move(scratch_out), std::move(output), codec};
         }
@@ -94,6 +103,33 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
     const auto budget = std::min(encoded_limit, raw.size() - 1);
     if (budget <= 10) return {};
 
+    const auto total_blocks = blocks_for(raw.size());
+    auto write_be16 = [](char* dst, std::uint16_t v) noexcept {
+        dst[0] = static_cast<char>(v >> 8);
+        dst[1] = static_cast<char>(v & 0xFFU);
+    };
+    auto write_be32 = [](char* dst, std::uint32_t v) noexcept {
+        dst[0] = static_cast<char>((v >> 24) & 0xFFU);
+        dst[1] = static_cast<char>((v >> 16) & 0xFFU);
+        dst[2] = static_cast<char>((v >> 8) & 0xFFU);
+        dst[3] = static_cast<char>(v & 0xFFU);
+    };
+
+    auto alloc_output = [&](Reservation& charge, std::string& output) -> bool {
+        charge = pool.reserve(std::max(budget, std::string{}.capacity()));
+        if (!charge) return false;
+        try {
+            output.reserve(budget);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        if (output.capacity() > charge.bytes()) {
+            charge = pool.reserve(output.capacity());
+            if (!charge) return false;
+        }
+        return true;
+    };
+
     if (codec == MediaCodec::Lz4) {
 #ifdef XGSHELL_HAVE_LZ4
         if (!state_->lz4_state) {
@@ -105,42 +141,39 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
         }
         const auto scratch_state = pool.reserve(state_->lz4_bytes);
         if (!scratch_state) return {};
-        auto scratch_out = pool.reserve(std::max(budget, std::string{}.capacity()));
-        if (!scratch_out) return {};
+        Reservation scratch_out;
         std::string output;
-        try {
-            output.reserve(budget);
-        } catch (const std::bad_alloc&) {
-            return {};
-        }
-        if (output.capacity() > scratch_out.bytes()) {
-            scratch_out = pool.reserve(output.capacity());
-            if (!scratch_out) return {};
-        }
-        append(output, static_cast<std::uint16_t>(blocks_for(raw.size())));
-        while (!raw.empty()) {
-            const auto size = std::min(block_size, raw.size());
-            const auto offset = output.size();
-            if (budget - offset <= 8) return {};
-            const auto capacity = std::min(
-                budget - offset - 8,
-                static_cast<std::size_t>(LZ4_compressBound(static_cast<int>(size))));
-            append(output, static_cast<std::uint32_t>(size));
-            output.resize(offset + 8 + capacity);
-            const auto stored = LZ4_compress_fast_extState(
-                state_->lz4_state.get(), raw.data(), output.data() + offset + 8,
-                static_cast<int>(size), static_cast<int>(capacity), 1);
-            if (stored <= 0) return {};
-            for (unsigned byte = 0; byte < 4; ++byte) {
-                output[offset + 4 + byte] =
-                    static_cast<char>(static_cast<unsigned>(stored) >> (24 - 8 * byte));
+        if (!alloc_output(scratch_out, output)) return {};
+        bool ok = true;
+        output.resize_and_overwrite(budget, [&](char* out, std::size_t cap) noexcept {
+            write_be16(out, static_cast<std::uint16_t>(total_blocks));
+            std::size_t offset = 2;
+            std::size_t block_idx = 0;
+            std::size_t expanded_early = 0;
+            while (!raw.empty()) {
+                const auto size = std::min(block_size, raw.size());
+                if (cap - offset <= 8) { ok = false; return std::size_t{0}; }
+                const auto space = std::min(
+                    cap - offset - 8,
+                    static_cast<std::size_t>(LZ4_compressBound(static_cast<int>(size))));
+                const auto stored = LZ4_compress_fast_extState(
+                    state_->lz4_state.get(), raw.data(), out + offset + 8,
+                    static_cast<int>(size), static_cast<int>(space), 1);
+                if (stored <= 0) { ok = false; return std::size_t{0}; }
+                if (total_blocks >= 4 && block_idx < 2 && static_cast<std::size_t>(stored) >= size) {
+                    if (++expanded_early == 2) { ok = false; return std::size_t{0}; }
+                }
+                write_be32(out + offset, static_cast<std::uint32_t>(size));
+                write_be32(out + offset + 4, static_cast<std::uint32_t>(stored));
+                offset += 8 + static_cast<std::size_t>(stored);
+                raw.remove_prefix(size);
+                ++block_idx;
             }
-            output.resize(offset + 8 + static_cast<std::size_t>(stored));
-            raw.remove_prefix(size);
-        }
+            return offset;
+        });
+        if (!ok || output.empty()) return {};
         return finalize_output(output, scratch_out, pool, MediaCodec::Lz4);
 #else
-        (void)pool;
         return {};
 #endif
     }
@@ -150,41 +183,40 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
         if (!state_->zstd_ctx) {
             state_->zstd_ctx.reset(ZSTD_createCCtx());
             if (!state_->zstd_ctx) return {};
+            (void)ZSTD_CCtx_setParameter(state_->zstd_ctx.get(), ZSTD_c_compressionLevel, 1);
+            (void)ZSTD_CCtx_setParameter(state_->zstd_ctx.get(), ZSTD_c_checksumFlag, 0);
+            (void)ZSTD_CCtx_setParameter(state_->zstd_ctx.get(), ZSTD_c_contentSizeFlag, 0);
         }
-        auto scratch_out = pool.reserve(std::max(budget, std::string{}.capacity()));
-        if (!scratch_out) return {};
+        Reservation scratch_out;
         std::string output;
-        try {
-            output.reserve(budget);
-        } catch (const std::bad_alloc&) {
-            return {};
-        }
-        if (output.capacity() > scratch_out.bytes()) {
-            scratch_out = pool.reserve(output.capacity());
-            if (!scratch_out) return {};
-        }
-        append(output, static_cast<std::uint16_t>(blocks_for(raw.size())));
-        while (!raw.empty()) {
-            const auto size = std::min(block_size, raw.size());
-            const auto offset = output.size();
-            if (budget - offset <= 8) return {};
-            const auto capacity = std::min(budget - offset - 8, ZSTD_compressBound(size));
-            append(output, static_cast<std::uint32_t>(size));
-            output.resize(offset + 8 + capacity);
-            const auto stored = ZSTD_compressCCtx(
-                state_->zstd_ctx.get(), output.data() + offset + 8, capacity,
-                raw.data(), size, 1);
-            if (ZSTD_isError(stored) || stored == 0) return {};
-            for (unsigned byte = 0; byte < 4; ++byte) {
-                output[offset + 4 + byte] =
-                    static_cast<char>(static_cast<std::uint32_t>(stored) >> (24 - 8 * byte));
+        if (!alloc_output(scratch_out, output)) return {};
+        bool ok = true;
+        output.resize_and_overwrite(budget, [&](char* out, std::size_t cap) noexcept {
+            write_be16(out, static_cast<std::uint16_t>(total_blocks));
+            std::size_t offset = 2;
+            std::size_t block_idx = 0;
+            std::size_t expanded_early = 0;
+            while (!raw.empty()) {
+                const auto size = std::min(block_size, raw.size());
+                if (cap - offset <= 8) { ok = false; return std::size_t{0}; }
+                const auto space = std::min(cap - offset - 8, ZSTD_compressBound(size));
+                const auto stored = ZSTD_compress2(
+                    state_->zstd_ctx.get(), out + offset + 8, space, raw.data(), size);
+                if (ZSTD_isError(stored) || stored == 0) { ok = false; return std::size_t{0}; }
+                if (total_blocks >= 4 && block_idx < 2 && stored >= size) {
+                    if (++expanded_early == 2) { ok = false; return std::size_t{0}; }
+                }
+                write_be32(out + offset, static_cast<std::uint32_t>(size));
+                write_be32(out + offset + 4, static_cast<std::uint32_t>(stored));
+                offset += 8 + stored;
+                raw.remove_prefix(size);
+                ++block_idx;
             }
-            output.resize(offset + 8 + stored);
-            raw.remove_prefix(size);
-        }
+            return offset;
+        });
+        if (!ok || output.empty()) return {};
         return finalize_output(output, scratch_out, pool, MediaCodec::Zstd);
 #else
-        (void)pool;
         return {};
 #endif
     }
@@ -200,6 +232,8 @@ std::optional<CompressedBlocks> BlockCompressor::compress_auto(std::string_view 
     // Use Zstd level 1 for medium/large objects when negotiated; use LZ4 for small hot updates.
     if (allow_zstd && zstd_available() && raw.size() >= zstd_threshold) {
         if (auto out = compress(raw, encoded_limit, pool, MediaCodec::Zstd)) return out;
+        // Skip redundant LZ4 pass when multi-block Zstd already rejected incompressible data.
+        if (raw.size() >= block_size * 4) return {};
     }
     if (allow_lz4 && lz4_available()) {
         if (auto out = compress(raw, encoded_limit, pool, MediaCodec::Lz4)) return out;

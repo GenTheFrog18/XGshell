@@ -93,6 +93,17 @@ int main() {
                   "Zstd enforces negotiated encoded_limit");
             const auto auto_zstd = compressor.compress_auto(sample, sample.size(), big_pool, true, true);
             check(auto_zstd && auto_zstd->codec == MediaCodec::Zstd, "auto prefers Zstd for large payloads");
+            // Solid 48x48 RGB compresses to ~20-29 bytes (just above SSO); verify tight capacity fits charge.
+            const std::string tiny_solid(48U * 48U * 3U, '\x42');
+            const auto tiny_zstd = compressor.compress(tiny_solid, tiny_solid.size(), big_pool, MediaCodec::Zstd);
+            check(tiny_zstd && tiny_zstd->bytes.capacity() <= tiny_zstd->charge.bytes() &&
+                  tiny_zstd->charge.bytes() <= 64,
+                  "small Zstd payload shrinks charge cleanly past SSO boundary");
+            std::string tiny_out;
+            tiny_out.reserve(tiny_solid.size());
+            tiny_out.resize_and_overwrite(tiny_solid.size(), [](char*, std::size_t n) noexcept { return n; });
+            check(decompressor.decompress(tiny_zstd->bytes, tiny_out, MediaCodec::Zstd) && tiny_out == tiny_solid,
+                  "small Zstd exact round trip");
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

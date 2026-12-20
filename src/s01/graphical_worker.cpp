@@ -29,6 +29,14 @@ using namespace protocol;
 using S = SessionStats;
 using namespace std::chrono_literals;
 
+std::string make_exact_buffer(std::size_t n) {
+    if (n <= 64) return std::string(n, '\0');
+    std::string out;
+    out.reserve(n);
+    out.resize_and_overwrite(n, [](char*, std::size_t count) noexcept { return count; });
+    return out;
+}
+
 // Single atomic decides GUI commit versus protocol revocation at the final boundary.
 enum class Gate { Open, Revoked, Committed };
 struct Job {
@@ -616,8 +624,8 @@ private:
             }();
             if (fast_admitted) {
                 job->loan = peer.transfers()->hold_object(offer.id);
-                job->bytes = std::string(job->length, '\0');
-                job->decoded = std::string(job->decoded_length, '\0');
+                job->bytes = make_exact_buffer(job->length);
+                job->decoded = make_exact_buffer(job->decoded_length);
                 const auto heap_capacity = [](const std::string& buffer) {
                     return buffer.capacity() > std::string{}.capacity() ? buffer.capacity() : 0;
                 };
@@ -731,8 +739,8 @@ private:
             }
             job.loan = ledger->hold_object(job.transfer);
             // Construct at exact size so small compressed regions do not overallocate capacity.
-            job.bytes = std::string(job.length, '\0');
-            job.decoded = std::string(job.decoded_length, '\0');
+            job.bytes = make_exact_buffer(job.length);
+            job.decoded = make_exact_buffer(job.decoded_length);
             const auto heap_capacity = [](const std::string& buffer) {
                 return buffer.capacity() > std::string{}.capacity() ? buffer.capacity() : 0;
             };

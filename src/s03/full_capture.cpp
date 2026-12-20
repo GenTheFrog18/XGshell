@@ -12,6 +12,9 @@
 #include <cstring>
 #include <limits>
 #include <sys/shm.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <tmmintrin.h>
+#endif
 
 namespace xgshell::s03 {
 namespace {
@@ -78,7 +81,14 @@ std::size_t stride_for(const Layout& layout, unsigned width) noexcept {
                                     layout.scanline_pad / 8);
 }
 
-std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr) {
+struct PixmapFormat {
+    int depth = 0;
+    unsigned bpp = 0;
+    unsigned scanline_pad = 32;
+};
+
+std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr,
+                                 const std::vector<PixmapFormat>& formats) {
     if (!attr.visual || attr.visual->c_class != TrueColor || (attr.depth != 24 && attr.depth != 32)) return {};
     const auto* format = XRenderFindVisualFormat(display, attr.visual);
     if (!format || format->type != PictTypeDirect || format->depth != attr.depth) return {};
@@ -101,21 +111,70 @@ std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr
     if ((255UL << layout.shifts[0]) != attr.visual->red_mask ||
         (255UL << layout.shifts[1]) != attr.visual->green_mask ||
         (255UL << layout.shifts[2]) != attr.visual->blue_mask) return {};
-    int count = 0;
-    auto formats = std::unique_ptr<XPixmapFormatValues, decltype(&XFree)>(XListPixmapFormats(display, &count), XFree);
-    if (!formats) return {};
-    for (int i = 0; i < count; ++i) {
-        const auto& candidate = formats.get()[i];
+    for (const auto& candidate : formats) {
         if (candidate.depth != attr.depth) continue;
-        const int bits = candidate.bits_per_pixel, pad = candidate.scanline_pad;
-        if ((bits != 24 && bits != 32) || (pad != 8 && pad != 16 && pad != 32) ||
-            (bits == 24 && occupied > 0xffffffU)) return {};
-        layout.bpp = static_cast<unsigned>(bits);
-        layout.scanline_pad = static_cast<unsigned>(pad);
+        if (candidate.bpp == 24 && occupied > 0xffffffU) return {};
+        layout.bpp = candidate.bpp;
+        layout.scanline_pad = candidate.scanline_pad;
         return layout;
     }
     return {};
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("ssse3")))
+void bgrx32_to_rgb24_ssse3(const std::uint8_t* src_base, std::size_t raw_stride,
+                           unsigned width, unsigned height, std::uint8_t* dst) noexcept {
+    const __m128i mask = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* src = src_base + y * raw_stride;
+        unsigned x = 0;
+        for (; x + 4 <= width; x += 4, src += 16, dst += 12) {
+            __m128i v;
+            std::memcpy(&v, src, 16);
+            const __m128i rgb = _mm_shuffle_epi8(v, mask);
+            const auto lo = static_cast<std::uint64_t>(_mm_cvtsi128_si64(rgb));
+            const auto hi = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(rgb, 8)));
+            std::memcpy(dst, &lo, 8);
+            std::memcpy(dst + 8, &hi, 4);
+        }
+        for (; x < width; ++x, src += 4, dst += 3) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+        }
+    }
+}
+
+__attribute__((target("ssse3")))
+bool bgra32_to_rgba32_ssse3(const std::uint8_t* src_base, std::size_t raw_stride,
+                            unsigned width, unsigned height, std::uint8_t* dst) noexcept {
+    const __m128i swap_mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    const __m128i alpha_mask = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* src = src_base + y * raw_stride;
+        unsigned x = 0;
+        for (; x + 4 <= width; x += 4, src += 16, dst += 16) {
+            __m128i v;
+            std::memcpy(&v, src, 16);
+            const __m128i rgba = _mm_shuffle_epi8(v, swap_mask);
+            const __m128i alphas = _mm_shuffle_epi8(rgba, alpha_mask);
+            const __m128i mx = _mm_max_epu8(rgba, alphas);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(mx, alphas)) != 0xFFFF) return false;
+            std::memcpy(dst, &rgba, 16);
+        }
+        for (; x < width; ++x, src += 4, dst += 4) {
+            const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
+            if (std::max({r, g, b}) > a) return false;
+            dst[0] = r;
+            dst[1] = g;
+            dst[2] = b;
+            dst[3] = a;
+        }
+    }
+    return true;
+}
+#endif
 
 bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, unsigned height,
                     std::size_t raw_stride, std::uint8_t* dst) {
@@ -128,6 +187,19 @@ bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, uns
     const bool fast_bgr32 = raw.byte_order == LSBFirst && layout.bpp == 32 &&
         layout.shifts[0] == 16 && layout.shifts[1] == 8 && layout.shifts[2] == 0 &&
         (layout.channels == 3 || layout.shifts[3] == 24);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (fast_bgr32) {
+        static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+        if (has_ssse3) {
+            const auto* src = reinterpret_cast<const std::uint8_t*>(raw.data);
+            if (layout.channels == 3) {
+                bgrx32_to_rgb24_ssse3(src, raw_stride, width, height, dst);
+                return true;
+            }
+            return bgra32_to_rgba32_ssse3(src, raw_stride, width, height, dst);
+        }
+    }
+#endif
     if (fast_bgr32 && layout.channels == 3) {
         for (unsigned y = 0; y < height; ++y) {
             const auto* src = reinterpret_cast<const std::uint8_t*>(raw.data) + y * raw_stride;
@@ -182,6 +254,8 @@ struct FullCapture::ShmCache {
     std::size_t capacity = 0;
     bool attached = false;
     bool removed = false;
+    std::vector<PixmapFormat> formats;
+    std::map<std::pair<VisualID, int>, std::optional<Layout>> layouts;
 
     explicit ShmCache(X11WindowObserver& display) : observer(display) { segment.shmid = -1; }
     ~ShmCache() { release(); }
@@ -246,6 +320,18 @@ std::unique_ptr<FullCapture> FullCapture::open(X11WindowObserver& observer, prot
             XRenderQueryExtension(d, &event, &error);
         Bool pixmaps = False;
         caps.shared_memory = XShmQueryExtension(d) && XShmQueryVersion(d, &caps.shm_major, &caps.shm_minor, &pixmaps);
+        int fmt_count = 0;
+        auto fmts = std::unique_ptr<XPixmapFormatValues, decltype(&XFree)>(XListPixmapFormats(d, &fmt_count), XFree);
+        if (fmts) {
+            for (int i = 0; i < fmt_count; ++i) {
+                const int bits = fmts.get()[i].bits_per_pixel;
+                const int pad = fmts.get()[i].scanline_pad;
+                if ((bits == 24 || bits == 32) && (pad == 8 || pad == 16 || pad == 32)) {
+                    owner->shm_cache_->formats.push_back(
+                        {fmts.get()[i].depth, static_cast<unsigned>(bits), static_cast<unsigned>(pad)});
+                }
+            }
+        }
     });
     status = result != X11Request::Complete ? status_for(result)
         : required ? CaptureStatus::Captured : CaptureStatus::Unsupported;
@@ -400,8 +486,17 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     if (attr.border_width > 32767) return {CaptureStatus::ResourceLimit, {}};
 
     std::optional<Layout> layout;
-    request = observer_.checked_request(xid, [&](Display* d) { layout = layout_for(d, attr); });
-    if (request != X11Request::Complete) return {status_for(request), {}};
+    if (!attr.visual) return {CaptureStatus::Unsupported, {}};
+    const auto key = std::make_pair(attr.visual->visualid, attr.depth);
+    if (const auto cached = shm_cache_->layouts.find(key); cached != shm_cache_->layouts.end()) {
+        layout = cached->second;
+    } else {
+        request = observer_.checked_request(xid, [&](Display* d) {
+            layout = layout_for(d, attr, shm_cache_->formats);
+        });
+        if (request != X11Request::Complete) return {status_for(request), {}};
+        if (shm_cache_->layouts.size() < 32) shm_cache_->layouts.emplace(key, layout);
+    }
     if (!layout) return {CaptureStatus::Unsupported, {}};
 
     std::uint64_t total_bytes = 0;
