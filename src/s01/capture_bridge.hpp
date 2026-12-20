@@ -6,8 +6,10 @@
 #include "xgshell/protocol/transfer.hpp"
 
 #include <atomic>
-#include <mutex>
+#include <chrono>
 #include <deque>
+#include <map>
+#include <mutex>
 
 namespace xgshell::s01 {
 
@@ -78,6 +80,7 @@ private:
     bool allow_zstd_delta_ = false;
     bool allow_pipelined_ = false;
     protocol::BlockCompressor compressor_;
+    std::map<std::uint64_t, std::chrono::steady_clock::time_point> last_large_frame_;
     std::optional<CapturedWindow> incoming_;
     std::size_t received_ = 0;
     std::mutex mutex_;

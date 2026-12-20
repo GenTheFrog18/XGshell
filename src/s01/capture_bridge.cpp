@@ -24,7 +24,9 @@ namespace {
 
 using namespace std::chrono_literals;
 using namespace protocol;
-constexpr std::size_t packet_size = 32768;
+constexpr std::size_t packet_size = 65536;
+constexpr std::size_t large_frame_bytes = 131072;
+constexpr unsigned max_window_small_in_flight = 12;
 
 bool write_all(std::string_view bytes) {
     while (!bytes.empty()) {
@@ -152,6 +154,7 @@ struct Source {
     bool full = true, presented = false;
     unsigned in_flight = 0;
     bool full_in_flight = false;
+    bool large_in_flight = false;
     std::uint64_t in_flight_epoch = 0;
     RecoveryEpisode recovery;
 };
@@ -360,7 +363,10 @@ private:
             auto& source = entry->second;
             const bool was_full = source.full_in_flight;
             if (source.in_flight > 0) --source.in_flight;
-            if (source.in_flight == 0) source.full_in_flight = false;
+            if (source.in_flight == 0) {
+                source.full_in_flight = false;
+                source.large_in_flight = false;
+            }
             if (source.window.epoch != source.in_flight_epoch) return true;
             if (!accepted) {
                 if (!source.recovery.record_failure(std::chrono::steady_clock::now())) return false;
@@ -481,15 +487,18 @@ private:
             if (source.recovery.exhausted(now)) return false;
             if (!source.recovery.ready(now)) continue;
             if (source.in_flight > 0) {
+                const auto window_slots = std::min<std::uint32_t>(slots, max_window_small_in_flight);
                 const bool can_pipeline = allow_pipelined_ && source.presented &&
-                    !source.full && !source.full_in_flight && source.in_flight < slots;
+                    !source.full && !source.full_in_flight && !source.large_in_flight &&
+                    source.in_flight < window_slots;
                 if (!can_pipeline) continue;
             }
             if (source.full && capture_.track_damage(window.id, window.epoch) != s03::CaptureStatus::Captured) continue;
             auto result = source.full ? capture_.capture(window.id, window.epoch)
                                       : capture_.capture_changes(window.id, window.epoch);
             if (!result.image) {
-                if (result.status != s03::CaptureStatus::Unchanged) {
+                if (result.status != s03::CaptureStatus::Unchanged &&
+                    result.status != s03::CaptureStatus::Busy) {
                     source.full = true;
                     source.recovery.trigger(now);
                 }
@@ -513,6 +522,7 @@ private:
             ++total_in_flight_;
             source.in_flight_epoch = window.epoch;
             if (sent_full) source.full_in_flight = true;
+            if (pixels.size() >= large_frame_bytes) source.large_in_flight = true;
             window.refresh = 0;
             source.full = false;
             emitted = true;
@@ -641,7 +651,7 @@ bool CaptureBridge::step() {
         if (completed_.size() >= 128) return true;
     }
     // Packet boundaries keep lifecycle records distinct from raw pixel data.
-    for (int turn = 0; turn < 128; ++turn) {
+    for (int turn = 0; turn < 512; ++turn) {
         char buffer[packet_size];
         const auto n = ::recv(pipe_, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC);
         if (n < 0) return errno == EINTR || errno == EAGAIN;
@@ -677,6 +687,10 @@ bool CaptureBridge::step() {
             if (incoming_->event == Opcode::ManagedCount) {
                 reader.u64();
                 managed_ = reader.u32();
+            } else if (incoming_->event == Opcode::WindowDestroy && incoming_->payload.size() >= 16) {
+                Reader destroy(incoming_->payload);
+                destroy.u64();
+                last_large_frame_.erase(destroy.u64());
             }
         } else {
             if (bytes.size() > incoming_->pixels.size() - received_) return false;
@@ -685,10 +699,20 @@ bool CaptureBridge::step() {
             if (received_ != incoming_->pixels.size()) continue;
             // Compress before publishing and keep raw pixels intact if the pool refuses extra memory.
             if (compression_limit_) {
+                bool fast_motion = false;
+                if (!incoming_->cursor && incoming_->pixels.size() >= large_frame_bytes) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (const auto prev = last_large_frame_.find(incoming_->id); prev != last_large_frame_.end()) {
+                        fast_motion = (now - prev->second) <= 200ms;
+                        prev->second = now;
+                    } else if (last_large_frame_.size() < 64) {
+                        last_large_frame_.emplace(incoming_->id, now);
+                    }
+                }
                 const unsigned ch = incoming_->cursor ? 4U : static_cast<unsigned>(incoming_->format) + 2U;
                 if (auto encoded = compressor_.compress_auto(
                         incoming_->pixels, compression_limit_, pool_, allow_lz4_, allow_zstd_,
-                        allow_zstd_delta_, ch)) {
+                        allow_zstd_delta_, ch, fast_motion)) {
                     incoming_->pixels = std::move(encoded->bytes);
                     incoming_->charge = std::move(encoded->charge);
                     incoming_->codec = encoded->codec;

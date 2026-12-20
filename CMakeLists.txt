@@ -134,6 +134,7 @@ if(XGSHELL_BUILD_SERVER)
     add_library(xgshell_capture
         src/s03/damage_planner.cpp
         src/s03/full_capture.cpp
+        src/s03/pixel_diff.cpp
     )
     target_link_libraries(xgshell_capture PUBLIC xgshell_s02 xgshell_protocol
         PRIVATE X11::Xcomposite X11::Xdamage X11::Xfixes X11::Xrender X11::Xext xgshell_warnings)

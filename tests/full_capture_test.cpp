@@ -216,6 +216,66 @@ void capture_pixels(X11WindowObserver& observer, FullCapture& capturer, Reservat
         }
     }
 
+    // Identical full-window repaint must emit zero frames (no false-positive browser flash).
+    {
+        painter.blocks(window, 131, 93, 0xa62010, 0x163ae1);
+        auto baseline = take(capturer, record);
+        check(static_cast<bool>(baseline.image), "capture fresh baseline before noop repaint");
+        painter.blocks(window, 131, 93, 0xa62010, 0x163ae1);
+        const auto until = std::chrono::steady_clock::now() + 300ms;
+        while (std::chrono::steady_clock::now() < until) {
+            auto noop = capturer.capture_changes(record.lifetime_id, record.geometry_epoch);
+            check(!noop.image, "identical full-window repaint must not emit pixels");
+            check(noop.status == CaptureStatus::Unchanged || noop.status == CaptureStatus::Busy,
+                  "identical repaint reported unexpected status");
+            std::this_thread::sleep_for(10ms);
+        }
+    }
+
+    // Full-row clear where only one 8x16 glyph changed (xterm backspace) must trim to 8x16.
+    {
+        const GC gc = XCreateGC(draw, window, 0, nullptr);
+        XSetForeground(draw, gc, 0xa62010);
+        XFillRectangle(draw, window, gc, 10, 40, 55, 16);
+        XSetForeground(draw, gc, 0x163ae1);
+        XFillRectangle(draw, window, gc, 65, 40, 66, 16);
+        XSetForeground(draw, gc, 0xf0e0d0);
+        XFillRectangle(draw, window, gc, 10, 40, 8, 16);
+        XFreeGC(draw, gc);
+        XSync(draw, False);
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        CaptureResult trimmed{CaptureStatus::Unchanged, {}};
+        do {
+            trimmed = capturer.capture_changes(record.lifetime_id, record.geometry_epoch);
+            if (trimmed.image) break;
+            std::this_thread::sleep_for(10ms);
+        } while (std::chrono::steady_clock::now() < until);
+        check(trimmed.image && trimmed.image->region() == xgshell::s02::Rect{10, 40, 8, 16},
+              "xterm-style row clear must trim down to only the changed glyph");
+    }
+
+    // Full-window double-buffer blit with one 12x12 changed icon (browser case) must trim to 12x12.
+    {
+        painter.blocks(window, 131, 93, 0xa62010, 0x163ae1);
+        auto baseline = take(capturer, record);
+        check(static_cast<bool>(baseline.image), "baseline before browser blit test");
+        painter.blocks(window, 131, 93, 0xa62010, 0x163ae1);
+        const GC gc = XCreateGC(draw, window, 0, nullptr);
+        XSetForeground(draw, gc, 0x33dd77);
+        XFillRectangle(draw, window, gc, 20, 20, 12, 12);
+        XFreeGC(draw, gc);
+        XSync(draw, False);
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        CaptureResult icon{CaptureStatus::Unchanged, {}};
+        do {
+            icon = capturer.capture_changes(record.lifetime_id, record.geometry_epoch);
+            if (icon.image) break;
+            std::this_thread::sleep_for(10ms);
+        } while (std::chrono::steady_clock::now() < until);
+        check(icon.image && icon.image->region() == xgshell::s02::Rect{20, 20, 12, 12},
+              "browser-style full blit must emit only the exact changed 12x12 icon");
+    }
+
     XSetWindowAttributes cover_attrs{};
     cover_attrs.override_redirect = True;
     cover_attrs.background_pixel = 0x11ff11;

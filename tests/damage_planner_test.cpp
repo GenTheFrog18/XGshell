@@ -1,6 +1,8 @@
 #include "xgshell/s03/damage_planner.hpp"
+#include "xgshell/s03/pixel_diff.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -85,6 +87,79 @@ void test_transitive_absorption_keeps_tail_disjoint() {
     verify_non_overlapping(plan.rects, 1000, 1000);
 }
 
+void fill_box(std::vector<std::uint8_t>& buf, unsigned stride_px, unsigned ch,
+              Rect r, std::uint8_t val) {
+    for (unsigned y = 0; y < r.height; ++y) {
+        const auto row = (static_cast<std::size_t>(r.y) + y) * stride_px + static_cast<std::size_t>(r.x);
+        std::memset(buf.data() + row * ch, val, static_cast<std::size_t>(r.width) * ch);
+    }
+}
+
+void test_pixel_diff_exact() {
+    // Case 1: xterm backspace clears an entire line but only one 8x16 glyph changed.
+    {
+        const unsigned w = 800, h = 600, ch = 3;
+        std::vector<std::uint8_t> shadow(static_cast<std::size_t>(w) * h * ch, 0x10);
+        const Rect strip{80, 100, 720, 16};
+        std::vector<std::uint8_t> patch(static_cast<std::size_t>(strip.width) * strip.height * ch, 0x10);
+        fill_box(patch, strip.width, ch, {0, 0, 8, 16}, 0xe0);
+        const auto diffs = diff_pixels_exact(shadow, patch, w, h, ch, strip);
+        check(diffs.size() == 1 && diffs.front() == Rect{80, 100, 8, 16},
+              "xterm line clear must emit only the exact changed glyph");
+    }
+
+    // Case 2: browser full-window blit with only a small spinner and search box changed.
+    {
+        const unsigned w = 1920, h = 1080, ch = 3;
+        std::vector<std::uint8_t> shadow(static_cast<std::size_t>(w) * h * ch, 0x22);
+        std::vector<std::uint8_t> patch = shadow;
+        fill_box(patch, w, ch, {120, 44, 24, 24}, 0x99);
+        fill_box(patch, w, ch, {600, 18, 120, 28}, 0xcc);
+        const auto diffs = diff_pixels_exact(shadow, patch, w, h, ch, {0, 0, w, h});
+        check(diffs.size() == 2, "full-window blit emits only two tight changed boxes");
+        verify_non_overlapping(diffs, w, h);
+        std::uint64_t area = 0;
+        for (const auto& r : diffs) area += static_cast<std::uint64_t>(r.width) * r.height;
+        check(area == 24U * 24U + 120U * 28U, "browser blit pixel diff must have zero inflation");
+    }
+
+    // Case 3: identical full-window repaint produces zero rects.
+    {
+        const unsigned w = 321, h = 213, ch = 4;
+        std::vector<std::uint8_t> shadow(static_cast<std::size_t>(w) * h * ch, 0x44);
+        const auto diffs = diff_pixels_exact(shadow, shadow, w, h, ch, {0, 0, w, h});
+        check(diffs.empty(), "identical repaint must produce zero changed rects");
+    }
+
+    // Case 4: single-pixel changes at opposite corners on odd dimensions and RGBA32.
+    {
+        const unsigned w = 131, h = 93, ch = 4;
+        std::vector<std::uint8_t> shadow(static_cast<std::size_t>(w) * h * ch, 0x00);
+        std::vector<std::uint8_t> patch = shadow;
+        patch[0] = 0x55;
+        patch[patch.size() - 1] = 0xff;
+        const auto diffs = diff_pixels_exact(shadow, patch, w, h, ch, {0, 0, w, h});
+        check(diffs.size() == 2 && diffs[0] == Rect{0, 0, 1, 1} && diffs[1] == Rect{130, 92, 1, 1},
+              "corner single-pixel changes must trim to 1x1 boxes");
+    }
+
+    // Case 5: raw BGRX32 ignores garbage top byte when ignore_alpha is true.
+    {
+        const unsigned w = 128, h = 64;
+        std::vector<std::uint8_t> shadow(static_cast<std::size_t>(w) * h * 4U, 0x10);
+        std::vector<std::uint8_t> patch = shadow;
+        for (std::size_t i = 3; i < patch.size(); i += 4) patch[i] = 0xfe;
+        check(diff_bgrx32_exact(shadow, patch, w * 4U, w, h, {0, 0, w, h}, true).empty(),
+              "BGRX32 must ignore undefined padding byte");
+        check(!diff_bgrx32_exact(shadow, patch, w * 4U, w, h, {0, 0, w, h}, false).empty(),
+              "BGRA32 must detect alpha channel changes");
+        patch[(20U * w + 37U) * 4U + 1] = 0x99;
+        const auto exact = diff_bgrx32_exact(shadow, patch, w * 4U, w, h, {0, 0, w, h}, true);
+        check(exact.size() == 1 && exact.front() == Rect{37, 20, 1, 1},
+              "BGRX32 trims single changed pixel even with padding noise");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -94,7 +169,8 @@ int main() {
         test_clipping_and_empty();
         test_fragmentation_cap_and_full_fallback();
         test_transitive_absorption_keeps_tail_disjoint();
-        std::cout << "Damage planner verified disjoint preservation, merging, clipping, and caps\n";
+        test_pixel_diff_exact();
+        std::cout << "Damage planner and pixel diff verified exact bounds, merging, clipping, and caps\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

@@ -33,7 +33,8 @@ public:
                                                                 bool allow_lz4,
                                                                 bool allow_zstd,
                                                                 bool allow_zstd_delta = false,
-                                                                unsigned channels = 0);
+                                                                unsigned channels = 0,
+                                                                bool fast_motion = false);
 
 private:
     struct State;

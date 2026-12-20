@@ -94,11 +94,28 @@ private:
     CaptureStatus redirect(const s02::WindowRecord& record);
     CaptureResult read(s02::LifetimeId id, std::uint64_t epoch, ReadPreference preference, bool changed_only);
 
+    struct ShadowFrame {
+        std::uint64_t epoch = 0;
+        unsigned width = 0;
+        unsigned height = 0;
+        PixelFormat format = PixelFormat::Rgb24;
+        bool raw_bgr32 = false;
+        std::unique_ptr<std::uint8_t[]> pixels;
+        std::size_t bytes = 0;
+        std::uint64_t last_used = 0;
+    };
+
     struct Source {
-        s02::Xid xid;
+        s02::Xid xid = 0;
         unsigned long damage = 0;
         bool changed = false;
+        std::vector<s02::Rect> deferred_rects;
+        ShadowFrame shadow;
     };
+
+    void drop_shadow(Source& source) noexcept;
+    void store_shadow(Source& source, std::uint64_t epoch, unsigned width, unsigned height,
+                      PixelFormat format, bool raw_bgr32, std::span<const std::uint8_t> pixels) noexcept;
 
     s02::X11WindowObserver& observer_;
     protocol::ReservationPool pool_;
@@ -106,6 +123,8 @@ private:
     CaptureCapabilities capabilities_;
     std::unique_ptr<ShmCache> shm_cache_;
     std::map<s02::LifetimeId, Source> redirected_;
+    std::size_t shadow_bytes_used_ = 0;
+    std::uint64_t shadow_tick_ = 0;
     int damage_event_ = 0;
     int fixes_event_ = 0;
     bool watching_damage_ = false;

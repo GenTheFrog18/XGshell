@@ -500,6 +500,51 @@ void bench_xvfb_capture(BenchReport& report) {
         report.scenarios.push_back(sc);
     }
 
+    // Measure browser-style full-window 1080p blit when only a 24x24 icon actually changed.
+    {
+        XSetForeground(app_disp, gc, 0x102030);
+        XFillRectangle(app_disp, win, gc, 0, 0, 1920, 1080);
+        XSync(app_disp, False);
+        (void)obs->poll();
+        auto base = cap->capture(lid, epoch, ReadPreference::PreferSharedMemory);
+        SampleSeries blit_us;
+        std::size_t emitted_bytes = 0;
+        for (int i = 0; i < 30; ++i) {
+            XSetForeground(app_disp, gc, 0x102030);
+            XFillRectangle(app_disp, win, gc, 0, 0, 1920, 1080);
+            XSetForeground(app_disp, gc, static_cast<unsigned long>(0x30aa40 + i * 7));
+            XFillRectangle(app_disp, win, gc, 120, 44, 24, 24);
+            XSync(app_disp, False);
+            (void)obs->poll();
+            const auto t0 = Clock::now();
+            auto delta = cap->capture_changes(lid, epoch);
+            const double dt = elapsed_us(t0);
+            if (i >= 3 && delta.image) {
+                blit_us.record(dt);
+                emitted_bytes = delta.image->pixels().size();
+            }
+        }
+        const auto bq = blit_us.raw_summary();
+        const double full_bytes = 1920.0 * 1080.0 * 3.0;
+        const double saved_pct = emitted_bytes > 0 ? (1.0 - static_cast<double>(emitted_bytes) / full_bytes) * 100.0 : 0.0;
+        ScenarioResult sc;
+        sc.name = "M4_browser_full_blit_diff";
+        sc.profile = "micro";
+        sc.passed = base.image && emitted_bytes == 24U * 24U * 3U && saved_pct >= 99.0;
+        sc.raw_latency = bq;
+        sc.co_latency = bq;
+        sc.metrics["emitted_bytes"] = static_cast<double>(emitted_bytes);
+        sc.metrics["bytes_saved_pct"] = saved_pct;
+        sc.detail = "1080p full-window repaint with 24x24 icon change (us)";
+        report.scenarios.push_back(sc);
+        report.gates.push_back({
+            "PERF-14", "1080p browser full-blit pixel diff savings",
+            sc.passed && bq.p99 <= 5000.0, saved_pct, 99.0, "%",
+            "emitted=" + std::to_string(emitted_bytes) + "B p50=" + std::to_string(bq.p50) +
+                "us p99=" + std::to_string(bq.p99) + "us"
+        });
+    }
+
     XFreeGC(app_disp, gc);
     XCloseDisplay(app_disp);
     (void)sup.stop_ordered(1000, 1000);

@@ -93,6 +93,9 @@ int main() {
                   "Zstd enforces negotiated encoded_limit");
             const auto auto_zstd = compressor.compress_auto(sample, sample.size(), big_pool, true, true);
             check(auto_zstd && auto_zstd->codec == MediaCodec::Zstd, "auto prefers Zstd for large payloads");
+            const auto auto_motion = compressor.compress_auto(sample, sample.size(), big_pool, true, true, true, 3, true);
+            check(auto_motion && auto_motion->codec == MediaCodec::Lz4,
+                  "fast motion mode switches large payloads to LZ4");
             // Solid 48x48 RGB compresses just above SSO, so verify tight capacity fits the pool charge.
             const std::string tiny_solid(48U * 48U * 3U, '\x42');
             const auto tiny_zstd = compressor.compress(tiny_solid, tiny_solid.size(), big_pool, MediaCodec::Zstd);

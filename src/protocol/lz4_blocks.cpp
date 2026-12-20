@@ -381,7 +381,12 @@ std::optional<CompressedBlocks> BlockCompressor::compress_auto(std::string_view 
                                                                bool allow_lz4,
                                                                bool allow_zstd,
                                                                bool allow_zstd_delta,
-                                                               unsigned channels) {
+                                                               unsigned channels,
+                                                               bool fast_motion) {
+    if (fast_motion && allow_lz4 && lz4_available()) {
+        if (auto out = compress(raw, encoded_limit, pool, MediaCodec::Lz4)) return out;
+        if (raw.size() >= block_size * 4) return {};
+    }
     if (allow_zstd_delta && zstd_available() && raw.size() >= zstd_threshold &&
         prefer_pixel_delta(raw, channels)) {
         if (auto out = compress(raw, encoded_limit, pool, MediaCodec::ZstdDelta, channels)) return out;

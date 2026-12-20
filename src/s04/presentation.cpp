@@ -48,6 +48,42 @@ Qt::WindowFlags flags(SurfaceRole role) {
     return Qt::Window;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+__attribute__((target("ssse3")))
+void rgb24_row_to_rgb32_ssse3(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+    const __m128i mask = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    const __m128i alpha = _mm_set1_epi32(static_cast<int>(0xFF000000U));
+    unsigned x = 0;
+    // Keep 16-byte loads strictly inside the 3-byte-per-pixel input row.
+    for (; x + 6 <= width; x += 4, src += 12, dst += 16) {
+        __m128i v;
+        std::memcpy(&v, src, 16);
+        const __m128i out = _mm_or_si128(_mm_shuffle_epi8(v, mask), alpha);
+        std::memcpy(dst, &out, 16);
+    }
+    for (; x < width; ++x, src += 3, dst += 4) {
+        const QRgb px = qRgb(src[0], src[1], src[2]);
+        std::memcpy(dst, &px, 4);
+    }
+}
+#endif
+
+void rgb24_row_to_rgb32(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+    if (has_ssse3) {
+        rgb24_row_to_rgb32_ssse3(src, dst, width);
+        return;
+    }
+#endif
+    for (unsigned x = 0; x < width; ++x, src += 3, dst += 4) {
+        const QRgb px = qRgb(src[0], src[1], src[2]);
+        std::memcpy(dst, &px, 4);
+    }
+}
+
 struct Backing {
     protocol::Reservation charge;
     QImage image;
@@ -61,13 +97,12 @@ public:
         timer_.setTimerType(Qt::PreciseTimer);
         QObject::connect(&timer_, &QTimer::timeout, &widget, [this, &widget] {
             const auto now = Clock::now();
-            QRect dirty;
+            QRegion dirty;
             while (!marks_.empty() && marks_.front().until <= now) {
-                dirty |= marks_.front().area;
+                dirty += marks_.front().area.adjusted(-1, -1, 1, 1);
                 marks_.pop_front();
             }
-            // An adjacent mark may regain its one-pixel outline.
-            if (!dirty.isEmpty()) widget.update(dirty.adjusted(-1, -1, 1, 1));
+            if (!dirty.isEmpty()) widget.update(dirty);
             if (!marks_.empty()) arm();
         });
     }
@@ -159,11 +194,15 @@ public:
     void apply(const FullFrame& frame, std::string_view bytes, unsigned channels) {
         const auto box = viewport();
         const auto img_size = backing_.image.size();
-        QRect dirty;
+        QRegion dirty;
         for (const auto& rect : frame.regions) {
             for (unsigned row = 0; row < rect.height; ++row) {
-                auto* target = backing_.image.scanLine(static_cast<int>(rect.y + row)) + rect.x * channels;
-                std::memcpy(target, bytes.data(), rect.stride);
+                auto* target = backing_.image.scanLine(static_cast<int>(rect.y + row)) + rect.x * 4;
+                if (channels == 3) {
+                    rgb24_row_to_rgb32(reinterpret_cast<const unsigned char*>(bytes.data()), target, rect.width);
+                } else {
+                    std::memcpy(target, bytes.data(), rect.stride);
+                }
                 bytes.remove_prefix(rect.stride);
             }
             if (!box.isEmpty() && !img_size.isEmpty()) {
@@ -171,12 +210,13 @@ public:
                 const auto top = qint64(rect.y) * box.height() / img_size.height();
                 const auto right = (qint64(rect.x + rect.width) * box.width() - 1) / img_size.width();
                 const auto bottom = (qint64(rect.y + rect.height) * box.height() - 1) / img_size.height();
-                dirty |= QRect(QPoint(static_cast<int>(left), static_cast<int>(top)),
-                               QPoint(static_cast<int>(right), static_cast<int>(bottom))).translated(box.topLeft());
+                dirty += QRect(QPoint(static_cast<int>(left), static_cast<int>(top)),
+                               QPoint(static_cast<int>(right), static_cast<int>(bottom)))
+                             .translated(box.topLeft()).adjusted(-2, -2, 2, 2);
             }
         }
         if (damage_) damage_->add(box, img_size, frame.regions);
-        if (!dirty.isEmpty()) update(dirty.adjusted(-2, -2, 2, 2));
+        if (!dirty.isEmpty()) update(dirty);
         else update();
     }
     void anchor_to(QWidget* owner, QPoint offset) {
@@ -681,8 +721,9 @@ PreparedFull Presentation::prepare(const FullFrame& frame) try {
     const auto status = state_->check(frame, entry, expected_seq, min_capture);
     if (status != PresentStatus::Accepted) return {status, {}};
 
-    const auto padded = (static_cast<std::uint64_t>(frame.stride) + 3U) & ~std::uint64_t{3};
-    auto charge = frame.regions.empty() ? state_->pool.reserve(padded * frame.height) : entry.widget->charge();
+    // Store opaque frames in native 32-bit RGB32 so XCB blits without per-paint conversion.
+    const auto backing_bytes = static_cast<std::uint64_t>(frame.width) * 4U * frame.height;
+    auto charge = frame.regions.empty() ? state_->pool.reserve(backing_bytes) : entry.widget->charge();
     if (!charge) return {PresentStatus::Resource, {}};
     auto permit = std::shared_ptr<const FullPermit>(new FullPermit(frame, std::move(charge)));
     entry.pending.push_back(permit);
@@ -738,17 +779,23 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
     }
 
     Backing next{permit->reservation(), QImage(static_cast<int>(frame.width), static_cast<int>(frame.height),
-         alpha ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGB888)};
+         alpha ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGB32)};
     if (next.image.isNull() || static_cast<std::uint64_t>(next.image.sizeInBytes()) != next.charge.bytes()) {
         return {PresentStatus::Resource, {}};
     }
-    if (static_cast<std::size_t>(next.image.bytesPerLine()) == frame.stride) {
-        std::memcpy(next.image.bits(), bytes.data(), bytes.size());
+    if (alpha) {
+        if (static_cast<std::size_t>(next.image.bytesPerLine()) == frame.stride) {
+            std::memcpy(next.image.bits(), bytes.data(), bytes.size());
+        } else {
+            for (unsigned y = 0; y < frame.height; ++y) {
+                auto* row = next.image.scanLine(static_cast<int>(y));
+                std::memcpy(row, bytes.data() + static_cast<std::size_t>(y) * frame.stride, frame.stride);
+            }
+        }
     } else {
         for (unsigned y = 0; y < frame.height; ++y) {
-            auto* row = next.image.scanLine(static_cast<int>(y));
-            std::memcpy(row, bytes.data() + static_cast<std::size_t>(y) * frame.stride, frame.stride);
-            std::memset(row + frame.stride, 0, static_cast<std::size_t>(next.image.bytesPerLine()) - frame.stride);
+            const auto* src = reinterpret_cast<const unsigned char*>(bytes.data() + static_cast<std::size_t>(y) * frame.stride);
+            rgb24_row_to_rgb32(src, next.image.scanLine(static_cast<int>(y)), frame.width);
         }
     }
 

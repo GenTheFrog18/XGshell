@@ -1,5 +1,6 @@
 #include "xgshell/s03/full_capture.hpp"
 #include "xgshell/s03/damage_planner.hpp"
+#include "xgshell/s03/pixel_diff.hpp"
 
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
@@ -260,6 +261,181 @@ bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, uns
     return true;
 }
 
+struct NormalizedPatch {
+    s02::Rect rect;
+    std::size_t offset = 0;
+};
+
+bool rect_contains(const s02::Rect& outer, const s02::Rect& inner) noexcept {
+    return inner.x >= outer.x && inner.y >= outer.y &&
+           static_cast<std::int64_t>(inner.x) + inner.width <= static_cast<std::int64_t>(outer.x) + outer.width &&
+           static_cast<std::int64_t>(inner.y) + inner.height <= static_cast<std::int64_t>(outer.y) + outer.height;
+}
+
+void pack_rect_from_patches(const s02::Rect& dst_rect, std::uint8_t* dst,
+                            const std::uint8_t* shadow, unsigned frame_w, unsigned channels,
+                            const std::uint8_t* scratch, std::span<const NormalizedPatch> patches) noexcept {
+    const std::size_t dst_stride = static_cast<std::size_t>(dst_rect.width) * channels;
+    for (const auto& patch : patches) {
+        if (rect_contains(patch.rect, dst_rect)) {
+            const std::size_t src_stride = static_cast<std::size_t>(patch.rect.width) * channels;
+            const std::size_t x_off = static_cast<std::size_t>(dst_rect.x - patch.rect.x) * channels;
+            const auto* base = scratch + patch.offset;
+            for (unsigned row = 0; row < dst_rect.height; ++row) {
+                const unsigned sy = static_cast<unsigned>(dst_rect.y - patch.rect.y) + row;
+                std::memcpy(dst + static_cast<std::size_t>(row) * dst_stride,
+                            base + static_cast<std::size_t>(sy) * src_stride + x_off, dst_stride);
+            }
+            return;
+        }
+    }
+    const std::size_t shadow_stride = static_cast<std::size_t>(frame_w) * channels;
+    const std::size_t shadow_x = static_cast<std::size_t>(dst_rect.x) * channels;
+    for (unsigned row = 0; row < dst_rect.height; ++row) {
+        const unsigned sy = static_cast<unsigned>(dst_rect.y) + row;
+        std::memcpy(dst + static_cast<std::size_t>(row) * dst_stride,
+                    shadow + static_cast<std::size_t>(sy) * shadow_stride + shadow_x, dst_stride);
+    }
+    for (const auto& patch : patches) {
+        const int ox0 = std::max(dst_rect.x, patch.rect.x);
+        const int oy0 = std::max(dst_rect.y, patch.rect.y);
+        const int ox1 = std::min(dst_rect.x + static_cast<int>(dst_rect.width),
+                                 patch.rect.x + static_cast<int>(patch.rect.width));
+        const int oy1 = std::min(dst_rect.y + static_cast<int>(dst_rect.height),
+                                 patch.rect.y + static_cast<int>(patch.rect.height));
+        if (ox0 >= ox1 || oy0 >= oy1) continue;
+        const std::size_t copy_bytes = static_cast<std::size_t>(ox1 - ox0) * channels;
+        const std::size_t src_stride = static_cast<std::size_t>(patch.rect.width) * channels;
+        const std::size_t src_x = static_cast<std::size_t>(ox0 - patch.rect.x) * channels;
+        const std::size_t dst_x = static_cast<std::size_t>(ox0 - dst_rect.x) * channels;
+        const auto* base = scratch + patch.offset;
+        for (int y = oy0; y < oy1; ++y) {
+            const auto sy = static_cast<std::size_t>(y - patch.rect.y);
+            const auto dy = static_cast<std::size_t>(y - dst_rect.y);
+            std::memcpy(dst + dy * dst_stride + dst_x, base + sy * src_stride + src_x, copy_bytes);
+        }
+    }
+}
+
+bool normalize_bgr32_rect(const std::uint8_t* src_base, std::size_t raw_stride,
+                          unsigned width, unsigned height, unsigned channels, std::uint8_t* dst) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+    if (has_ssse3) {
+        if (channels == 3) {
+            bgrx32_to_rgb24_ssse3(src_base, raw_stride, width, height, dst);
+            return true;
+        }
+        return bgra32_to_rgba32_ssse3(src_base, raw_stride, width, height, dst);
+    }
+#endif
+    if (channels == 3) {
+        for (unsigned y = 0; y < height; ++y) {
+            const auto* src = src_base + y * raw_stride;
+            for (unsigned x = 0; x < width; ++x, src += 4, dst += 3) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            }
+        }
+        return true;
+    }
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* src = src_base + y * raw_stride;
+        for (unsigned x = 0; x < width; ++x, src += 4, dst += 4) {
+            const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
+            if (std::max({r, g, b}) > a) return false;
+            dst[0] = r;
+            dst[1] = g;
+            dst[2] = b;
+            dst[3] = a;
+        }
+    }
+    return true;
+}
+
+void copy_bgr32_rect_to_shadow(std::uint8_t* shadow, unsigned frame_w, const s02::Rect& dst_rect,
+                               const std::uint8_t* src_base, std::size_t src_stride,
+                               int src_origin_x, int src_origin_y) noexcept {
+    const std::size_t shadow_stride = static_cast<std::size_t>(frame_w) * 4U;
+    const std::size_t row_bytes = static_cast<std::size_t>(dst_rect.width) * 4U;
+    const std::size_t dst_x = static_cast<std::size_t>(dst_rect.x) * 4U;
+    const std::size_t src_x = static_cast<std::size_t>(dst_rect.x - src_origin_x) * 4U;
+    for (unsigned row = 0; row < dst_rect.height; ++row) {
+        const auto dy = static_cast<std::size_t>(dst_rect.y) + row;
+        const auto sy = static_cast<std::size_t>(dst_rect.y - src_origin_y) + row;
+        std::memcpy(shadow + dy * shadow_stride + dst_x, src_base + sy * src_stride + src_x, row_bytes);
+    }
+}
+
+bool pack_bgr32_rect_from_patches(const s02::Rect& dst_rect, std::uint8_t* dst,
+                                  const std::uint8_t* shadow, unsigned frame_w, unsigned channels,
+                                  const std::uint8_t* scratch, std::span<const NormalizedPatch> patches) noexcept {
+    for (const auto& patch : patches) {
+        if (rect_contains(patch.rect, dst_rect)) {
+            const std::size_t src_stride = static_cast<std::size_t>(patch.rect.width) * 4U;
+            const auto* src = scratch + patch.offset +
+                static_cast<std::size_t>(dst_rect.y - patch.rect.y) * src_stride +
+                static_cast<std::size_t>(dst_rect.x - patch.rect.x) * 4U;
+            return normalize_bgr32_rect(src, src_stride, dst_rect.width, dst_rect.height, channels, dst);
+        }
+    }
+    const std::size_t shadow_stride = static_cast<std::size_t>(frame_w) * 4U;
+    const auto* shadow_src = shadow + static_cast<std::size_t>(dst_rect.y) * shadow_stride +
+                             static_cast<std::size_t>(dst_rect.x) * 4U;
+    if (!normalize_bgr32_rect(shadow_src, shadow_stride, dst_rect.width, dst_rect.height, channels, dst)) {
+        return false;
+    }
+    const std::size_t dst_stride = static_cast<std::size_t>(dst_rect.width) * channels;
+    for (const auto& patch : patches) {
+        const int ox0 = std::max(dst_rect.x, patch.rect.x);
+        const int oy0 = std::max(dst_rect.y, patch.rect.y);
+        const int ox1 = std::min(dst_rect.x + static_cast<int>(dst_rect.width),
+                                 patch.rect.x + static_cast<int>(patch.rect.width));
+        const int oy1 = std::min(dst_rect.y + static_cast<int>(dst_rect.height),
+                                 patch.rect.y + static_cast<int>(patch.rect.height));
+        if (ox0 >= ox1 || oy0 >= oy1) continue;
+        const auto w = static_cast<unsigned>(ox1 - ox0);
+        const std::size_t src_stride = static_cast<std::size_t>(patch.rect.width) * 4U;
+        const std::size_t src_x = static_cast<std::size_t>(ox0 - patch.rect.x) * 4U;
+        const std::size_t dst_x = static_cast<std::size_t>(ox0 - dst_rect.x) * channels;
+        const auto* base = scratch + patch.offset;
+        for (int y = oy0; y < oy1; ++y) {
+            const auto sy = static_cast<std::size_t>(y - patch.rect.y);
+            const auto dy = static_cast<std::size_t>(y - dst_rect.y);
+            if (!normalize_bgr32_rect(base + sy * src_stride + src_x, src_stride, w, 1, channels,
+                                      dst + dy * dst_stride + dst_x)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void apply_bgr32_patches_to_shadow(std::uint8_t* shadow, unsigned frame_w,
+                                   const std::uint8_t* scratch, std::span<const NormalizedPatch> patches) noexcept {
+    for (const auto& patch : patches) {
+        const std::size_t src_stride = static_cast<std::size_t>(patch.rect.width) * 4U;
+        copy_bgr32_rect_to_shadow(shadow, frame_w, patch.rect, scratch + patch.offset, src_stride,
+                                  patch.rect.x, patch.rect.y);
+    }
+}
+
+void apply_packed_to_shadow(std::uint8_t* shadow, unsigned frame_w, unsigned channels,
+                            std::span<const s02::Rect> rects, std::span<const std::uint8_t> packed) noexcept {
+    const std::size_t shadow_stride = static_cast<std::size_t>(frame_w) * channels;
+    std::size_t offset = 0;
+    for (const auto& r : rects) {
+        const std::size_t row_bytes = static_cast<std::size_t>(r.width) * channels;
+        const std::size_t x_off = static_cast<std::size_t>(r.x) * channels;
+        for (unsigned row = 0; row < r.height; ++row) {
+            const auto sy = static_cast<std::size_t>(r.y) + row;
+            std::memcpy(shadow + sy * shadow_stride + x_off, packed.data() + offset, row_bytes);
+            offset += row_bytes;
+        }
+    }
+}
+
 }  // namespace
 
 // reuse one shared-memory buffer across frames
@@ -272,6 +448,18 @@ struct FullCapture::ShmCache {
     XserverRegion damage_region = 0;
     std::vector<PixmapFormat> formats;
     std::map<std::pair<VisualID, int>, std::optional<Layout>> layouts;
+    std::unique_ptr<std::uint8_t[]> norm_scratch;
+    std::size_t norm_capacity = 0;
+
+    bool ensure_norm_scratch(std::size_t needed, std::size_t cap_limit) noexcept {
+        if (needed == 0 || needed > cap_limit) return false;
+        if (norm_scratch && norm_capacity >= needed) return true;
+        std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[needed]);
+        if (!next) return false;
+        norm_scratch = std::move(next);
+        norm_capacity = needed;
+        return true;
+    }
 
     explicit ShmCache(X11WindowObserver& display) : observer(display) { segment.shmid = -1; }
     ~ShmCache() {
@@ -367,13 +555,60 @@ FullCapture::~FullCapture() {
     while (!redirected_.empty()) forget(redirected_.begin()->first);
 }
 
+void FullCapture::drop_shadow(Source& source) noexcept {
+    if (source.shadow.bytes <= shadow_bytes_used_) shadow_bytes_used_ -= source.shadow.bytes;
+    else shadow_bytes_used_ = 0;
+    source.shadow = {};
+}
+
+void FullCapture::store_shadow(Source& source, std::uint64_t epoch, unsigned width, unsigned height,
+                               PixelFormat format, bool raw_bgr32, std::span<const std::uint8_t> pixels) noexcept {
+    constexpr std::size_t max_shadow_total = 64ULL * 1024 * 1024;
+    if (pixels.empty() || pixels.size() > max_shadow_total) {
+        drop_shadow(source);
+        return;
+    }
+    const std::size_t needed = pixels.size();
+    while (shadow_bytes_used_ - source.shadow.bytes + needed > max_shadow_total) {
+        Source* victim = nullptr;
+        for (auto& [_, candidate] : redirected_) {
+            if (&candidate == &source || !candidate.shadow.bytes) continue;
+            if (!victim || candidate.shadow.last_used < victim->shadow.last_used) victim = &candidate;
+        }
+        if (!victim) {
+            drop_shadow(source);
+            return;
+        }
+        drop_shadow(*victim);
+    }
+    if (source.shadow.bytes != needed || !source.shadow.pixels) {
+        std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[needed]);
+        if (!next) {
+            drop_shadow(source);
+            return;
+        }
+        drop_shadow(source);
+        source.shadow.pixels = std::move(next);
+        source.shadow.bytes = needed;
+        shadow_bytes_used_ += needed;
+    }
+    std::memcpy(source.shadow.pixels.get(), pixels.data(), needed);
+    source.shadow.epoch = epoch;
+    source.shadow.width = width;
+    source.shadow.height = height;
+    source.shadow.format = format;
+    source.shadow.raw_bgr32 = raw_bgr32;
+    source.shadow.last_used = ++shadow_tick_;
+}
+
 void FullCapture::forget(s02::LifetimeId id) {
     const auto found = redirected_.find(id);
     if (found == redirected_.end()) return;
-    const auto source = found->second;
-    const auto xid = source.xid;
+    drop_shadow(found->second);
+    const auto xid = found->second.xid;
+    const auto damage = found->second.damage;
     redirected_.erase(found);
-    if (source.damage) observer_.checked_request(source.damage, [&](Display* d) { XDamageDestroy(d, source.damage); });
+    if (damage) observer_.checked_request(damage, [&](Display* d) { XDamageDestroy(d, damage); });
     const auto current = observer_.registry().find(xid);
     if (current && current->lifetime_id == id) {
         observer_.checked_request(xid, [&](Display* d) { XCompositeUnredirectWindow(d, xid, CompositeRedirectAutomatic); });
@@ -404,7 +639,9 @@ CaptureStatus FullCapture::redirect(const s02::WindowRecord& record) {
     if (redirected_.count(id)) return CaptureStatus::Captured;
     if (redirected_.size() >= limits_.sources) return CaptureStatus::ResourceLimit;
     const auto xid = record.observation.xid;
-    auto tracked = redirected_.emplace(id, Source{xid});
+    Source fresh;
+    fresh.xid = xid;
+    auto tracked = redirected_.emplace(id, std::move(fresh));
     const auto result = observer_.checked_request(xid, [&](Display* d) {
         XCompositeRedirectWindow(d, xid, CompositeRedirectAutomatic);
     });
@@ -461,17 +698,18 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     const auto tracked = redirected_.find(id);
     if (changed_only) {
         if (tracked == redirected_.end() || !tracked->second.damage) return {CaptureStatus::Unavailable, {}};
-        if (!tracked->second.changed) return {CaptureStatus::Unchanged, {}};
+        if (!tracked->second.changed && tracked->second.deferred_rects.empty()) return {CaptureStatus::Unchanged, {}};
     }
     const auto xid = record.observation.xid;
     const auto& geometry = record.observation.geometry;
     XWindowAttributes attr{};
     Status got = 0;
     std::vector<s02::Rect> raw_rects;
-    bool clear_damage = tracked != redirected_.end() && tracked->second.damage;
+    const bool clear_damage = tracked != redirected_.end() && tracked->second.damage;
     auto request = observer_.checked_request(xid, [&](Display* d) {
         if (clear_damage && !changed_only) {
             tracked->second.changed = false;
+            tracked->second.deferred_rects.clear();
             XDamageSubtract(d, tracked->second.damage, 0, 0);
         }
         got = XGetWindowAttributes(d, xid, &attr);
@@ -484,13 +722,18 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         int count = 0;
         auto rects = std::unique_ptr<XRectangle, decltype(&XFree)>(XFixesFetchRegion(d, region, &count), XFree);
         if (rects && count > 0) {
-            raw_rects.reserve(static_cast<std::size_t>(count));
+            raw_rects.reserve(static_cast<std::size_t>(count) + tracked->second.deferred_rects.size());
             for (int i = 0; i < count; ++i) {
                 raw_rects.push_back({rects.get()[i].x, rects.get()[i].y,
                                      rects.get()[i].width, rects.get()[i].height});
             }
         }
     }, false);
+    if (changed_only && tracked != redirected_.end() && !tracked->second.deferred_rects.empty()) {
+        raw_rects.insert(raw_rects.end(), tracked->second.deferred_rects.begin(),
+                         tracked->second.deferred_rects.end());
+        tracked->second.deferred_rects.clear();
+    }
     if (request != X11Request::Complete) return {status_for(request), {}};
     if (!got || attr.map_state != IsViewable || attr.c_class != InputOutput) return {CaptureStatus::Unavailable, {}};
     if (attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
@@ -522,21 +765,51 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     }
     if (!layout) return {CaptureStatus::Unsupported, {}};
 
+    const auto expected_format = layout->channels == 4 ? PixelFormat::PremultipliedRgba32 : PixelFormat::Rgb24;
+    const bool fast_bgr32_layout = ImageByteOrder(observer_.display()) == LSBFirst &&
+        layout->bpp == 32 && layout->shifts[0] == 16 && layout->shifts[1] == 8 && layout->shifts[2] == 0 &&
+        (layout->channels == 3 || layout->shifts[3] == 24) &&
+        stride_for(*layout, geometry.width) == static_cast<std::size_t>(geometry.width) * 4U;
+    const bool use_shadow_diff = changed_only && tracked != redirected_.end() &&
+        tracked->second.shadow.pixels &&
+        tracked->second.shadow.epoch == epoch &&
+        tracked->second.shadow.width == geometry.width &&
+        tracked->second.shadow.height == geometry.height &&
+        tracked->second.shadow.format == expected_format;
+    const bool use_raw_shadow = use_shadow_diff && tracked->second.shadow.raw_bgr32 && fast_bgr32_layout;
+    const bool single_raw_fast = use_raw_shadow && areas.size() == 1;
+
     std::uint64_t total_bytes = 0;
+    std::uint64_t total_raw_bytes = 0;
     std::uint64_t max_scratch = 0;
     for (const auto& area : areas) {
         const auto area_bytes = static_cast<std::uint64_t>(area.width) * area.height * layout->channels;
         const auto rect_scratch = static_cast<std::uint64_t>(stride_for(*layout, area.width)) * area.height;
         total_bytes += area_bytes;
+        total_raw_bytes += rect_scratch;
         max_scratch = std::max(max_scratch, rect_scratch);
     }
     if (total_bytes == 0 || total_bytes > limits_.image_bytes || max_scratch > limits_.image_bytes ||
         total_bytes > std::numeric_limits<std::size_t>::max() ||
         max_scratch > std::numeric_limits<std::size_t>::max() ||
         serial_ == std::numeric_limits<std::uint64_t>::max()) return {CaptureStatus::ResourceLimit, {}};
-    auto output_charge = pool_.reserve(total_bytes);
+
+    protocol::Reservation output_charge;
+    if (!use_shadow_diff) {
+        output_charge = pool_.reserve(total_bytes);
+        if (!output_charge) return {CaptureStatus::ResourceLimit, {}};
+    }
     const auto scratch_charge = pool_.reserve(max_scratch);
-    if (!output_charge || !scratch_charge) return {CaptureStatus::ResourceLimit, {}};
+    if (!scratch_charge) return {CaptureStatus::ResourceLimit, {}};
+    if (use_shadow_diff && !single_raw_fast) {
+        const std::uint64_t scratch_needed = use_raw_shadow ? total_raw_bytes : total_bytes;
+        const std::size_t scratch_cap = std::max<std::size_t>(
+            static_cast<std::size_t>(limits_.image_bytes), 32ULL * 1024 * 1024);
+        if (scratch_needed > scratch_cap ||
+            !shm_cache_->ensure_norm_scratch(static_cast<std::size_t>(scratch_needed), scratch_cap)) {
+            return {CaptureStatus::ResourceLimit, {}};
+        }
+    }
 
     state = redirect(record);
     if (state != CaptureStatus::Captured) return {state, {}};
@@ -557,15 +830,27 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     if (!got || root != observer_.root() || depth != static_cast<unsigned>(attr.depth) ||
         pw != geometry.width + 2 * inset || ph != geometry.height + 2 * inset) return {CaptureStatus::Stale, {}};
 
-    auto image = std::make_shared<FullImage>();
-    image->reservation_ = std::move(output_charge);
-    image->pixel_bytes_ = static_cast<std::size_t>(total_bytes);
-    image->pixels_ = std::make_unique_for_overwrite<std::uint8_t[]>(image->pixel_bytes_);
+    std::shared_ptr<FullImage> image;
+    std::uint8_t* read_target = nullptr;
+    if (use_shadow_diff) {
+        read_target = single_raw_fast ? nullptr : shm_cache_->norm_scratch.get();
+    } else {
+        image = std::make_shared<FullImage>();
+        image->reservation_ = std::move(output_charge);
+        image->pixel_bytes_ = static_cast<std::size_t>(total_bytes);
+        image->pixels_ = std::make_unique_for_overwrite<std::uint8_t[]>(image->pixel_bytes_);
+        read_target = image->pixels_.get();
+    }
 
     const bool prefer_shm = preference == ReadPreference::PreferSharedMemory;
     bool use_shm = prefer_shm && capabilities_.shared_memory &&
                    shm_cache_->ensure(static_cast<std::size_t>(max_scratch),
                                       static_cast<std::size_t>(limits_.image_bytes));
+    std::vector<NormalizedPatch> patches;
+    if (use_shadow_diff && !single_raw_fast) patches.reserve(areas.size());
+    ImageOwner single_raw_owner;
+    const std::uint8_t* single_raw_ptr = nullptr;
+    std::size_t single_raw_stride = 0;
     std::size_t write_offset = 0;
     bool used_shm = false;
     bool fell_back = false;
@@ -574,7 +859,7 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         const auto raw_stride = stride_for(*layout, area.width);
         const auto offset_x = static_cast<int>(area.x + inset);
         const auto offset_y = static_cast<int>(area.y + inset);
-        auto* dst = image->pixels_.get() + write_offset;
+        auto* dst = read_target ? read_target + write_offset : nullptr;
         bool copied = false;
         if (use_shm) {
             ImageOwner shm_img{XShmCreateImage(observer_.display(), attr.visual, depth, ZPixmap,
@@ -585,7 +870,12 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
                     got = XShmGetImage(d, pixmap.value, shm_img.value, offset_x, offset_y, AllPlanes);
                 }, false);
                 if (request == X11Request::Complete && got) {
-                    if (!normalize_into(*shm_img.value, *layout, area.width, area.height, raw_stride, dst)) {
+                    if (single_raw_fast) {
+                        single_raw_ptr = reinterpret_cast<const std::uint8_t*>(shm_cache_->segment.shmaddr);
+                        single_raw_stride = raw_stride;
+                    } else if (use_raw_shadow) {
+                        std::memcpy(dst, shm_cache_->segment.shmaddr, raw_stride * area.height);
+                    } else if (!normalize_into(*shm_img.value, *layout, area.width, area.height, raw_stride, dst)) {
                         return {CaptureStatus::Unsupported, {}};
                     }
                     copied = true;
@@ -600,28 +890,177 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
                 raw.value = XGetImage(d, pixmap.value, offset_x, offset_y, area.width, area.height, AllPlanes, ZPixmap);
             }, false);
             if (request != X11Request::Complete) return {status_for(request), {}};
-            if (!raw.value) return {CaptureStatus::X11Failure, {}};
-            if (!normalize_into(*raw.value, *layout, area.width, area.height, raw_stride, dst)) {
+            if (!raw.value || !raw.value->data || raw.value->bytes_per_line != static_cast<int>(raw_stride)) {
+                return {CaptureStatus::X11Failure, {}};
+            }
+            if (single_raw_fast) {
+                single_raw_ptr = reinterpret_cast<const std::uint8_t*>(raw.value->data);
+                single_raw_stride = raw_stride;
+                single_raw_owner.value = raw.value;
+                raw.value = nullptr;
+            } else if (use_raw_shadow) {
+                std::memcpy(dst, raw.value->data, raw_stride * area.height);
+            } else if (!normalize_into(*raw.value, *layout, area.width, area.height, raw_stride, dst)) {
                 return {CaptureStatus::Unsupported, {}};
             }
             if (prefer_shm) fell_back = true;
         }
-        write_offset += static_cast<std::size_t>(area.width) * area.height * layout->channels;
+        if (use_shadow_diff && !single_raw_fast) patches.push_back({area, write_offset});
+        write_offset += use_raw_shadow
+            ? raw_stride * area.height
+            : static_cast<std::size_t>(area.width) * area.height * layout->channels;
+    }
+
+    auto defer_if_busy = [&] {
+        if (!changed_only) return;
+        const auto live = redirected_.find(id);
+        if (live == redirected_.end()) return;
+        if (live->second.deferred_rects.size() + areas.size() > 256) {
+            live->second.deferred_rects = {{0, 0, geometry.width, geometry.height}};
+        } else {
+            live->second.deferred_rects.insert(live->second.deferred_rects.end(), areas.begin(), areas.end());
+        }
+        live->second.changed = true;
+    };
+
+    std::vector<s02::Rect> final_areas;
+    if (use_shadow_diff) {
+        const auto& shadow = tracked->second.shadow;
+        const std::span<const std::uint8_t> shadow_span(shadow.pixels.get(), shadow.bytes);
+        std::vector<s02::Rect> exact_rects;
+        if (single_raw_fast) {
+            const auto& area = areas.front();
+            exact_rects = diff_bgrx32_exact(
+                shadow_span,
+                std::span<const std::uint8_t>(single_raw_ptr, single_raw_stride * area.height),
+                single_raw_stride, geometry.width, geometry.height, area, layout->channels == 3);
+        } else if (use_raw_shadow) {
+            for (const auto& patch : patches) {
+                const std::size_t pstride = static_cast<std::size_t>(patch.rect.width) * 4U;
+                auto found = diff_bgrx32_exact(
+                    shadow_span,
+                    std::span<const std::uint8_t>(shm_cache_->norm_scratch.get() + patch.offset,
+                                                  pstride * patch.rect.height),
+                    pstride, geometry.width, geometry.height, patch.rect, layout->channels == 3);
+                exact_rects.insert(exact_rects.end(), found.begin(), found.end());
+            }
+        } else {
+            for (const auto& patch : patches) {
+                const std::size_t patch_bytes =
+                    static_cast<std::size_t>(patch.rect.width) * patch.rect.height * layout->channels;
+                auto found = diff_pixels_exact(
+                    shadow_span,
+                    std::span<const std::uint8_t>(shm_cache_->norm_scratch.get() + patch.offset, patch_bytes),
+                    geometry.width, geometry.height, layout->channels, patch.rect);
+                exact_rects.insert(exact_rects.end(), found.begin(), found.end());
+            }
+        }
+        if (exact_rects.empty()) {
+            s02::WindowRecord latest;
+            state = current(id, epoch, latest);
+            if (state == CaptureStatus::Busy) {
+                defer_if_busy();
+                return {CaptureStatus::Busy, {}};
+            }
+            if (state != CaptureStatus::Captured) return {state, {}};
+            return {CaptureStatus::Unchanged, {}};
+        }
+        // Keep exact changed boxes crisp without merging across empty gaps.
+        DamageMergePolicy tight_policy;
+        tight_policy.max_regions = limits_.max_regions;
+        tight_policy.free_merge_pixels = 64;
+        tight_policy.max_waste_percent = 10;
+        tight_policy.full_coverage_percent = 85;
+        const auto plan = plan_damage(exact_rects, geometry.width, geometry.height, tight_policy);
+        if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};
+        final_areas = plan.rects;
+
+        std::uint64_t final_bytes = 0;
+        for (const auto& r : final_areas) {
+            final_bytes += static_cast<std::uint64_t>(r.width) * r.height * layout->channels;
+        }
+        if (final_bytes == 0 || final_bytes > limits_.image_bytes ||
+            final_bytes > std::numeric_limits<std::size_t>::max()) {
+            return {CaptureStatus::ResourceLimit, {}};
+        }
+        output_charge = pool_.reserve(final_bytes);
+        if (!output_charge) return {CaptureStatus::ResourceLimit, {}};
+        image = std::make_shared<FullImage>();
+        image->reservation_ = std::move(output_charge);
+        image->pixel_bytes_ = static_cast<std::size_t>(final_bytes);
+        image->pixels_ = std::make_unique_for_overwrite<std::uint8_t[]>(image->pixel_bytes_);
+        std::size_t out_off = 0;
+        for (const auto& r : final_areas) {
+            if (single_raw_fast) {
+                const auto& area = areas.front();
+                const auto* src = single_raw_ptr +
+                    static_cast<std::size_t>(r.y - area.y) * single_raw_stride +
+                    static_cast<std::size_t>(r.x - area.x) * 4U;
+                if (!normalize_bgr32_rect(src, single_raw_stride, r.width, r.height,
+                                          layout->channels, image->pixels_.get() + out_off)) {
+                    return {CaptureStatus::Unsupported, {}};
+                }
+            } else if (use_raw_shadow) {
+                if (!pack_bgr32_rect_from_patches(r, image->pixels_.get() + out_off, shadow.pixels.get(),
+                                                  geometry.width, layout->channels,
+                                                  shm_cache_->norm_scratch.get(), patches)) {
+                    return {CaptureStatus::Unsupported, {}};
+                }
+            } else {
+                pack_rect_from_patches(r, image->pixels_.get() + out_off, shadow.pixels.get(),
+                                       geometry.width, layout->channels, shm_cache_->norm_scratch.get(), patches);
+            }
+            out_off += static_cast<std::size_t>(r.width) * r.height * layout->channels;
+        }
+    } else {
+        final_areas = std::move(areas);
     }
 
     s02::WindowRecord latest;
     state = current(id, epoch, latest);
+    if (state == CaptureStatus::Busy) {
+        defer_if_busy();
+        return {CaptureStatus::Busy, {}};
+    }
     if (state != CaptureStatus::Captured) return {state, {}};
     if (latest.observation.xid != xid || latest.observation.geometry != geometry) return {CaptureStatus::Stale, {}};
+
+    if (const auto live = redirected_.find(id); live != redirected_.end()) {
+        if (!changed_only) {
+            if (fast_bgr32_layout && used_shm && !fell_back) {
+                const std::size_t raw_bytes = static_cast<std::size_t>(geometry.width) * geometry.height * 4U;
+                store_shadow(live->second, epoch, geometry.width, geometry.height, expected_format, true,
+                             {reinterpret_cast<const std::uint8_t*>(shm_cache_->segment.shmaddr), raw_bytes});
+            } else {
+                store_shadow(live->second, epoch, geometry.width, geometry.height, expected_format, false,
+                             image->pixels());
+            }
+        } else if (use_shadow_diff && live->second.shadow.pixels) {
+            if (single_raw_fast) {
+                const auto& area = areas.front();
+                for (const auto& r : final_areas) {
+                    copy_bgr32_rect_to_shadow(live->second.shadow.pixels.get(), geometry.width, r,
+                                              single_raw_ptr, single_raw_stride, area.x, area.y);
+                }
+            } else if (use_raw_shadow) {
+                apply_bgr32_patches_to_shadow(live->second.shadow.pixels.get(), geometry.width,
+                                              shm_cache_->norm_scratch.get(), patches);
+            } else {
+                apply_packed_to_shadow(live->second.shadow.pixels.get(), geometry.width, layout->channels,
+                                       final_areas, image->pixels());
+            }
+            live->second.shadow.last_used = ++shadow_tick_;
+        }
+    }
 
     image->lifetime_ = id;
     image->epoch_ = epoch;
     image->serial_ = ++serial_;
     image->width_ = geometry.width;
     image->height_ = geometry.height;
-    image->stride_ = areas.size() == 1 ? areas.front().width * layout->channels : 0;
-    if (changed_only) image->regions_ = std::move(areas);
-    image->format_ = layout->channels == 4 ? PixelFormat::PremultipliedRgba32 : PixelFormat::Rgb24;
+    image->stride_ = final_areas.size() == 1 ? final_areas.front().width * layout->channels : 0;
+    if (changed_only) image->regions_ = std::move(final_areas);
+    image->format_ = expected_format;
     image->method_ = used_shm && !fell_back ? ReadMethod::SharedMemory : ReadMethod::GetImage;
     image->fallback_ = fell_back;
     return {CaptureStatus::Captured, std::move(image)};
