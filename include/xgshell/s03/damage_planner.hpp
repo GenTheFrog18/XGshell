@@ -19,7 +19,7 @@ struct DamageMergePolicy {
     unsigned full_coverage_percent = 75;
 };
 
-// Pure planner turning raw damage rects into clipped, non-overlapping, bounded regions.
+// clips and merges raw damage rects into disjoint regions
 [[nodiscard]] DamagePlan plan_damage(std::span<const s02::Rect> raw, unsigned width, unsigned height,
                                      DamageMergePolicy policy = {});
 

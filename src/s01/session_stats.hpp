@@ -6,7 +6,7 @@
 
 namespace xgshell::s01::local {
 
-// Send raw numeric counters over IPC; observer computes percentiles off the hot loops.
+// Send raw numeric counters over IPC so the observer computes percentiles off the hot loops.
 struct Samples {
     std::uint64_t total = 0;
     std::array<std::uint64_t, 128> us{};

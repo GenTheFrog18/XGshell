@@ -19,7 +19,7 @@ struct SshResult {
     const char* detail = "";
 };
 
-// Config path is local-only and never remote; deadline covers ssh -G inspection too.
+// Config path stays local-only and the deadline covers ssh -G inspection too.
 class SshChannel {
 public:
     static std::unique_ptr<SshChannel> open(std::string_view destination, Deadline deadline,
@@ -59,7 +59,7 @@ struct BootstrapResult {
     std::optional<PeerError> peer;
 };
 
-// Ok means LAUNCH reached the stream; caller keeps the negotiated codec.
+// Ok means launch reached the stream and the caller keeps the negotiated codec.
 BootstrapResult send_remote_launch(SshChannel& channel, protocol::SessionCodec& codec,
                                    const protocol::LaunchRequest& launch, Deadline deadline);
 

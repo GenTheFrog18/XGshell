@@ -75,14 +75,14 @@ struct TransferProgress {
     bool barrier;
 };
 
-// Only the connection owner mutates a ledger; reservations may be freed on worker threads.
+// Only the connection owner mutates a ledger while worker threads may free reservations.
 class TransferLedger {
 public:
     TransferLedger(Role local, Profile profile, std::uint64_t enabled, ReservationPool pool);
     TransferLedger(const TransferLedger&) = delete;
     TransferLedger& operator=(const TransferLedger&) = delete;
 
-    // Validates and stores OFFER; server passes object charge, client reserves before ADMIT.
+    // Validates and stores an offer using the server object charge or a client reservation before admission.
     WireError offer(std::string_view payload, Reservation sender_object = {},
                     std::string sender_bytes = {});
     WireError reserve_receive(std::uint64_t id, std::uint64_t scratch_and_overlap,
@@ -107,7 +107,7 @@ public:
     bool discarding(std::uint64_t id) const;
     std::optional<TransferProgress> progress(std::uint64_t id) const;
 
-    // Consumer passes a backing charge and commit callback; callback must not reenter ledger.
+    // Consumer passes a backing charge and a commit callback that must not reenter the ledger.
     WireError present(std::uint64_t id, const Reservation& consumer,
                       const std::function<bool(const MediaOffer&)>& commit);
 

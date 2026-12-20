@@ -22,11 +22,11 @@ public:
     WireError send_offer(std::string_view descriptor, Reservation object, std::string bytes,
                          std::string& frame);
     WireError send_transfer(const MediaControl& message, std::string& frame);
-    // Charges one full chunk in codec storage; finish writing it before marking done.
+    // Charges one full chunk in codec storage and requires writing it before marking done.
     WireError select_chunk(std::uint64_t id, std::string_view& frame);
     WireError chunk_written();
 
-    // Chunk callbacks copy into reserved memory; canceled bytes are dropped here.
+    // Chunk callbacks copy into reserved memory and drop canceled bytes here.
     WireError receive(std::string_view bytes, const FrameSink& application = {});
     WireError finish();
 

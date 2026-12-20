@@ -14,10 +14,10 @@ class WindowRegistry {
 public:
     explicit WindowRegistry(EventSink sink = {});
 
-    // Idempotent update for one X11 window; repeated events never double-count.
+    // repeat events for one window do not double-count
     void reconcile(const WindowObservation& observation, bool backing_changed = false);
 
-    // Terminal for this window lifetime; reusing the numeric XID creates a new ID.
+    // Ends this window lifetime so reusing the numeric XID creates a new ID.
     void destroy(Xid xid, std::string reason = "DestroyNotify");
 
     std::optional<WindowRecord> find(Xid xid) const;

@@ -262,7 +262,7 @@ bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, uns
 
 }  // namespace
 
-// Reuses one attached SysV shared-memory buffer across frames to avoid per-frame shmget/XShmAttach churn.
+// reuse one shared-memory buffer across frames
 struct FullCapture::ShmCache {
     X11WindowObserver& observer;
     XShmSegmentInfo segment{};
@@ -423,7 +423,7 @@ CaptureStatus FullCapture::track_damage(s02::LifetimeId id, std::uint64_t epoch)
     if (status != CaptureStatus::Captured) return status;
     auto& source = redirected_.at(id);
     if (source.damage) return CaptureStatus::Captured;
-    // DeltaRectangles keeps exact disjoint regions in Xorg; NonEmpty collapses to a bounding box.
+    // DeltaRectangles keeps exact disjoint regions in Xorg whereas NonEmpty collapses to one bounding box.
     const auto result = observer_.checked_request(source.xid, [&](Display* d) {
         source.damage = XDamageCreate(d, source.xid, XDamageReportDeltaRectangles);
     });

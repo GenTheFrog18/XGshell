@@ -48,7 +48,7 @@ GateResult run_sec01_wire_fuzzer(std::uint64_t seed) {
     const auto caps = core_capabilities | lz4_capability | zstd_capability | pipelined_regions_capability;
     std::uint64_t rejected = 0;
 
-    // 1. Targeted CWE-190 / CWE-787 / CWE-78 exploit corpus.
+    // targeted bad wire inputs
     std::vector<std::string> bad_offers;
     {
         std::string p;
@@ -108,7 +108,7 @@ GateResult run_sec01_wire_fuzzer(std::uint64_t seed) {
         ++rejected;
     }
 
-    // Reserved audio bit (0x80) and unknown high bits must never be negotiated in Select/Ack.
+    // reserved audio bit (0x80) and unknown high bits must stay off
     Acknowledgment bad_ack;
     bad_ack.effective = prof;
     bad_ack.enabled = core_capabilities | 0x80ULL;
@@ -131,7 +131,7 @@ GateResult run_sec01_wire_fuzzer(std::uint64_t seed) {
                 "unknown mandatory capability accepted in Hello"};
     }
 
-    // 2. 50,000 deterministic mutated frames fed into both client & server FrameReaders.
+    // Feed 50,000 deterministic mutated frames into both client and server readers.
     std::mt19937_64 rng(seed);
     constexpr std::uint64_t total_cases = 50000;
     const Opcode opcodes[] = {
@@ -189,7 +189,7 @@ GateResult run_sec02_codec_bombs() {
     BlockDecompressor decomp;
     unsigned blocked = 0;
 
-    // 1. Real 1000:1 repetitive bomb claiming larger than allowed limit.
+    // 1000:1 zip bomb over limit
     const std::string zeros(2ULL * 1024 * 1024, '\0');
     for (MediaCodec codec : {MediaCodec::Lz4, MediaCodec::Zstd, MediaCodec::ZstdDelta}) {
         if (codec == MediaCodec::Lz4 && !lz4_available()) continue;
@@ -227,7 +227,7 @@ GateResult run_sec02_codec_bombs() {
                     "trailing garbage after compressed block accepted"};
         }
         ++blocked;
-        // Claiming zero block_size (division-by-zero trap).
+        // zero block size trap
         std::string zero_bs(12, '\0');
         zero_bs[3] = 16;
         if (decomp.decompress(zero_bs, out, codec, reference_profile.encoded)) {
@@ -284,12 +284,10 @@ GateResult run_sec03_ledger_attacks() {
         rx.offer(desc1) != WireError::None) {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "setup failed"};
     }
-    // Attack 1: Chunk before Admit.
     if (rx.begin_chunk({1, 0, 4}) == WireError::None) {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "chunk admitted before ADMIT"};
     }
     ++blocked;
-    // Attack 2: CreditReturn trying to inflate credit above W.
     (void)rx.reserve_receive(1, 0, [](const MediaOffer&) { return true; });
     (void)rx.control({Opcode::Admit, 1});
     (void)tx.control({Opcode::Admit, 1});
@@ -297,7 +295,6 @@ GateResult run_sec03_ledger_attacks() {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "credit inflation succeeded"};
     }
     ++blocked;
-    // Attack 3: Settled before release_object.
     (void)tx.begin_chunk({1, 0, 4});
     (void)tx.complete_chunk();
     (void)rx.begin_chunk({1, 0, 4});
@@ -315,14 +312,12 @@ GateResult run_sec03_ledger_attacks() {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "settled before release"};
     }
     ++blocked;
-    // Attack 4: Offer flood past slot limit (4 slots).
     (void)tx.release_object(1);
     auto b1 = rx_pool.reserve(8);
     (void)rx.present(1, b1, [](const MediaOffer&) { return true; });
     (void)rx.release_object(1);
     (void)rx.control({Opcode::Settled, 1, 8, MediaReason::None, MediaOutcome::Accepted});
     (void)tx.control({Opcode::Settled, 1, 8, MediaReason::None, MediaOutcome::Accepted});
-    // Attack 4: Admitting a concurrent slot past profile.slots must fail.
     const std::uint64_t cap = prof.slots;
     for (std::uint64_t slot = 2; slot <= cap + 2; ++slot) {
         auto c = tx_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
@@ -339,7 +334,6 @@ GateResult run_sec03_ledger_attacks() {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "concurrent admitted slot exceeded cap"};
     }
     ++blocked;
-    // Attack 5: Flooding offers past profile.offers (32) must fail.
     bool offer_flood_blocked = false;
     for (std::uint64_t id = cap + 3; id <= 64; ++id) {
         auto c = tx_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
@@ -352,7 +346,6 @@ GateResult run_sec03_ledger_attacks() {
         return {"SEC-03", "TransferLedger credit/state exploits", false, 0, 1, "attacks", "offer flood exceeded cap"};
     }
     ++blocked;
-    // Attack 6: Fast-push slot flood past profile.slots must be rejected on Offer.
     ReservationPool fp_pool(64ULL * 1024 * 1024);
     auto fp_prof = goyshell_profile();
     fp_prof.slots = 4;
@@ -516,7 +509,6 @@ GateResult run_sec05_ipc_symlink_and_quota() {
         guard.old_xdg = cur;
     }
 
-    // Attack 1: Symlink-substituted runtime directory (CWE-59 / CWE-367).
     const auto real_target = dir / "real";
     fs::create_directories(real_target);
     ::chmod(real_target.c_str(), 0700);
@@ -531,7 +523,6 @@ GateResult run_sec05_ipc_symlink_and_quota() {
     ++blocked;
     fs::remove(link_path);
 
-    // Attack 2: World-writable runtime directory (0777).
     fs::create_directories(link_path);
     ::chmod(link_path.c_str(), 0777);
     if (ipc_dir.open(true)) {
@@ -540,7 +531,6 @@ GateResult run_sec05_ipc_symlink_and_quota() {
     }
     ++blocked;
 
-    // Attack 3: Oversized / bogus launch envelope over socketpair.
     int pair[2]{-1, -1};
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0) {
         std::string bogus("XGL1", 4);
@@ -562,7 +552,6 @@ GateResult run_sec05_ipc_symlink_and_quota() {
         ++blocked;
     }
 
-    // Attack 4: HostQuota exhaustion (exceed 2 GiB cap cleanly without leaking leases).
     const auto qdir = dir / "quota";
     fs::create_directories(qdir);
     ::chmod(qdir.c_str(), 0700);

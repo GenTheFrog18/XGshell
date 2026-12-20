@@ -51,7 +51,7 @@ public:
     bool request_stop(unsigned reason, Deadline now);
     void report_error(std::uint16_t stage, std::uint16_t code, Deadline now);
     void report_exit(RemoteExit result, Deadline now);
-    // Configure before handshake; control frames stay ahead of new chunks, active chunks finish atomically.
+    // Configure before handshake so control frames stay ahead of new chunks while active chunks finish whole.
     void enable_media(protocol::ReservationPool pool, protocol::FrameSink sink = {});
     const std::optional<protocol::Selection>& selection() const { return codec_.selection(); }
     protocol::TransferLedger* transfers() { return codec_.transfers(); }

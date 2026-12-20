@@ -73,6 +73,18 @@ void test_fragmentation_cap_and_full_fallback() {
           full.rects.front() == Rect{0, 0, 1000, 1000}, "high coverage collapses to full");
 }
 
+void test_transitive_absorption_keeps_tail_disjoint() {
+    // Union of rects 2 and 3 absorbs rects 0 and 1, shifting the crossing tail pair left.
+    const std::vector<Rect> input{
+        {10, 10, 20, 20}, {40, 10, 20, 20}, {0, 0, 10, 40}, {5, 35, 65, 10},
+        {500, 500, 200, 20}, {590, 410, 20, 200},
+    };
+    const auto plan = plan_damage(input, 1000, 1000);
+    check(plan.kind == DamagePlan::Kind::Regions && plan.rects.size() == 2,
+          "tail crossing pair must be merged after earlier absorption");
+    verify_non_overlapping(plan.rects, 1000, 1000);
+}
+
 }  // namespace
 
 int main() {
@@ -81,6 +93,7 @@ int main() {
         test_nearby_and_overlapping_merged();
         test_clipping_and_empty();
         test_fragmentation_cap_and_full_fallback();
+        test_transitive_absorption_keeps_tail_disjoint();
         std::cout << "Damage planner verified disjoint preservation, merging, clipping, and caps\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

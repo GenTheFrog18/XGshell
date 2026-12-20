@@ -16,7 +16,7 @@ struct WorkerState {
     std::string diagnostic;
 };
 
-// Local control loop reads snapshots; accepted_content turns true only after GUI commit.
+// Local control loop reads snapshots and accepted_content turns true only after GUI commit.
 class WorkerBackend {
 public:
     virtual ~WorkerBackend() = default;

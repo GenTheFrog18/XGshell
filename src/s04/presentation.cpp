@@ -53,7 +53,7 @@ struct Backing {
     QImage image;
 };
 
-// Tracks temporary green QA highlight rects per window in widget coordinates.
+// green flash boxes for --show-damage
 class DamageHighlights {
 public:
     explicit DamageHighlights(QWidget& widget) {

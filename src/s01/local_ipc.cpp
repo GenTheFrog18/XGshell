@@ -194,7 +194,7 @@ Progress Connection::flush() {
 }
 
 Progress Connection::receive(Message& message) {
-    // Parse one bounded frame at a time; later frames stay buffered until read.
+    // Parse one bounded frame at a time while leaving later frames buffered until read.
     const auto parse = [&] {
         if (input_.size() < header) return Progress::Wait;
         Reader fields(std::string_view(input_).substr(0, header));

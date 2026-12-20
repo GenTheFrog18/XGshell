@@ -163,7 +163,7 @@ void verify(const std::string& program, const fs::path& scratch) {
             "unrelated process was affected by group cleanup");
     unrelated.stop();
 
-    // Regression: a CLOEXEC descriptor already sitting at fd 3 must stay open in the child.
+    // A CLOEXEC descriptor sitting at fd 3 must stay open in the child.
     int fd3_pipe[2]{};
     require(::pipe2(fd3_pipe, O_CLOEXEC) == 0, "create fd3 regression pipe");
     int saved_fd3 = -1;

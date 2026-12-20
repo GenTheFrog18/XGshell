@@ -6,7 +6,7 @@ namespace xgshell::s01 {
 
 enum class MediaDeadline { Live, Cancel, Timeout, Settlement };
 
-// Tracks active media transfer progress independently; duplicate credits never reset timers.
+// Tracks active transfer progress independently so duplicate credits never reset timers.
 class TransferDeadline {
 public:
     explicit TransferDeadline(Deadline now) : opened_(now), advanced_(now) {}

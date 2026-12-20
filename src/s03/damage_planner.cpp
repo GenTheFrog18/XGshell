@@ -24,8 +24,7 @@ Box box_union(const Box& a, const Box& b) noexcept {
             std::max(a.x1, b.x1), std::max(a.y1, b.y1)};
 }
 
-// Absorb any boxes that overlap a newly merged box so invariants hold after every merge.
-void absorb_overlaps(std::vector<Box>& boxes, std::size_t idx) {
+std::size_t absorb_overlaps(std::vector<Box>& boxes, std::size_t idx) {
     bool merged = true;
     while (merged) {
         merged = false;
@@ -40,6 +39,7 @@ void absorb_overlaps(std::vector<Box>& boxes, std::size_t idx) {
             }
         }
     }
+    return idx;
 }
 
 std::uint64_t merge_waste(const std::vector<Box>& boxes, std::size_t i, std::size_t j) noexcept {
@@ -81,17 +81,15 @@ DamagePlan plan_damage(std::span<const s02::Rect> raw, unsigned width, unsigned 
     }
     if (boxes.empty()) return {DamagePlan::Kind::Empty, {}};
 
-    // Extreme fragmentation short-circuits directly to the enclosing box before O(N^2) passes.
+    // skip O(N^2) merge on huge rect bursts
     if (boxes.size() > 512) {
         Box extent = boxes.front();
         for (const auto& b : boxes) extent = box_union(extent, b);
         boxes = {extent};
     }
 
-    // Pass 1: eliminate any overlapping input boxes first.
-    for (std::size_t i = 0; i < boxes.size(); ++i) absorb_overlaps(boxes, i);
+    for (std::size_t i = 0; i < boxes.size(); ++i) i = absorb_overlaps(boxes, i);
 
-    // Pass 2: merge nearby pairs only when added wasted area stays within policy bounds.
     bool changed = true;
     while (changed && boxes.size() > 1) {
         changed = false;
@@ -111,7 +109,6 @@ DamagePlan plan_damage(std::span<const s02::Rect> raw, unsigned width, unsigned 
         }
     }
 
-    // Pass 3: enforce wire region-count cap via greedy lowest-waste merges.
     while (boxes.size() > cap) {
         std::size_t best_i = 0, best_j = 1;
         std::uint64_t best_waste = std::numeric_limits<std::uint64_t>::max();

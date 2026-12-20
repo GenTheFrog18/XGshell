@@ -103,7 +103,7 @@ ProcessStat proc_stat(const std::filesystem::path& path) {
     return result;
 }
 
-// Inspect only the pinned private process group; never signal or reap outside it.
+// Inspect only the pinned private process group and never signal or reap outside it.
 bool group_has_live_members(pid_t group, std::error_code& error) {
     const std::filesystem::directory_iterator end;
     for (std::filesystem::directory_iterator it("/proc", error); !error && it != end;
@@ -156,7 +156,7 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
     auto& file = actions.value;
     auto& attr = attributes.value;
 
-    // Relocate any inherited source fd at <= 3 so dup2 never hits the POSIX dup2(fd, fd) CLOEXEC no-op.
+    // move fds <= 3 up so dup2 does not keep CLOEXEC
     std::vector<UniqueFd> relocated;
     const auto safe_source = [&](int fd) -> int {
         if (fd < 0 || fd > 3) return fd;

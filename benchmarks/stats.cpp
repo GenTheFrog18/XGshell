@@ -216,7 +216,7 @@ void SampleSeries::record(double value, double expected_interval) {
     raw_.push_back(value);
     co_.push_back(value);
     if (expected_interval > 0.0 && value > expected_interval) {
-        // Fill omitted open-loop intervals per Gil Tene Coordinated Omission correction.
+        // add missed intervals for coordinated omission
         constexpr std::size_t max_fill = 10000;
         std::size_t filled = 0;
         for (double synthetic = value - expected_interval;

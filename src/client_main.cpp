@@ -131,7 +131,7 @@ void request_end(Connection& connection, const SessionId& id) {
     connection.send(stop);
 }
 
-// Tracks startup and exit on the attached terminal; missing cleanup confirmation fails.
+// Tracks startup and exit on the attached terminal and fails if cleanup confirmation is missing.
 int terminal(Connection& connection, const SessionId& id, bool starting, bool detach,
              bool debug, Deadline startup_due, bool* detached = nullptr) {
     std::optional<Deadline> stopping;

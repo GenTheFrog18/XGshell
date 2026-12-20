@@ -580,7 +580,7 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
             }
         } else {
             check(event.body[16] == 1, "missing or invalid pixels cannot satisfy startup");
-            // Require explicit rejected settlement before EXIT; timeouts do not count as passing.
+            // Require explicit rejected settlement before EXIT because timeouts do not count as passing.
             Reader details(std::string_view(event.body).substr(17));
             const auto code = details.u16();
             const auto detail = details.counted();

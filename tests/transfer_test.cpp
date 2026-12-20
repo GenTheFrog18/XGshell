@@ -535,7 +535,7 @@ void fast_small_push_regions() {
 
     const auto caps = core_capabilities | pipelined_regions_capability | fast_small_push_capability;
     Peers peers(profile, 4096, caps);
-    // Initial Full must never auto-admit; explicit Admit is still required.
+    // Initial full frames must never auto-admit and still require explicit Admit.
     peers.offer(1, 1, 2, 1);
     require(!peers.tx().progress(1)->admitted && !peers.rx().progress(1)->admitted,
             "full frame never auto-admits");

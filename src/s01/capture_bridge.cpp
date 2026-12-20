@@ -448,7 +448,7 @@ private:
             XFixesGetCursorImage(observer_.display()), XFree);
         if (!cursor || cursor->cursor_serial == cursor_serial_) return true;
         cursor_serial_ = cursor->cursor_serial;
-        if (cursor->width > 256 || cursor->height > 256 || cursor->xhot >= cursor->width ||
+        if (!cursor->pixels || cursor->width > 256 || cursor->height > 256 || cursor->xhot >= cursor->width ||
             cursor->yhot >= cursor->height) return cursor_state(0);
         std::string header("XGCU");
         append(header, ++shape_);
@@ -683,7 +683,7 @@ bool CaptureBridge::step() {
             std::memcpy(incoming_->pixels.data() + received_, bytes.data(), bytes.size());
             received_ += bytes.size();
             if (received_ != incoming_->pixels.size()) continue;
-            // Compress before publishing; keep raw pixels intact if pool refuses extra memory.
+            // Compress before publishing and keep raw pixels intact if the pool refuses extra memory.
             if (compression_limit_) {
                 const unsigned ch = incoming_->cursor ? 4U : static_cast<unsigned>(incoming_->format) + 2U;
                 if (auto encoded = compressor_.compress_auto(

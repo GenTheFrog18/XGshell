@@ -72,6 +72,16 @@ std::vector<std::string> ssh_args(const std::string& dest, const std::string& co
         args.emplace_back("-o");
         args.emplace_back(policy);
     }
+    if (!inspect) {
+        // lock proxy and command options on real ssh launch
+        for (const char* lock : {
+                "ProxyCommand=none", "ProxyJump=none", "KnownHostsCommand=none",
+                "LocalCommand=none", "RemoteCommand=none", "ProxyUseFdpass=no",
+                "VerifyHostKeyDNS=no", "GSSAPIKeyExchange=no"}) {
+            args.emplace_back("-o");
+            args.emplace_back(lock);
+        }
+    }
     args.insert(args.end(), {"--", dest, fixed_command});
     return args;
 }

@@ -97,7 +97,7 @@ WindowRole WindowRegistry::classify(const WindowObservation& observation) {
         case RemoteType::Tooltip:
             return WindowRole::Tooltip;
         default:
-            // Leave untyped override-redirect windows uncounted until corroborated.
+            // skip untyped override-redirect windows until confirmed
             return WindowRole::Unknown;
         }
     }
@@ -137,7 +137,7 @@ WindowState WindowRegistry::state_for(const WindowObservation& observation,
     case WmState::Withdrawn: return WindowState::Withdrawn;
     case WmState::Normal: return WindowState::Normal;
     case WmState::Unknown:
-        // Keep mapped clients without WM_STATE provisional instead of counting them.
+        // do not count mapped windows without WM_STATE yet
         return WindowState::Discovered;
     }
     return WindowState::Discovered;
@@ -216,7 +216,7 @@ void WindowRegistry::reconcile(const WindowObservation& observed, bool backing_c
     const Rect old_geometry = next.observation.geometry;
     next.observation = observation;
     next.role = classify(observation);
-    // Keep the prior role across WM client-list transitions so withdrawal still reconciles.
+    // keep old role during WM updates so withdraw still matches
     if (next.role == WindowRole::Unknown && is_managed_role(old_role) &&
         !observation.in_client_list && !observation.override_redirect && !observation.input_only &&
         observation.type != RemoteType::Dock && observation.type != RemoteType::Desktop &&
@@ -245,7 +245,7 @@ void WindowRegistry::reconcile(const WindowObservation& observed, bool backing_c
     }
     it->second = next;
 
-    // Publish events only after both the record and its aggregate count agree.
+    // publish only after the window state and count match
     if (count_changed) {
         if (next.counted) ++managed_count_;
         else --managed_count_;

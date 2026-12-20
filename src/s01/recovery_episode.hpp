@@ -13,7 +13,7 @@ struct RecoveryPolicy {
     unsigned max_attempts = 5;
 };
 
-// Pure finite per-surface recovery tracker spanning wait, capture, transfer, and settlement.
+// tracks per-window recovery state
 class RecoveryEpisode {
 public:
     using Clock = std::chrono::steady_clock;

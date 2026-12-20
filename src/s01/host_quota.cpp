@@ -74,7 +74,7 @@ int take_quota(unsigned mib, int directory) {
         return -1;
     }
 
-    // Byte 0 serializes claims; bytes 1..N hold unit OFD locks freed automatically on close.
+    // Byte 0 serializes claims while bytes 1..N hold unit locks freed automatically on close.
     const auto until = std::chrono::steady_clock::now() + 100ms;
     while (change_lock(fd, F_WRLCK, 0) != 0) {
         if (!busy() || std::chrono::steady_clock::now() >= until) {

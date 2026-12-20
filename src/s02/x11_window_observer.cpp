@@ -289,7 +289,7 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
                          else if (state == 3) observation.wm_state = WmState::Iconic;
                      });
 
-        // Openbox can drop WM_STATE on withdrawal; require corroborating unmap or reparent evidence.
+        // openbox can drop WM_STATE early so wait for unmap or reparent
         if (previous && !observation.in_client_list && attributes.map_state == IsUnmapped &&
             observation.wm_state == WmState::Unknown &&
             (withdrawal_hints_.count(xid) ||

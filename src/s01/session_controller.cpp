@@ -447,7 +447,7 @@ bool SessionController::select_media(std::uint64_t id, Deadline now) {
 
 void SessionController::media_failure(std::uint16_t code, Deadline now) {
     fail(SessionFailure::Protocol, true, now, code);
-    // End with best-effort ERROR when media cannot settle cleanly; runtime cleans up locally.
+    // End with best-effort ERROR when media cannot settle cleanly so runtime cleans up locally.
     ended_ = true;
 }
 

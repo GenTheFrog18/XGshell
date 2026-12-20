@@ -164,7 +164,7 @@ int run_fixture(const std::string& mode, const fs::path& ctrl_dir, unsigned w, u
     XMapWindow(disp, win);
     const GC gc = XCreateGC(disp, win, 0, nullptr);
 
-    // Paint initial distinctive pattern so startup convergence is verifiable.
+    // paint start pattern so first frame is easy to verify
     const auto paint_base = [&](unsigned cw, unsigned ch) {
         XSetForeground(disp, gc, 0x182230);
         XFillRectangle(disp, win, gc, 0, 0, cw, ch);
@@ -840,7 +840,7 @@ void run_e3_open_loop_latency(const BenchConfig& cfg, const LoopbackSshd& sshd, 
             const double interval_ms = prof.rtt_ms >= 200 ? 40.0 : 25.0;
             std::vector<Clock::time_point> sent_at(static_cast<std::size_t>(total + 1));
 
-            // Dedicated local X11 watcher on same steady_clock (zero cross-host subtraction).
+            // local X11 watcher using the same clock
             std::atomic<bool> stop_watch{false};
             std::atomic<std::uint32_t> max_seen{0};
             std::vector<Clock::time_point> seen_at(static_cast<std::size_t>(total + 1));
@@ -909,7 +909,7 @@ void run_e3_open_loop_latency(const BenchConfig& cfg, const LoopbackSshd& sshd, 
 
         const auto rq = combined.raw_summary();
         const auto cq = combined.co_summary();
-        // Wire v1 requires 2 RTTs (Input+Offer, Admit+Data) per S06 section 6.
+        // Wire v1 takes 2 RTTs on normal updates
         const double wire_floor = 2.0 * static_cast<double>(prof.rtt_ms);
         const bool within_s06 = cq.missed == 0 && cq.p50 <= wire_floor + 50.0 &&
                                 cq.p95 <= wire_floor + 150.0 && cq.p99 <= wire_floor + 300.0;
