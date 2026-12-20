@@ -1,0 +1,128 @@
+#include "xgshell/audio/audio_codec.hpp"
+#include "xgshell/protocol/wire.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using namespace xgshell::audio;
+using namespace xgshell::protocol;
+
+void check(bool ok, const char* msg) {
+    if (!ok) throw std::runtime_error(msg);
+}
+
+std::vector<std::int16_t> sine_stereo(std::uint16_t samples, double freq_l, double freq_r, std::uint32_t offset) {
+    std::vector<std::int16_t> pcm(static_cast<std::size_t>(samples) * 2U);
+    for (std::uint16_t i = 0; i < samples; ++i) {
+        const double t = static_cast<double>(offset + i) / static_cast<double>(default_sample_rate);
+        pcm[i * 2U] = static_cast<std::int16_t>(std::sin(2.0 * 3.1415926535 * freq_l * t) * 18000.0);
+        pcm[i * 2U + 1U] = static_cast<std::int16_t>(std::sin(2.0 * 3.1415926535 * freq_r * t) * 14000.0);
+    }
+    return pcm;
+}
+
+void test_lossless_bit_exact() {
+    AudioEncoder enc(default_sample_rate, 2, true, 0);
+    AudioDecoder dec(default_sample_rate, 2);
+    check(!enc.using_opus(), "lossless mode must not use Opus");
+
+    std::size_t total_raw = 0;
+    std::size_t total_enc = 0;
+    for (std::uint32_t f = 0; f < 25; ++f) {
+        const auto pcm = sine_stereo(default_frame_samples, 440.0 + f * 15.0, 660.0, f * default_frame_samples);
+        EncodedAudio pkt;
+        check(enc.encode(pcm.data(), default_frame_samples, pkt), "lossless encode");
+        check(pkt.codec == CodecId::ZstdDeltaPcm || pkt.codec == CodecId::Pcm16, "valid lossless codec");
+        std::vector<std::int16_t> out;
+        check(dec.decode(pkt.codec, pkt.bytes, default_frame_samples, out), "lossless decode");
+        check(out == pcm, "lossless PCM must be bit-exact");
+        total_raw += pcm.size() * 2U;
+        total_enc += pkt.bytes.size();
+    }
+    check(total_enc < total_raw, "lossless LPC2+Zstd should shrink tonal audio");
+}
+
+void test_opus_low_latency() {
+    if (!opus_runtime_available()) return;
+    AudioEncoder enc(default_sample_rate, 2, false, default_stereo_bitrate);
+    AudioDecoder dec(default_sample_rate, 2);
+    check(enc.using_opus(), "Opus encoder active");
+
+    double energy = 0.0;
+    for (std::uint32_t f = 0; f < 10; ++f) {
+        const auto pcm = sine_stereo(default_frame_samples, 440.0, 554.37, f * default_frame_samples);
+        EncodedAudio pkt;
+        check(enc.encode(pcm.data(), default_frame_samples, pkt), "Opus encode");
+        check(pkt.codec == CodecId::Opus && pkt.bytes.size() < 400, "compact 10ms Opus frame");
+        std::vector<std::int16_t> out;
+        check(dec.decode(CodecId::Opus, pkt.bytes, default_frame_samples, out), "Opus decode");
+        check(out.size() == pcm.size(), "Opus sample count");
+        if (f >= 4) {
+            for (const auto s : out) energy += static_cast<double>(s) * s;
+        }
+    }
+    check(energy > 1e8, "Opus decoded signal preserves energy");
+
+    std::vector<std::int16_t> plc;
+    check(dec.conceal_loss(default_frame_samples, plc) && plc.size() == default_frame_samples * 2U, "Opus PLC");
+}
+
+void test_silence_gate_and_jitter() {
+    std::vector<std::int16_t> zeros(default_frame_samples * 2U, 0);
+    auto tone = sine_stereo(default_frame_samples, 440.0, 440.0, 0);
+    check(is_digital_silence(zeros.data(), zeros.size()), "all zeros detected as silence");
+    check(!is_digital_silence(tone.data(), tone.size()), "tone is not silence");
+
+    SilenceGate gate(5);
+    bool entered_idle = false;
+    check(!gate.observe(zeros.data(), zeros.size(), entered_idle) && !entered_idle, "starts idle");
+    check(gate.observe(tone.data(), tone.size(), entered_idle) && !entered_idle, "wakes on first non-zero");
+    for (int i = 0; i < 4; ++i) {
+        check(gate.observe(zeros.data(), zeros.size(), entered_idle) && !entered_idle, "holdover preserves tails");
+    }
+    check(!gate.observe(zeros.data(), zeros.size(), entered_idle) && entered_idle, "enters idle after holdover");
+    check(!gate.observe(zeros.data(), zeros.size(), entered_idle) && !entered_idle, "stays silent zero bytes");
+
+    AudioJitterBuffer jb(2, default_frame_samples, 2, 8);
+    std::vector<std::int16_t> out;
+    check(!jb.pop(out), "underrun before priming");
+    for (std::uint64_t i = 0; i < 12; ++i) {
+        jb.push(sine_stereo(default_frame_samples, 440.0, 440.0, static_cast<std::uint32_t>(i * default_frame_samples)),
+                1000000ULL + i * 10000ULL);
+    }
+    const auto st = jb.stats();
+    check(st.queued_frames <= 8 && st.merged_drops > 0, "bounded jitter buffer drains bursts smoothly");
+    check(jb.pop(out) && out.size() == default_frame_samples * 2U, "pop primed frame");
+}
+
+void test_wire_audio_roundtrip() {
+    ParsedAudioConfig cfg{1, 1, 48000, 2, 480, 160000};
+    const auto cfg_bytes = payload_for(cfg);
+    const auto parsed_cfg = parse_audio_config(cfg_bytes);
+    check(parsed_cfg && parsed_cfg->bitrate == 160000 && parsed_cfg->channels == 2, "parse audio config");
+
+    std::string body(120, 'A');
+    ParsedAudioFrame fr{1, 1, 7, 3360, 480, body};
+    const auto fr_bytes = payload_for(fr);
+    const auto parsed_fr = parse_audio_frame(fr_bytes);
+    check(parsed_fr && parsed_fr->sequence == 7 && parsed_fr->payload == body, "parse audio frame");
+}
+
+}  // namespace
+
+int main() {
+    try {
+        test_lossless_bit_exact();
+        test_opus_low_latency();
+        test_silence_gate_and_jitter();
+        test_wire_audio_roundtrip();
+        std::cout << "Audio codec, silence gate, jitter buffer, and wire tests passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

@@ -35,6 +35,18 @@ bool drain_control(Opcode opcode) {
     }
 }
 
+bool optional_drain(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::AudioConfig:
+    case Opcode::AudioFrame:
+    case Opcode::ResumeToken:
+    case Opcode::QualityConfig:
+        return true;
+    default:
+        return false;
+    }
+}
+
 }  // namespace
 
 SessionCodec::SessionCodec(Role local, Hello capabilities, std::optional<Profile> preferred)
@@ -87,7 +99,9 @@ WireError SessionCodec::allow(Opcode opcode, Role sender) const {
 
     if (opcode == Opcode::Error || opcode == Opcode::Ping || opcode == Opcode::Pong) return WireError::None;
     if (phase_ == SessionPhase::Negotiated) {
-        return sender == Role::Client && (opcode == Opcode::Launch || opcode == Opcode::Stop)
+        const bool resume_ok = opcode == Opcode::ResumeRequest && selection_ &&
+            (selection_->enabled & session_resume_capability);
+        return sender == Role::Client && (opcode == Opcode::Launch || opcode == Opcode::Stop || resume_ok)
             ? WireError::None : invalid;
     }
     if (phase_ == SessionPhase::Stopping) {
@@ -99,11 +113,13 @@ WireError SessionCodec::allow(Opcode opcode, Role sender) const {
              opcode == Opcode::InputResult || opcode == Opcode::CursorState || opcode == Opcode::RequestState)) {
             return WireError::None;
         }
-        return opcode == Opcode::Exit || drain_control(opcode) ? WireError::None : invalid;
+        return opcode == Opcode::Exit || drain_control(opcode) || optional_drain(opcode) ? WireError::None : invalid;
     }
     if (opcode == Opcode::Hello || opcode == Opcode::Select || opcode == Opcode::HelloAck ||
-        opcode == Opcode::Launch) return invalid;
-    if (opcode == Opcode::Stage || opcode == Opcode::Stop || opcode == Opcode::Exit) return WireError::None;
+        opcode == Opcode::Launch || opcode == Opcode::ResumeRequest) return invalid;
+    if (opcode == Opcode::Stage || opcode == Opcode::Stop || opcode == Opcode::Exit ||
+        opcode == Opcode::ResumeAck) return WireError::None;
+    if (opcode == Opcode::QualityConfig || opcode == Opcode::AudioConfig) return WireError::None;
     if (stage_ < 4) return invalid;
 
     // Media flows before the first frame commits, while user input waits for local GUI display.
@@ -157,6 +173,16 @@ WireError SessionCodec::apply(Opcode opcode, std::string_view payload) {
         launch_flags_ = reader.u8();
         phase_ = SessionPhase::Launching;
         break;
+    case Opcode::ResumeRequest:
+        launch_request_ = 1;
+        phase_ = SessionPhase::Launching;
+        break;
+    case Opcode::ResumeAck: {
+        const auto ok = reader.u8();
+        if (ok == 1) stage_ = 5;
+        else phase_ = SessionPhase::Ended;
+        break;
+    }
     case Opcode::Stage: {
         const auto request = reader.u64();
         const auto stage = reader.u16();
@@ -211,6 +237,18 @@ WireError SessionCodec::enable_transfers(ReservationPool pool) {
     if (!ledger->ready()) return WireError::TransferResource;
     transfers_ = std::move(ledger);
     return WireError::None;
+}
+
+WireError SessionCodec::adopt_resumed(const Selection& selected, ReservationPool pool) {
+    if (local_ != Role::Server) return WireError::InvalidState;
+    server_ = capabilities_;
+    selection_ = selected;
+    reader_.negotiated(selected.effective, selected.enabled);
+    phase_ = SessionPhase::Launching;
+    stage_ = 5;
+    launch_request_ = 1;
+    transfers_.reset();
+    return enable_transfers(std::move(pool));
 }
 
 WireError SessionCodec::send_offer(std::string_view descriptor, Reservation object, std::string bytes,

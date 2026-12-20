@@ -63,6 +63,13 @@ public:
     void media_failure(std::uint16_t code, Deadline now);
     std::uint64_t next_request() const { return last_request_ + 1; }
     bool request(protocol::Opcode opcode, std::string_view body);
+    bool send_optional(protocol::Opcode opcode, std::string_view payload);
+    bool send_resume_request(const protocol::ParsedResumeRequest& request);
+    bool report_resume_ack(bool ok, std::uint16_t code, Deadline now);
+    bool adopt_resumed(const protocol::Selection& selected, protocol::ReservationPool pool,
+                       protocol::FrameSink sink, Deadline now);
+    const std::optional<protocol::ParsedResumeRequest>& resume_request() const { return resume_req_; }
+    bool resumed() const { return resumed_; }
 
     struct Traffic {
         std::uint64_t received = 0, sent = 0;
@@ -104,6 +111,9 @@ private:
     SessionTiming timing_;
     protocol::SessionCodec codec_;
     std::optional<protocol::LaunchRequest> launch_;
+    std::optional<protocol::ParsedResumeRequest> resume_req_;
+    bool resumed_ = false;
+    bool resume_client_ = false;
     std::deque<Pending> output_;
     std::size_t queued_bytes_ = 0;
     std::string_view selected_media_;

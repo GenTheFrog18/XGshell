@@ -2,6 +2,7 @@
 
 #include "s01/child_process.hpp"
 #include "s01/unique_fd.hpp"
+#include "xgshell/protocol/jpeg_codec.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/protocol/transfer.hpp"
 
@@ -52,7 +53,10 @@ public:
     explicit CaptureBridge(protocol::ReservationPool pool) : pool_(std::move(pool)) {}
     ~CaptureBridge();
     bool start(const SessionResources& resources, const protocol::Profile& profile,
-               bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined, int quota_fd);
+               bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined,
+               int quota_fd, bool allow_jpeg = false);
+    void set_quality(const protocol::ParsedQualityConfig& cfg);
+    bool trigger_full_resync();
     bool step();
     bool stop();
     std::optional<CapturedWindow> take();
@@ -79,8 +83,18 @@ private:
     bool allow_zstd_ = false;
     bool allow_zstd_delta_ = false;
     bool allow_pipelined_ = false;
+    bool allow_jpeg_ = false;
+    protocol::ParsedQualityConfig quality_cfg_{0, 82, 200};
+    struct MotionState {
+        std::chrono::steady_clock::time_point last_large{};
+        std::chrono::steady_clock::time_point settle_due{};
+        std::uint64_t epoch = 0;
+        std::uint64_t generation = 0;
+        unsigned streak = 0;
+        bool needs_settle = false;
+    };
     protocol::BlockCompressor compressor_;
-    std::map<std::uint64_t, std::chrono::steady_clock::time_point> last_large_frame_;
+    std::map<std::uint64_t, MotionState> motion_;
     std::optional<CapturedWindow> incoming_;
     std::size_t received_ = 0;
     std::mutex mutex_;

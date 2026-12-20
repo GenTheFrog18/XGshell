@@ -43,7 +43,9 @@ void usage(std::ostream& out) {
            "       xgshell status SESSION_ID\n"
            "       xgshell stats SESSION_ID [--jsonl] [--once]\n"
            "Options: --detach --app-output --debug --show-damage --geometry WIDTHxHEIGHT\n"
-           "         --startup-timeout SECONDS --wait-forever --help --version\n"
+           "         --audio=opus|lossless|off --mic --quality=auto|lossless|video --video\n"
+           "         --renderer=auto|gpu|cpu --reconnect-timeout SECONDS --no-reconnect\n"
+           "         --no-tray --startup-timeout SECONDS --wait-forever --help --version\n"
            "  --show-damage  Flash committed image regions green for 200 ms (QA only).\n";
 }
 
@@ -67,27 +69,71 @@ bool parse_launch(int argc, char** argv, LaunchOptions& options) {
     std::set<std::string_view> seen;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; ++i) {
-        const std::string_view flag(argv[i]);
+        const std::string_view raw_flag(argv[i]);
+        const auto eq = raw_flag.find('=');
+        const std::string_view flag = eq == raw_flag.npos ? raw_flag : raw_flag.substr(0, eq);
+        const std::optional<std::string_view> inline_val =
+            eq == raw_flag.npos ? std::nullopt : std::optional<std::string_view>(raw_flag.substr(eq + 1));
         if (!seen.insert(flag).second) return false;
-        if (flag == "--detach") options.detach = true;
-        else if (flag == "--app-output") options.request.app_output = true;
-        else if (flag == "--show-damage") options.show_damage = true;
-        else if (flag == "--debug") options.request.debug = true;
-        else if (flag == "--wait-forever") options.timing.wait_forever = true;
-        else if (flag == "--exec-path" || flag == "--geometry" || flag == "--startup-timeout") {
-            if (++i >= argc) return false;
-            const std::string_view value(argv[i]);
+        const auto take_value = [&]() -> std::optional<std::string_view> {
+            if (inline_val) return inline_val;
+            if (++i >= argc) return std::nullopt;
+            return std::string_view(argv[i]);
+        };
+        if (flag == "--detach" && !inline_val) options.detach = true;
+        else if (flag == "--app-output" && !inline_val) options.request.app_output = true;
+        else if (flag == "--show-damage" && !inline_val) options.show_damage = true;
+        else if (flag == "--debug" && !inline_val) options.request.debug = true;
+        else if (flag == "--wait-forever" && !inline_val) options.timing.wait_forever = true;
+        else if (flag == "--mic" && !inline_val) options.mic = true;
+        else if (flag == "--no-tray" && !inline_val) options.no_tray = true;
+        else if (flag == "--no-reconnect" && !inline_val) options.reconnect_timeout = 0;
+        else if (flag == "--video" && !inline_val) options.quality = QualityMode::Video;
+        else if (flag == "--audio") {
+            const auto value = take_value();
+            if (!value) return false;
+            if (*value == "opus" || *value == "fast") options.audio = AudioMode::Opus;
+            else if (*value == "lossless") options.audio = AudioMode::Lossless;
+            else if (*value == "off") options.audio = AudioMode::Off;
+            else return false;
+        } else if (flag == "--quality") {
+            const auto value = take_value();
+            if (!value) return false;
+            if (*value == "auto") options.quality = QualityMode::Auto;
+            else if (*value == "lossless") options.quality = QualityMode::Lossless;
+            else if (*value == "video") options.quality = QualityMode::Video;
+            else return false;
+        } else if (flag == "--renderer") {
+            const auto value = take_value();
+            if (!value) return false;
+            if (*value == "auto") options.renderer = 0;
+            else if (*value == "gpu") options.renderer = 1;
+            else if (*value == "cpu") options.renderer = 2;
+            else return false;
+        } else if (flag == "--reconnect-timeout") {
+            const auto value = take_value();
+            if (!value) return false;
+            if (*value == "0") {
+                options.reconnect_timeout = 0;
+            } else {
+                const auto seconds = number(*value);
+                if (!seconds || *seconds > 3600) return false;
+                options.reconnect_timeout = static_cast<std::uint16_t>(*seconds);
+            }
+        } else if (flag == "--exec-path" || flag == "--geometry" || flag == "--startup-timeout") {
+            const auto value = take_value();
+            if (!value) return false;
             if (flag == "--exec-path") {
                 options.request.absolute_path = true;
-                options.request.executable = value;
+                options.request.executable = *value;
             } else if (flag == "--startup-timeout") {
-                const auto seconds = number(value);
+                const auto seconds = number(*value);
                 if (!seconds || *seconds > 86400) return false;
                 options.timing.first_content = std::chrono::seconds(*seconds);
             } else {
-                const auto sep = value.find('x');
-                if (sep == value.npos) return false;
-                const auto width = number(value.substr(0, sep)), height = number(value.substr(sep + 1));
+                const auto sep = value->find('x');
+                if (sep == value->npos) return false;
+                const auto width = number(value->substr(0, sep)), height = number(value->substr(sep + 1));
                 if (!width || !height) return false;
                 options.request.width = *width;
                 options.request.height = *height;
@@ -95,6 +141,8 @@ bool parse_launch(int argc, char** argv, LaunchOptions& options) {
         } else return false;
     }
     if (options.timing.wait_forever && seen.count("--startup-timeout")) return false;
+    if (seen.count("--no-reconnect") && seen.count("--reconnect-timeout")) return false;
+    if (seen.count("--video") && seen.count("--quality")) return false;
     if (i + 1 >= argc || !valid_ssh_destination(argv[i]) || std::string_view(argv[i + 1]) != "--") return false;
     options.destination = argv[i];
     i += 2;

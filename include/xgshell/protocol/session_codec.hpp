@@ -18,6 +18,7 @@ public:
     WireError send_ack(std::string& frame);
     WireError send(Opcode opcode, std::string_view payload, std::string& frame, bool queued = false);
     WireError enable_transfers(ReservationPool pool);
+    WireError adopt_resumed(const Selection& selected, ReservationPool pool);
     TransferLedger* transfers() { return transfers_.get(); }
     WireError send_offer(std::string_view descriptor, Reservation object, std::string bytes,
                          std::string& frame);

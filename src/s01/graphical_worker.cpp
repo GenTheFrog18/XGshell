@@ -4,6 +4,8 @@
 #include "s01/unique_fd.hpp"
 
 #include "protocol/bytes.hpp"
+#include "xgshell/audio/audio_device.hpp"
+#include "xgshell/protocol/jpeg_codec.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/s04/presentation.hpp"
 
@@ -68,9 +70,10 @@ struct Job {
 
 class GraphicalWorker final : public WorkerBackend {
 public:
-    GraphicalWorker(QApplication* app, std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start)
+    GraphicalWorker(QApplication* app, std::unique_ptr<SshChannel> channel, const LaunchOptions& launch,
+                    Deadline start, std::string ssh_config)
         : app_(app), pool_(local_media_mib * 1024U * 1024U), identity_(launch.id), start_(start),
-          show_damage_(launch.show_damage),
+          launch_opts_(launch), ssh_config_(std::move(ssh_config)),
           decoder_([this] { decoder_loop(); }),
           io_([this, link = std::move(channel), launch, start]() mutable {
               run(std::move(link), launch, start);
@@ -114,6 +117,9 @@ public:
         std::deque<Notice> notices;
         std::deque<std::shared_ptr<const s04::FullPermit>> stale_permits;
         Profile profile{};
+        bool reset_gui = false;
+        std::optional<std::pair<s04::TrayStatus, std::string>> tray_update;
+        std::optional<std::string> banner_update;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             active_jobs.reserve(jobs_.size());
@@ -121,10 +127,22 @@ public:
             notices.swap(notices_);
             stale_permits.swap(stale_permits_);
             profile = profile_;
+            reset_gui = std::exchange(reset_gui_requested_, false);
+            tray_update = std::exchange(pending_tray_update_, std::nullopt);
+            banner_update = std::exchange(pending_banner_update_, std::nullopt);
         }
+        if (reset_gui) gui_.reset();
+        if (gui_ && tray_update) gui_->set_tray_status(tray_update->first, tray_update->second);
+        if (gui_ && banner_update) gui_->set_connection_banner(*banner_update);
         if (!gui_ && !notices.empty()) {
             s04::PresentStatus status{};
-            gui_ = s04::Presentation::open(identity_, profile, pool_, status, show_damage_);
+            s04::PresentationOptions opts;
+            opts.show_damage = launch_opts_.show_damage;
+            opts.renderer = static_cast<s04::RendererMode>(launch_opts_.renderer);
+            opts.enable_tray = !launch_opts_.no_tray;
+            opts.has_audio = launch_opts_.audio != AudioMode::Off;
+            opts.has_mic = launch_opts_.mic;
+            gui_ = s04::Presentation::open(identity_, profile, pool_, status, opts);
             if (!gui_) {
                 stop_reason_ = 4;
                 io_wake_.notify();
@@ -132,6 +150,42 @@ public:
             }
             gui_->on_action([this](s04::Action action) { enqueue(action); });
             gui_->on_close([this](auto id, auto epoch) { enqueue({id, epoch, 0, s04::ActionKind::Close}); });
+            s04::TrayCallbacks cb;
+            cb.on_audio_mute = [this](bool muted) {
+                audio_muted_.store(muted, std::memory_order_release);
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                if (audio_) audio_->set_playback_muted(muted);
+            };
+            cb.on_mic_mute = [this](bool muted) {
+                mic_muted_.store(muted, std::memory_order_release);
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                if (audio_) audio_->set_mic_muted(muted);
+            };
+            cb.on_reconnect = [this] {
+                manual_reconnect_.store(true, std::memory_order_release);
+                io_wake_.notify();
+            };
+            cb.on_refresh = [this] {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (const auto& [id, view] : views_) {
+                    actions_.push_back({id, view.surface.epoch, view.surface.context, s04::ActionKind::Refresh});
+                }
+                io_wake_.notify();
+            };
+            cb.on_quit = [this] { stop(1, Clock::now()); };
+            cb.stats_text = [this]() -> std::string {
+                const auto snap = statistics();
+                const auto& hb = snap.times[S::Heartbeat];
+                const auto rtt_ms = hb.total
+                    ? static_cast<double>(hb.us[(hb.total - 1U) % hb.us.size()]) / 1000.0 : 0.0;
+                const auto rx_kib = snap[S::Received] / 1024U;
+                const auto tx_kib = snap[S::Sent] / 1024U;
+                return "Renderer: " + (gui_ ? gui_->renderer_name() : std::string("cpu")) +
+                       " | Ping: " + std::to_string(static_cast<int>(rtt_ms)) + " ms" +
+                       " | Down: " + std::to_string(rx_kib) + " KiB | Up: " + std::to_string(tx_kib) + " KiB";
+            };
+            gui_->set_tray_callbacks(std::move(cb));
+            gui_->set_tray_status(s04::TrayStatus::Connected);
         }
         if (gui_) {
             for (const auto& permit : stale_permits) gui_->cancel(permit);
@@ -209,6 +263,19 @@ private:
         return job.permit;
     }
 
+    static bool decode_job_payload(BlockDecompressor& dec, Job& job) {
+        if (job.codec == MediaCodec::Jpeg) {
+            std::vector<JpegRect> rects;
+            rects.reserve(job.frame.regions.size());
+            for (const auto& r : job.frame.regions) {
+                rects.push_back({r.width, r.height, r.stride});
+            }
+            return jpeg_decompress_rgb24(job.bytes, job.decoded, job.frame.width, job.frame.height,
+                                         rects, job.encoded_limit);
+        }
+        return dec.decompress(job.bytes, job.decoded, job.codec, job.encoded_limit);
+    }
+
     void decoder_loop() {
         for (;;) {
             std::shared_ptr<Job> job;
@@ -221,7 +288,7 @@ private:
             }
             if (job->gate.load(std::memory_order_acquire) == Gate::Open) {
                 job->decode_start = Clock::now();
-                job->decode_ok = decompressor_.decompress(job->bytes, job->decoded, job->codec, job->encoded_limit);
+                job->decode_ok = decode_job_payload(decompressor_, *job);
                 job->decoded_at = Clock::now();
             }
             job->decode_done.store(true, std::memory_order_release);
@@ -679,8 +746,7 @@ private:
                 // Decode tiny updates inline to skip a worker thread wakeup on typing and UI changes.
                 if (job->gate.load(std::memory_order_acquire) == Gate::Open) {
                     job->decode_start = Clock::now();
-                    job->decode_ok = io_decompressor_.decompress(
-                        job->bytes, job->decoded, job->codec, job->encoded_limit);
+                    job->decode_ok = decode_job_payload(io_decompressor_, *job);
                     job->decoded_at = Clock::now();
                 }
                 job->decode_done.store(true, std::memory_order_release);
@@ -702,6 +768,27 @@ private:
                 auto expected = Gate::Open;
                 it->second->gate.compare_exchange_strong(expected, Gate::Revoked);
                 wake_gui();
+            }
+            return WireError::None;
+        }
+
+        case Opcode::AudioConfig: {
+            if (const auto cfg = parse_audio_config(payload)) {
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                if (audio_) audio_->configure_playback(*cfg);
+            }
+            return WireError::None;
+        }
+        case Opcode::AudioFrame: {
+            if (const auto fr = parse_audio_frame(payload)) {
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                if (audio_) audio_->receive_playback(*fr);
+            }
+            return WireError::None;
+        }
+        case Opcode::ResumeToken: {
+            if (const auto tok = parse_resume_token(payload)) {
+                resume_token_ = *tok;
             }
             return WireError::None;
         }
@@ -937,60 +1024,217 @@ private:
             capabilities.supported |= pipelined_regions_capability | fast_small_push_capability;
             if (lz4_available()) capabilities.supported |= lz4_capability;
             if (zstd_available()) capabilities.supported |= zstd_capability | zstd_delta_capability;
-            SessionController peer(Role::Client, start, launch.timing, launch.request, capabilities);
-            FrameSink sink;
-            sink.frame = [&](const Header& header, std::string_view body) {
-                return on_frame(peer, header.opcode, body);
+            if (launch.audio != AudioMode::Off && audio::pulse_runtime_available()) {
+                capabilities.supported |= audio_playback_capability;
+            }
+            if (launch.mic && audio::pulse_runtime_available()) {
+                capabilities.supported |= audio_mic_capability;
+            }
+            if (launch.quality != QualityMode::Lossless && jpeg_available()) {
+                capabilities.supported |= video_jpeg_capability;
+            }
+            if (launch.reconnect_timeout > 0) {
+                capabilities.supported |= session_resume_capability;
+            }
+            auto make_sink = [&](SessionController& ctrl) {
+                FrameSink sink;
+                sink.frame = [this, &ctrl](const Header& header, std::string_view body) {
+                    return on_frame(ctrl, header.opcode, body);
+                };
+                sink.begin_chunk = [&](const ChunkPrefix& chunk) {
+                    const auto it = jobs_.find(chunk.transfer);
+                    if (it == jobs_.end()) return WireError::TransferState;
+                    auto& job = *it->second;
+                    if (chunk.offset != job.read || chunk.bytes > job.bytes.size() - job.read) {
+                        return WireError::TransferState;
+                    }
+                    active_chunk_transfer_ = chunk.transfer;
+                    return WireError::None;
+                };
+                sink.chunk_data = [&](std::string_view data, bool) {
+                    const auto it = jobs_.find(active_chunk_transfer_);
+                    if (it == jobs_.end()) return WireError::TransferState;
+                    auto& job = *it->second;
+                    if (data.size() > job.bytes.size() - job.read) return WireError::TransferState;
+                    if (!job.read) job.first_chunk = Clock::now();
+                    std::memcpy(job.bytes.data() + job.read, data.data(), data.size());
+                    job.read += data.size();
+                    return WireError::None;
+                };
+                return sink;
             };
-            sink.begin_chunk = [&](const ChunkPrefix& chunk) {
-                const auto it = jobs_.find(chunk.transfer);
-                if (it == jobs_.end()) return WireError::TransferState;
-                auto& job = *it->second;
-                if (chunk.offset != job.read || chunk.bytes > job.bytes.size() - job.read) {
-                    return WireError::TransferState;
-                }
-                active_chunk_transfer_ = chunk.transfer;
-                return WireError::None;
-            };
-            sink.chunk_data = [&](std::string_view data, bool) {
-                const auto it = jobs_.find(active_chunk_transfer_);
-                if (it == jobs_.end()) return WireError::TransferState;
-                auto& job = *it->second;
-                if (data.size() > job.bytes.size() - job.read) return WireError::TransferState;
-                if (!job.read) job.first_chunk = Clock::now();
-                std::memcpy(job.bytes.data() + job.read, data.data(), data.size());
-                job.read += data.size();
-                return WireError::None;
-            };
-            peer.enable_media(pool_, std::move(sink));
-            do {
-                const auto now = Clock::now();
-                if (const auto stop = stop_reason_.load()) peer.request_stop(stop, now);
-                send_action(peer, now);
-                advance_client(*channel, peer, now);
-                service_transfers(peer, now);
-                if (!peer.ended() && !peer.outgoing().empty()) advance_client(*channel, peer, Clock::now());
-                // Reap SSH before publishing terminal status when a transfer deadline ends the session.
-                if (peer.ended() && !peer.local_cleanup_complete().has_value()) {
-                    advance_client(*channel, peer, Clock::now());
-                }
-                snapshot(*channel, peer, launch.request.debug);
-                if (!peer.ended()) {
-                    bool has_actions = false;
+
+            auto peer = std::make_unique<SessionController>(
+                Role::Client, start, launch.timing, launch.request, capabilities);
+            peer->enable_media(pool_, make_sink(*peer));
+            bool audio_started = false;
+            bool quality_sent = false;
+            for (;;) {
+                do {
+                    const auto now = Clock::now();
+                    if (!quality_sent && peer->selection() && peer->stage() >= 4 && !peer->stopping()) {
+                        if (peer->selection()->enabled & video_jpeg_capability) {
+                            const std::uint8_t q = launch.quality == QualityMode::Video ? 76U : 82U;
+                            const ParsedQualityConfig qcfg{static_cast<std::uint8_t>(launch.quality), q, 200};
+                            (void)peer->send_optional(Opcode::QualityConfig, payload_for(qcfg));
+                        }
+                        quality_sent = true;
+                    }
+                    if (!audio_started && peer->selection() && peer->stage() >= 4 && !peer->stopping()) {
+                        const auto enabled = peer->selection()->enabled;
+                        const bool want_pb = (enabled & audio_playback_capability) != 0;
+                        const bool want_mic = (enabled & audio_mic_capability) != 0;
+                        if (want_pb || want_mic) {
+                            const bool lossless = launch.audio == AudioMode::Lossless;
+                            if (want_pb) {
+                                ParsedAudioConfig cfg{
+                                    1, static_cast<std::uint8_t>(lossless ? 2 : 1),
+                                    audio::default_sample_rate, 2, audio::default_frame_samples,
+                                    lossless ? 0U : audio::default_stereo_bitrate};
+                                (void)peer->send_optional(Opcode::AudioConfig, payload_for(cfg));
+                            }
+                            auto eng = std::make_unique<audio::LocalAudioEngine>(
+                                want_pb, want_mic, lossless, [this] { io_wake_.notify(); });
+                            eng->set_playback_muted(audio_muted_.load(std::memory_order_acquire));
+                            eng->set_mic_muted(mic_muted_.load(std::memory_order_acquire));
+                            std::lock_guard<std::mutex> lock(audio_mutex_);
+                            audio_ = std::move(eng);
+                        }
+                        audio_started = true;
+                    }
+                    if (audio_started && !peer->stopping() && !peer->ended()) {
+                        for (int i = 0; i < 4; ++i) {
+                            audio::OutgoingAudioFrame pkt;
+                            {
+                                std::lock_guard<std::mutex> lock(audio_mutex_);
+                                if (!audio_ || !audio_->pop_mic_frame(pkt)) break;
+                            }
+                            ParsedAudioFrame wire_fr{pkt.stream, static_cast<std::uint8_t>(pkt.codec),
+                                                     pkt.sequence, pkt.timestamp, pkt.samples, pkt.payload};
+                            if (!peer->send_optional(Opcode::AudioFrame, payload_for(wire_fr))) break;
+                        }
+                    }
+                    if (const auto stop = stop_reason_.load()) peer->request_stop(stop, now);
+                    send_action(*peer, now);
+                    advance_client(*channel, *peer, now);
+                    service_transfers(*peer, now);
+                    if (!peer->ended() && !peer->outgoing().empty()) advance_client(*channel, *peer, Clock::now());
+                    if (peer->ended() && !peer->local_cleanup_complete().has_value()) {
+                        advance_client(*channel, *peer, Clock::now());
+                    }
+                    const bool can_reconnect = peer->ended() && peer->started() && !stop_reason_.load() &&
+                        !peer->exit() && peer->failure() == SessionFailure::Transport &&
+                        launch.reconnect_timeout > 0 && resume_token_.has_value();
+                    if (!can_reconnect) snapshot(*channel, *peer, launch.request.debug);
+                    if (!peer->ended()) {
+                        bool has_actions = false;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            has_actions = !actions_.empty();
+                        }
+                        const int timeout_ms = (has_actions && peer->started() && !peer->stopping() && peer->outgoing().empty()) ? 0 : 20;
+                        pollfd fds[] = {
+                            {channel->protocol_fd(), static_cast<short>(POLLIN | (!peer->outgoing().empty() ? POLLOUT : 0)), 0},
+                            {channel->diagnostics_fd(), POLLIN, 0},
+                            {io_wake_.fd(), POLLIN, 0},
+                        };
+                        const int ready = ::poll(fds, 3, timeout_ms);
+                        if (ready > 0 && (fds[2].revents & POLLIN)) io_wake_.drain();
+                    }
+                } while (!peer->ended());
+
+                const bool should_reconnect = peer->started() && !stop_reason_.load() && !peer->exit() &&
+                    peer->failure() == SessionFailure::Transport &&
+                    launch.reconnect_timeout > 0 && resume_token_.has_value();
+                if (!should_reconnect) break;
+
+                // Keep windows visible and retry SSH with bounded backoff until keep-alive expires.
+                const auto grace = std::min<std::uint32_t>(launch.reconnect_timeout, resume_token_->keep_alive_seconds);
+                const auto reconnect_deadline = Clock::now() + std::chrono::seconds(grace);
+                std::chrono::milliseconds backoff{500};
+                unsigned attempt = 0;
+                bool reconnected = false;
+                while (!stop_reason_.load() && Clock::now() < reconnect_deadline) {
+                    ++attempt;
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
-                        has_actions = !actions_.empty();
+                        pending_tray_update_ = {s04::TrayStatus::Reconnecting, "retry " + std::to_string(attempt)};
+                        pending_banner_update_ = "Reconnecting (try " + std::to_string(attempt) + ")...";
                     }
-                    const int timeout_ms = (has_actions && peer.started() && !peer.stopping() && peer.outgoing().empty()) ? 0 : 20;
-                    pollfd fds[] = {
-                        {channel->protocol_fd(), static_cast<short>(POLLIN | (!peer.outgoing().empty() ? POLLOUT : 0)), 0},
-                        {channel->diagnostics_fd(), POLLIN, 0},
-                        {io_wake_.fd(), POLLIN, 0},
-                    };
-                    const int ready = ::poll(fds, 3, timeout_ms);
-                    if (ready > 0 && (fds[2].revents & POLLIN)) io_wake_.drain();
+                    wake_gui();
+
+                    SshResult ssh_res;
+                    const auto canceled = [&] { return stop_reason_.load() != 0; };
+                    const auto dial_due = std::min(reconnect_deadline, Clock::now() + 10s);
+                    auto fresh = SshChannel::open(launch.destination, dial_due, ssh_res, ssh_config_, canceled);
+                    if (fresh) {
+                        auto next_peer = std::make_unique<SessionController>(
+                            Role::Client, Clock::now(), launch.timing, launch.request, capabilities);
+                        next_peer->send_resume_request({resume_token_->id, resume_token_->secret});
+                        next_peer->enable_media(pool_, make_sink(*next_peer));
+                        const auto ack_due = std::min(reconnect_deadline, Clock::now() + 8s);
+                        while (!stop_reason_.load() && !next_peer->ended() && !next_peer->resumed() &&
+                               Clock::now() < ack_due) {
+                            advance_client(*fresh, *next_peer, Clock::now());
+                            if (!next_peer->resumed() && !next_peer->ended()) {
+                                pollfd fds[] = {
+                                    {fresh->protocol_fd(),
+                                     static_cast<short>(POLLIN | (!next_peer->outgoing().empty() ? POLLOUT : 0)), 0},
+                                    {io_wake_.fd(), POLLIN, 0},
+                                };
+                                const int r = ::poll(fds, 2, 25);
+                                if (r > 0 && (fds[1].revents & POLLIN)) io_wake_.drain();
+                            }
+                        }
+                        if (next_peer->resumed()) {
+                            {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                for (const auto& [_, job] : jobs_) {
+                                    auto exp = Gate::Open;
+                                    job->gate.compare_exchange_strong(exp, Gate::Revoked);
+                                }
+                                jobs_.clear();
+                                notices_.clear();
+                                stale_permits_.clear();
+                                views_.clear();
+                                held_.clear();
+                                pending_.clear();
+                                last_event_ = 0;
+                                newest_ = 0;
+                                reset_gui_requested_ = true;
+                                pending_tray_update_ = {s04::TrayStatus::Connected, "reconnected"};
+                                pending_banner_update_ = std::string{};
+                            }
+                            wake_gui();
+                            channel = std::move(fresh);
+                            peer = std::move(next_peer);
+                            quality_sent = false;
+                            reconnected = true;
+                            break;
+                        }
+                        fresh->stop();
+                    }
+                    const auto wait_end = std::min(reconnect_deadline, Clock::now() + backoff);
+                    while (!stop_reason_.load() && Clock::now() < wait_end) {
+                        if (manual_reconnect_.exchange(false, std::memory_order_acq_rel)) break;
+                        pollfd pfd{io_wake_.fd(), POLLIN, 0};
+                        if (::poll(&pfd, 1, 100) > 0) io_wake_.drain();
+                    }
+                    backoff = std::min(backoff * 2, std::chrono::milliseconds(5000));
                 }
-            } while (!peer.ended());
+                if (!reconnected) {
+                    snapshot(*channel, *peer, launch.request.debug);
+                    break;
+                }
+            }
+            {
+                std::unique_ptr<audio::LocalAudioEngine> dying;
+                {
+                    std::lock_guard<std::mutex> lock(audio_mutex_);
+                    dying = std::move(audio_);
+                }
+                if (dying) dying->stop();
+            }
         } catch (...) {
             channel->stop();
             {
@@ -1008,7 +1252,15 @@ private:
     ReservationPool pool_;
     s04::SessionIdentity identity_;
     const Deadline start_;
-    const bool show_damage_;
+    const LaunchOptions launch_opts_;
+    const std::string ssh_config_;
+    std::optional<ParsedResumeToken> resume_token_;
+    bool reset_gui_requested_ = false;
+    std::optional<std::pair<s04::TrayStatus, std::string>> pending_tray_update_;
+    std::optional<std::string> pending_banner_update_;
+    std::atomic<bool> audio_muted_{false};
+    std::atomic<bool> mic_muted_{false};
+    std::atomic<bool> manual_reconnect_{false};
     SessionStats stats_;
     std::uint64_t refreshes_ = 0, refresh_pending_ = 0, timeouts_ = 0, warnings_ = 0;
     std::mutex mutex_;
@@ -1031,6 +1283,8 @@ private:
     Profile profile_{};
     std::uint64_t last_event_ = 0, newest_ = 0;
     std::uint64_t active_chunk_transfer_ = 0;
+    std::mutex audio_mutex_;
+    std::unique_ptr<audio::LocalAudioEngine> audio_;
     std::thread decoder_;
     std::thread io_;
 };
@@ -1038,14 +1292,19 @@ private:
 }  // namespace
 
 int run_graphical_worker(Connection launcher, const LaunchOptions& launch,
-                         std::unique_ptr<SshChannel> channel, Deadline start) {
+                         std::unique_ptr<SshChannel> channel, Deadline start,
+                         const std::string& config) {
     int argc = 1;
     char client[] = "xgshell";
     char* argv[] = {client, nullptr};
-    qputenv("QT_QPA_PLATFORM", "xcb");
+    // Keep any user platform choice and otherwise prefer Wayland with XCB fallback.
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        const bool has_wayland = !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY");
+        qputenv("QT_QPA_PLATFORM", has_wayland ? "wayland;xcb" : "xcb");
+    }
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
-    GraphicalWorker backend(&app, std::move(channel), launch, start);
+    GraphicalWorker backend(&app, std::move(channel), launch, start, config);
     std::atomic<bool> finished{false};
     int result = 1;
     // Separate GUI, IPC, and protocol loops so a slow paint cannot delay SSH cleanup.

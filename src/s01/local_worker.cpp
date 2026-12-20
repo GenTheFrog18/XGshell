@@ -303,12 +303,12 @@ int worker_main(int fd, const std::string& config) {
         flush_until(launcher, Clock::now() + 500ms);
         return 1;
     }
-    if (!std::getenv("DISPLAY")) {
-        launcher.send(startup(launch.id, false, 6, "local X11 DISPLAY is unavailable"));
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY")) {
+        launcher.send(startup(launch.id, false, 6, "local DISPLAY or WAYLAND_DISPLAY is unavailable"));
         flush_until(launcher, Clock::now() + 500ms);
         return 1;
     }
-    return run_graphical_worker(std::move(launcher), launch, std::move(channel), begin);
+    return run_graphical_worker(std::move(launcher), launch, std::move(channel), begin, config);
 }
 
 }  // namespace xgshell::s01::local

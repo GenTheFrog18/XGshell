@@ -4,6 +4,7 @@
 #include "protocol/bytes.hpp"
 #include "s01/host_quota.hpp"
 #include "s01/local_ipc.hpp"
+#include "xgshell/protocol/jpeg_codec.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/protocol/session_codec.hpp"
 #include "xgshell/protocol/transfer.hpp"
@@ -176,6 +177,11 @@ GateResult run_sec01_wire_fuzzer(std::uint64_t seed) {
         (void)parse_source_invalidate(payload);
         (void)parse_cursor_state(payload);
         (void)parse_input(payload);
+        (void)parse_audio_config(payload);
+        (void)parse_audio_frame(payload);
+        (void)parse_resume_token(payload);
+        (void)parse_resume_request(payload);
+        (void)parse_quality_config(payload);
     }
 
     return {"SEC-01", "Wire v1 50k fuzzer & CWE-190/787 corpus", true,
@@ -235,6 +241,31 @@ GateResult run_sec02_codec_bombs() {
                     "zero block_size accepted"};
         }
         ++blocked;
+    }
+
+    if (jpeg_available()) {
+        std::string flat(640U * 480U * 3U, '\x20');
+        if (auto j = jpeg_compress_rgb24(flat, 640, 480, {}, 80, reference_profile.encoded, pool)) {
+            std::string wrong(320U * 240U * 3U, '\0');
+            if (jpeg_decompress_rgb24(j->bytes, wrong, 320, 240, {}, reference_profile.encoded)) {
+                return {"SEC-02", "LZ4/Zstd/JPEG zip-bomb & pool leak torture", false, 0, 1, "bombs",
+                        "JPEG dimension mismatch accepted"};
+            }
+            ++blocked;
+            std::string trunc = j->bytes.substr(0, j->bytes.size() / 2);
+            std::string out(flat.size(), '\0');
+            if (jpeg_decompress_rgb24(trunc, out, 640, 480, {}, reference_profile.encoded)) {
+                return {"SEC-02", "LZ4/Zstd/JPEG zip-bomb & pool leak torture", false, 0, 1, "bombs",
+                        "truncated JPEG accepted"};
+            }
+            ++blocked;
+            std::string garbage(128, '\xff');
+            if (jpeg_decompress_rgb24(garbage, out, 640, 480, {}, reference_profile.encoded)) {
+                return {"SEC-02", "LZ4/Zstd/JPEG zip-bomb & pool leak torture", false, 0, 1, "bombs",
+                        "garbage JPEG accepted"};
+            }
+            ++blocked;
+        }
     }
 
     if (pool.used() != 0) {

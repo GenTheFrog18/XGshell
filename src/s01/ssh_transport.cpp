@@ -183,6 +183,11 @@ struct SshChannel::State {
         if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0) {
             return {SshStatus::Io, "create SSH protocol socket pair"};
         }
+        const int buf_bytes = 512 * 1024;
+        for (int sfd : sockets) {
+            (void)::setsockopt(sfd, SOL_SOCKET, SO_SNDBUF, &buf_bytes, sizeof(buf_bytes));
+            (void)::setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &buf_bytes, sizeof(buf_bytes));
+        }
         Fd child_io;
         const bool local_ok = adopt_above_stderr(protocol, sockets[0]);
         const bool child_ok = adopt_above_stderr(child_io, sockets[1]);

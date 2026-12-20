@@ -1,4 +1,6 @@
 #include "xgshell/s04/presentation.hpp"
+#include "s04/gpu_canvas.hpp"
+#include "s04/tray_controller.hpp"
 
 #include <QApplication>
 #include <QMenu>
@@ -27,6 +29,15 @@
 namespace xgshell::s04 {
 namespace {
 
+bool supported_platform() {
+    const auto name = QGuiApplication::platformName();
+    return name == QStringLiteral("xcb") || name.startsWith(QStringLiteral("wayland"));
+}
+
+bool is_wayland_platform() {
+    return QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
+}
+
 bool gui_owner() {
     auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
     return app && QThread::currentThread() == app->thread();
@@ -52,17 +63,24 @@ Qt::WindowFlags flags(SurfaceRole role) {
     defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 __attribute__((target("avx2")))
 void rgb24_row_to_rgb32_avx2(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
-    const __m128i mask = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
-    const __m128i alpha = _mm_set1_epi32(static_cast<int>(0xFF000000U));
+    const __m256i mask = _mm256_setr_epi8(
+        2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1,
+        2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    const __m256i alpha = _mm256_set1_epi32(static_cast<int>(0xFF000000U));
     unsigned x = 0;
-    for (; x + 10 <= width; x += 8, src += 24, dst += 32) {
-        __m128i v0, v1;
-        std::memcpy(&v0, src, 16);
-        std::memcpy(&v1, src + 12, 16);
-        const __m128i o0 = _mm_or_si128(_mm_shuffle_epi8(v0, mask), alpha);
-        const __m128i o1 = _mm_or_si128(_mm_shuffle_epi8(v1, mask), alpha);
-        std::memcpy(dst, &o0, 16);
-        std::memcpy(dst + 16, &o1, 16);
+    // True 256-bit AVX2 unpack: 16 RGB24 pixels -> 64 RGBA/RGB32 bytes per iteration.
+    for (; x + 18 <= width; x += 16, src += 48, dst += 64) {
+        __m128i a0, a1, b0, b1;
+        std::memcpy(&a0, src, 16);
+        std::memcpy(&a1, src + 12, 16);
+        std::memcpy(&b0, src + 24, 16);
+        std::memcpy(&b1, src + 36, 16);
+        const __m256i v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(a0), a1, 1);
+        const __m256i v1 = _mm256_inserti128_si256(_mm256_castsi128_si256(b0), b1, 1);
+        const __m256i o0 = _mm256_or_si256(_mm256_shuffle_epi8(v0, mask), alpha);
+        const __m256i o1 = _mm256_or_si256(_mm256_shuffle_epi8(v1, mask), alpha);
+        std::memcpy(dst, &o0, 32);
+        std::memcpy(dst + 32, &o1, 32);
     }
     for (; x < width; ++x, src += 3, dst += 4) {
         const QRgb px = qRgb(src[0], src[1], src[2]);
@@ -253,7 +271,7 @@ private:
 
 class SurfaceWidget final : public QWidget {
 public:
-    SurfaceWidget(SurfaceRole role, bool show_damage, std::function<void()> close)
+    SurfaceWidget(SurfaceRole role, bool show_damage, bool use_gpu, std::function<void()> close)
         : QWidget(nullptr, flags(role)), close_(std::move(close)) {
         if (show_damage) damage_ = std::make_unique<DamageHighlights>(*this);
         setAttribute(Qt::WA_NativeWindow);
@@ -263,6 +281,21 @@ public:
         } else {
             setAttribute(Qt::WA_OpaquePaintEvent);
             setAttribute(Qt::WA_NoSystemBackground);
+            if (use_gpu) {
+                gpu_ = new GpuCanvas(this, false);
+                gpu_->setGeometry(rect());
+                if (damage_) {
+                    gpu_->set_overlay_painter([this](QPainter& painter) { damage_->paint(painter); });
+                }
+                gpu_->set_fallback_handler([this] {
+                    if (gpu_) {
+                        gpu_->hide();
+                        gpu_active_ = false;
+                        update();
+                    }
+                });
+                gpu_active_ = true;
+            }
         }
     }
     void clear(bool suppress) {
@@ -271,7 +304,8 @@ public:
         if (suppress && !isMinimized()) hide();
         Backing previous;
         std::swap(backing_, previous);
-        update();
+        if (gpu_active_ && gpu_) gpu_->clear_frame();
+        else update();
     }
     void accept(Backing content) {
         // Swap charge and QImage together so old pixels stay charged until freed.
@@ -283,7 +317,12 @@ public:
         }
         if (!isVisible()) show();
         if (damage_) damage_->add(viewport(), backing_.image.size(), {});
-        update();
+        if (gpu_active_ && gpu_) {
+            gpu_->setGeometry(rect());
+            gpu_->set_frame(&backing_.image, true, {});
+        } else {
+            update();
+        }
     }
     const protocol::Reservation& charge() const { return backing_.charge; }
     void apply(const FullFrame& frame, std::string_view bytes, unsigned channels) {
@@ -311,8 +350,23 @@ public:
             }
         }
         if (damage_) damage_->add(box, img_size, frame.regions);
-        if (!dirty.isEmpty()) update(dirty);
-        else update();
+        if (gpu_active_ && gpu_) {
+            gpu_->set_frame(&backing_.image, false, frame.regions);
+        } else if (!dirty.isEmpty()) {
+            update(dirty);
+        } else {
+            update();
+        }
+    }
+    void set_banner(std::string_view banner) {
+        banner_ = std::string(banner);
+        if (banner_.empty()) {
+            setWindowTitle(QString::fromUtf8(target_.title.data(), static_cast<qsizetype>(target_.title.size())));
+        } else {
+            setWindowTitle(QString::fromUtf8(target_.title.data(), static_cast<qsizetype>(target_.title.size())) +
+                           QStringLiteral(" - ") +
+                           QString::fromUtf8(banner_.data(), static_cast<qsizetype>(banner_.size())));
+        }
     }
     void anchor_to(QWidget* owner, QPoint offset) {
         if (anchor_) anchor_->removeEventFilter(this);
@@ -320,11 +374,14 @@ public:
         offset_ = offset;
         if (anchor_) {
             anchor_->installEventFilter(this);
-            move(anchor_->mapToGlobal(offset_));
+            // wayland positions transient popups via compositor rules, not global moves
+            if (!is_wayland_platform()) move(anchor_->mapToGlobal(offset_));
         }
     }
     bool eventFilter(QObject* object, QEvent* event) override {
-        if (object == anchor_ && event->type() == QEvent::Move) move(anchor_->mapToGlobal(offset_));
+        if (object == anchor_ && event->type() == QEvent::Move && !is_wayland_platform()) {
+            move(anchor_->mapToGlobal(offset_));
+        }
         return QWidget::eventFilter(object, event);
     }
     void set_target(const Surface& surface, std::function<void(Action)> send) {
@@ -424,6 +481,7 @@ public:
         }
     }
     void resizeEvent(QResizeEvent* event) override {
+        if (gpu_active_ && gpu_) gpu_->setGeometry(rect());
         if (damage_) damage_->clear();
         if (!send_ || !initial_size_ || !ordinary(target_.role) || event->size() == remote_size_) return;
         if (!resize_timer_) {
@@ -446,6 +504,7 @@ protected:
         if (close_) close_();
     }
     void paintEvent(QPaintEvent* event) override {
+        if (gpu_active_ && gpu_ && !gpu_->failed()) return;
         QPainter painter(this);
         painter.setCompositionMode(QPainter::CompositionMode_Source);
         const Qt::GlobalColor bg = testAttribute(Qt::WA_TranslucentBackground) ? Qt::transparent : Qt::black;
@@ -475,6 +534,9 @@ protected:
     }
 private:
     std::unique_ptr<DamageHighlights> damage_;
+    GpuCanvas* gpu_ = nullptr;
+    bool gpu_active_ = false;
+    std::string banner_;
     QPointer<QWidget> anchor_;
     QPoint offset_;
     Surface target_;
@@ -608,6 +670,9 @@ struct Presentation::State {
     Cursor pending_cursor, active_cursor;
     bool first_reported = false;
     bool show_damage = false;
+    bool use_gpu = false;
+    std::string renderer_name = "cpu";
+    std::unique_ptr<TrayController> tray;
     std::function<void(Action)> send;
     std::function<void(Lifetime, std::uint64_t)> close;
 };
@@ -623,11 +688,20 @@ Presentation::~Presentation() {
 std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protocol::Profile profile,
                                                   protocol::ReservationPool pool, PresentStatus& status,
                                                   bool show_damage) {
+    PresentationOptions options;
+    options.show_damage = show_damage;
+    options.enable_tray = false;
+    return open(session, profile, std::move(pool), status, options);
+}
+
+std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protocol::Profile profile,
+                                                  protocol::ReservationPool pool, PresentStatus& status,
+                                                  PresentationOptions options) {
     if (!gui_owner()) {
         status = PresentStatus::WrongThread;
         return {};
     }
-    if (QGuiApplication::platformName() != QStringLiteral("xcb")) {
+    if (!supported_platform()) {
         status = PresentStatus::Platform;
         return {};
     }
@@ -638,8 +712,43 @@ std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protoc
     }
     status = PresentStatus::Accepted;
     auto state = std::make_unique<State>(session, profile, std::move(pool));
-    state->show_damage = show_damage;
+    state->show_damage = options.show_damage;
+    if (options.renderer != RendererMode::Cpu) {
+        const bool require_hw = options.renderer == RendererMode::Auto;
+        const auto probe = probe_opengl_renderer(require_hw);
+        if ((options.renderer == RendererMode::Auto && probe.hardware) ||
+            (options.renderer == RendererMode::Gpu && probe.available)) {
+            state->use_gpu = true;
+            state->renderer_name = probe.renderer.empty() ? "opengl" : ("opengl:" + probe.renderer);
+        }
+    }
+    if (options.enable_tray) {
+        state->tray = std::make_unique<TrayController>(options.has_audio, options.has_mic);
+    }
     return std::unique_ptr<Presentation>(new Presentation(std::move(state)));
+}
+
+bool Presentation::using_gpu() const {
+    return state_ && state_->use_gpu;
+}
+
+std::string Presentation::renderer_name() const {
+    return state_ ? state_->renderer_name : "cpu";
+}
+
+void Presentation::set_tray_callbacks(TrayCallbacks callbacks) {
+    if (gui_owner() && state_ && state_->tray) state_->tray->set_callbacks(std::move(callbacks));
+}
+
+void Presentation::set_tray_status(TrayStatus status, std::string_view detail) {
+    if (gui_owner() && state_ && state_->tray) state_->tray->set_status(status, detail);
+}
+
+void Presentation::set_connection_banner(std::string_view banner) {
+    if (!gui_owner() || !state_) return;
+    for (auto& [_, entry] : state_->entries) {
+        if (ordinary(entry.surface.role) && entry.widget) entry.widget->set_banner(banner);
+    }
 }
 
 PresentStatus Presentation::announce(const Surface& surface) {
@@ -654,7 +763,7 @@ PresentStatus Presentation::announce(const Surface& surface) {
 
     State::Entry entry;
     entry.surface = surface;
-    entry.widget = std::make_unique<SurfaceWidget>(surface.role, state_->show_damage, [this, id = surface.id] {
+    entry.widget = std::make_unique<SurfaceWidget>(surface.role, state_->show_damage, state_->use_gpu, [this, id = surface.id] {
         const auto found = state_->entries.find(id);
         if (found != state_->entries.end() && found->second.active && found->second.generation && state_->close) {
             state_->close(id, found->second.surface.epoch);

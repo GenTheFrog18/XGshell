@@ -11,6 +11,7 @@ option(XGSHELL_BUILD_CLIENT "Build the Qt6 client binary and local IPC libraries
 option(XGSHELL_BUILD_SERVER "Build the remote server binary and X11 capture libraries" ON)
 option(XGSHELL_ENABLE_LZ4 "Enable LZ4 graphics when development files are available" ON)
 option(XGSHELL_ENABLE_ZSTD "Enable Zstd graphics when development files are available" ON)
+option(XGSHELL_ENABLE_JPEG "Enable libjpeg-turbo fast-motion video mode when development files are available" ON)
 option(XGSHELL_WERROR "Treat compiler warnings as errors" ON)
 option(XGSHELL_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(XGSHELL_ENABLE_CLANG_TIDY "Run clang-tidy during compilation when available" OFF)
@@ -34,7 +35,7 @@ if(XGSHELL_BUILD_SERVER)
     find_package(X11 REQUIRED COMPONENTS Xcomposite Xdamage Xfixes Xrender Xext Xtst)
 endif()
 if(XGSHELL_BUILD_CLIENT)
-    find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+    find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets)
 endif()
 
 add_library(xgshell_warnings INTERFACE)
@@ -72,6 +73,7 @@ if(XGSHELL_CPPCHECK_EXE)
 endif()
 
 add_library(xgshell_protocol
+    src/protocol/jpeg_codec.cpp
     src/protocol/lz4_blocks.cpp
     src/protocol/session_codec.cpp
     src/protocol/transfer.cpp
@@ -103,6 +105,31 @@ if(XGSHELL_ENABLE_ZSTD)
     else()
         message(STATUS "Zstd development files unavailable. Building without Zstd.")
     endif()
+endif()
+
+if(XGSHELL_ENABLE_JPEG)
+    find_path(JPEG_INCLUDE_DIR NAMES jpeglib.h)
+    find_library(JPEG_LIBRARY NAMES jpeg)
+    if(JPEG_INCLUDE_DIR AND JPEG_LIBRARY)
+        target_include_directories(xgshell_protocol PRIVATE "${JPEG_INCLUDE_DIR}")
+        target_link_libraries(xgshell_protocol PRIVATE "${JPEG_LIBRARY}")
+        target_compile_definitions(xgshell_protocol PRIVATE XGSHELL_HAVE_JPEG)
+    else()
+        message(STATUS "JPEG development files unavailable. Building without fast-motion video codec.")
+    endif()
+endif()
+
+add_library(xgshell_audio
+    src/audio/audio_codec.cpp
+    src/audio/audio_device.cpp
+)
+target_include_directories(xgshell_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
+target_compile_features(xgshell_audio PUBLIC cxx_std_23)
+target_link_libraries(xgshell_audio PUBLIC xgshell_protocol PRIVATE xgshell_process Threads::Threads ${CMAKE_DL_LIBS} xgshell_warnings)
+if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+    target_include_directories(xgshell_audio PRIVATE "${ZSTD_INCLUDE_DIR}")
+    target_link_libraries(xgshell_audio PRIVATE "${ZSTD_LIBRARY}")
+    target_compile_definitions(xgshell_audio PRIVATE XGSHELL_HAVE_ZSTD)
 endif()
 
 add_library(xgshell_process
@@ -143,10 +170,11 @@ if(XGSHELL_BUILD_SERVER)
         src/s01/controlled_stdio.cpp
         src/s01/capture_bridge.cpp
         src/s01/display_input.cpp
+        src/s01/session_resume.cpp
     )
     target_include_directories(xgshell_remote_session PRIVATE src)
     target_link_libraries(xgshell_remote_session PRIVATE
-        X11::Xtst xgshell_capture xgshell_ssh xgshell_process Threads::Threads xgshell_warnings)
+        X11::Xtst xgshell_capture xgshell_audio xgshell_ssh xgshell_process Threads::Threads xgshell_warnings)
 
     add_executable(xgshell-server src/server_main.cpp)
     target_link_libraries(xgshell-server PRIVATE xgshell_s02 xgshell_ssh xgshell_remote_session xgshell_warnings)
@@ -154,8 +182,14 @@ if(XGSHELL_BUILD_SERVER)
 endif()
 
 if(XGSHELL_BUILD_CLIENT)
-    add_library(xgshell_presentation src/s04/presentation.cpp)
-    target_link_libraries(xgshell_presentation PUBLIC xgshell_protocol PRIVATE Qt6::Widgets xgshell_warnings)
+    add_library(xgshell_presentation
+        src/s04/gpu_canvas.cpp
+        src/s04/presentation.cpp
+        src/s04/tray_controller.cpp
+    )
+    target_include_directories(xgshell_presentation PRIVATE src)
+    target_link_libraries(xgshell_presentation PUBLIC xgshell_protocol
+        PRIVATE Qt6::Widgets Qt6::OpenGL Qt6::OpenGLWidgets xgshell_warnings)
 
     add_library(xgshell_local
         src/s01/session_stats.cpp
@@ -165,7 +199,7 @@ if(XGSHELL_BUILD_CLIENT)
     )
     target_include_directories(xgshell_local PRIVATE src)
     target_link_libraries(xgshell_local PUBLIC xgshell_ssh
-        PRIVATE xgshell_presentation Qt6::Widgets Threads::Threads xgshell_warnings)
+        PRIVATE xgshell_presentation xgshell_audio Qt6::Widgets Threads::Threads xgshell_warnings)
 
     add_executable(xgshell src/client_main.cpp)
     target_include_directories(xgshell PRIVATE src)
@@ -184,6 +218,14 @@ if(BUILD_TESTING)
     add_executable(xgshell-lz4-blocks-test tests/lz4_blocks_test.cpp)
     target_link_libraries(xgshell-lz4-blocks-test PRIVATE xgshell_protocol xgshell_warnings)
     add_test(NAME protocol_lz4_blocks COMMAND xgshell-lz4-blocks-test)
+
+    add_executable(xgshell-audio-test tests/audio_test.cpp)
+    target_link_libraries(xgshell-audio-test PRIVATE xgshell_audio xgshell_protocol xgshell_warnings)
+    add_test(NAME audio_codec_and_jitter COMMAND xgshell-audio-test)
+
+    add_executable(xgshell-video-codec-test tests/video_codec_test.cpp)
+    target_link_libraries(xgshell-video-codec-test PRIVATE xgshell_protocol xgshell_warnings)
+    add_test(NAME video_jpeg_hybrid_codec COMMAND xgshell-video-codec-test)
 
     add_executable(xgshell-wire-test tests/wire_test.cpp)
     target_link_libraries(xgshell-wire-test PRIVATE xgshell_protocol xgshell_warnings)
@@ -236,6 +278,12 @@ if(BUILD_TESTING)
         add_test(NAME session_child_processes COMMAND xgshell-child-process-test)
         set_tests_properties(session_child_processes PROPERTIES
             TIMEOUT 20 FAIL_REGULAR_EXPRESSION "stdout marker|stderr marker")
+
+        add_executable(xgshell-resume-test tests/resume_test.cpp)
+        target_include_directories(xgshell-resume-test PRIVATE src)
+        target_link_libraries(xgshell-resume-test PRIVATE xgshell_remote_session xgshell_protocol xgshell_warnings)
+        add_test(NAME session_resume_handover COMMAND xgshell-resume-test)
+        set_tests_properties(session_resume_handover PROPERTIES TIMEOUT 15)
     endif()
 
     if(XGSHELL_BUILD_CLIENT)
@@ -307,7 +355,7 @@ if(XGSHELL_BUILD_BENCHMARKS)
     add_executable(xgshell-bench-micro benchmarks/micro_bench.cpp)
     target_include_directories(xgshell-bench-micro PRIVATE src)
     target_link_libraries(xgshell-bench-micro PRIVATE
-        xgshell_bench_common xgshell_capture xgshell_s02 xgshell_protocol X11::X11 xgshell_warnings)
+        xgshell_bench_common xgshell_capture xgshell_audio xgshell_s02 xgshell_protocol X11::X11 xgshell_warnings)
 
     add_executable(xgshell-bench-security benchmarks/security_bench.cpp)
     target_include_directories(xgshell-bench-security PRIVATE src)

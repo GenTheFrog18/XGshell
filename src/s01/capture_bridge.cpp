@@ -382,6 +382,26 @@ private:
         }
         const auto request = opcode == Opcode::ResyncRequired ? 0 : fields.u64();
         const auto id = fields.u64(), epoch = fields.u64();
+        // id == 0 requests a full session window and frame resync after reconnect.
+        if (opcode == Opcode::ResyncRequired && id == 0) {
+            total_in_flight_ = 0;
+            cursor_pending_ = false;
+            cursor_dirty_ = true;
+            for (auto& [_, src] : sources_) {
+                src.in_flight = 0;
+                src.full_in_flight = false;
+                src.large_in_flight = false;
+                src.full = true;
+                src.presented = false;
+                src.recovery.trigger(std::chrono::steady_clock::now());
+                if (!publish(Opcode::WindowCreate, window_created(src.window))) return false;
+                if (src.window.active && !publish(Opcode::WindowGeometry, window_geometry(src.window))) return false;
+                src.context = event_;
+            }
+            CapturedWindow total;
+            total.managed = managed_;
+            return publish(Opcode::ManagedCount, window_count(total));
+        }
         const auto found = sources_.find(id);
         auto* source = found == sources_.end() ? nullptr : &found->second;
         const bool valid = source && source->window.epoch == epoch && source->window.active;
@@ -594,13 +614,15 @@ int run_capture_source() {
 CaptureBridge::~CaptureBridge() { stop(); }
 
 bool CaptureBridge::start(const SessionResources& resources, const protocol::Profile& profile,
-                          bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined, int quota_fd) {
+                          bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined,
+                          int quota_fd, bool allow_jpeg) {
     profile_ = valid_profile(profile) ? profile : reference_profile;
     allow_lz4_ = allow_lz4;
     allow_zstd_ = allow_zstd;
     allow_zstd_delta_ = allow_zstd_delta;
     allow_pipelined_ = allow_pipelined;
-    compression_limit_ = (allow_lz4_ || allow_zstd_ || allow_zstd_delta_) ? profile_.encoded : 0;
+    allow_jpeg_ = allow_jpeg && protocol::jpeg_available();
+    compression_limit_ = (allow_lz4_ || allow_zstd_ || allow_zstd_delta_ || allow_jpeg_) ? profile_.encoded : 0;
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return false;
     const int sock_buf = 1024 * 1024;
@@ -629,6 +651,20 @@ bool CaptureBridge::start(const SessionResources& resources, const protocol::Pro
     return started;
 }
 
+void CaptureBridge::set_quality(const protocol::ParsedQualityConfig& cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    quality_cfg_ = cfg;
+}
+
+bool CaptureBridge::trigger_full_resync() {
+    std::string body;
+    append(body, std::uint64_t{0});
+    append(body, std::uint64_t{0});
+    append(body, std::uint64_t{0});
+    append(body, std::uint16_t{5});
+    return command(Opcode::ResyncRequired, body);
+}
+
 bool CaptureBridge::command(Opcode opcode, std::string_view bytes) {
     std::string packet;
     append(packet, static_cast<std::uint16_t>(opcode));
@@ -644,6 +680,22 @@ bool CaptureBridge::command(Opcode opcode, std::string_view bytes) {
 
 bool CaptureBridge::step() {
     if (pipe_ < 0) return false;
+    {
+        // Trigger exact lossless settle once fast-motion video pauses.
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& [wid, st] : motion_) {
+            if (st.needs_settle && now >= st.settle_due) {
+                st.needs_settle = false;
+                st.streak = 0;
+                std::string body;
+                append(body, wid);
+                append(body, st.epoch);
+                append(body, st.generation);
+                append(body, std::uint16_t{5});
+                (void)command(Opcode::ResyncRequired, body);
+            }
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         while (!commands_.empty()) {
@@ -695,7 +747,7 @@ bool CaptureBridge::step() {
             } else if (incoming_->event == Opcode::WindowDestroy && incoming_->payload.size() >= 16) {
                 Reader destroy(incoming_->payload);
                 destroy.u64();
-                last_large_frame_.erase(destroy.u64());
+                motion_.erase(destroy.u64());
             }
         } else {
             if (bytes.size() > incoming_->pixels.size() - received_) return false;
@@ -704,24 +756,68 @@ bool CaptureBridge::step() {
             if (received_ != incoming_->pixels.size()) continue;
             // Compress before publishing and keep raw pixels intact if the pool refuses extra memory.
             if (compression_limit_) {
+                ParsedQualityConfig qcfg{};
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    qcfg = quality_cfg_;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                const std::size_t motion_min_bytes = (qcfg.mode == 2) ? 32768U : large_frame_bytes;
                 bool fast_motion = false;
-                if (!incoming_->cursor && incoming_->pixels.size() >= large_frame_bytes) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (const auto prev = last_large_frame_.find(incoming_->id); prev != last_large_frame_.end()) {
-                        fast_motion = (now - prev->second) <= 200ms;
-                        prev->second = now;
-                    } else if (last_large_frame_.size() < 64) {
-                        last_large_frame_.emplace(incoming_->id, now);
+                bool use_jpeg = false;
+                if (!incoming_->cursor && incoming_->pixels.size() >= motion_min_bytes) {
+                    auto& st = motion_[incoming_->id];
+                    if (st.last_large != std::chrono::steady_clock::time_point{} && (now - st.last_large) <= 180ms) {
+                        st.streak = std::min(st.streak + 1U, 100U);
+                        fast_motion = true;
+                    } else {
+                        st.streak = 1U;
+                    }
+                    st.last_large = now;
+                    st.epoch = incoming_->epoch;
+                    st.generation = incoming_->generation;
+                    if (motion_.size() > 64) motion_.erase(motion_.begin());
+                    if (allow_jpeg_ && qcfg.mode != 1 && incoming_->format == 1 && incoming_->refresh == 0) {
+                        use_jpeg = (qcfg.mode == 2 && st.streak >= 1U) || (qcfg.mode == 0 && st.streak >= 3U);
                     }
                 }
-                const unsigned ch = incoming_->cursor ? 4U : static_cast<unsigned>(incoming_->format) + 2U;
-                if (auto encoded = compressor_.compress_auto(
-                        incoming_->pixels, compression_limit_, pool_, allow_lz4_, allow_zstd_,
-                        allow_zstd_delta_, ch, fast_motion)) {
-                    incoming_->pixels = std::move(encoded->bytes);
-                    incoming_->charge = std::move(encoded->charge);
-                    incoming_->codec = encoded->codec;
-                    incoming_->compressed_size = static_cast<std::uint32_t>(incoming_->pixels.size());
+                bool encoded_ok = false;
+                if (use_jpeg) {
+                    std::vector<protocol::JpegRect> rects;
+                    rects.reserve(incoming_->regions.size());
+                    for (const auto& r : incoming_->regions) {
+                        rects.push_back({r.width, r.height, r.width * 3U});
+                    }
+                    if (auto encoded = protocol::jpeg_compress_rgb24(
+                            incoming_->pixels, incoming_->width, incoming_->height, rects,
+                            qcfg.jpeg_quality, compression_limit_, pool_)) {
+                        incoming_->pixels = std::move(encoded->bytes);
+                        incoming_->charge = std::move(encoded->charge);
+                        incoming_->codec = encoded->codec;
+                        incoming_->compressed_size = static_cast<std::uint32_t>(incoming_->pixels.size());
+                        auto& st = motion_[incoming_->id];
+                        st.needs_settle = true;
+                        st.settle_due = now + std::chrono::milliseconds(qcfg.settle_ms);
+                        st.epoch = incoming_->epoch;
+                        st.generation = incoming_->generation;
+                        encoded_ok = true;
+                    }
+                }
+                if (!encoded_ok) {
+                    const unsigned ch = incoming_->cursor ? 4U : static_cast<unsigned>(incoming_->format) + 2U;
+                    if (auto encoded = compressor_.compress_auto(
+                            incoming_->pixels, compression_limit_, pool_, allow_lz4_, allow_zstd_,
+                            allow_zstd_delta_, ch, fast_motion)) {
+                        incoming_->pixels = std::move(encoded->bytes);
+                        incoming_->charge = std::move(encoded->charge);
+                        incoming_->codec = encoded->codec;
+                        incoming_->compressed_size = static_cast<std::uint32_t>(incoming_->pixels.size());
+                    }
+                    if (!incoming_->cursor && incoming_->regions.empty()) {
+                        if (auto it = motion_.find(incoming_->id); it != motion_.end()) {
+                            it->second.needs_settle = false;
+                        }
+                    }
                 }
             }
         }

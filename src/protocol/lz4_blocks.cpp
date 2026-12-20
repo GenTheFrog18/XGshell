@@ -209,6 +209,78 @@ void apply_pixel_delta(const char* src, char* dst, std::size_t len, unsigned ch)
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+void undo_pixel_delta_rgb24_avx2(unsigned char* p, std::size_t len) noexcept {
+    alignas(16) unsigned char seed[16] = {
+        p[0], p[1], p[2], p[0], p[1], p[2], p[0], p[1], p[2], p[0], p[1], p[2], 0, 0, 0, 0};
+    __m128i carry;
+    std::memcpy(&carry, seed, 16);
+    const __m128i carry_mask = _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
+    std::size_t i = 3;
+    for (; i + 28 <= len; i += 24) {
+        __m128i lo_in, hi_in;
+        std::memcpy(&lo_in, p + i, 16);
+        std::memcpy(&hi_in, p + i + 12, 16);
+        __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_in), hi_in, 1);
+        v = _mm256_add_epi8(v, _mm256_slli_si256(v, 3));
+        v = _mm256_add_epi8(v, _mm256_slli_si256(v, 6));
+        const __m128i lo = _mm_add_epi8(_mm256_castsi256_si128(v), carry);
+        const __m128i mid_carry = _mm_shuffle_epi8(lo, carry_mask);
+        const __m128i hi = _mm_add_epi8(_mm256_extracti128_si256(v, 1), mid_carry);
+        carry = _mm_shuffle_epi8(hi, carry_mask);
+        const auto lo0 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(lo));
+        const auto lo1 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(lo, 8)));
+        const auto hi0 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(hi));
+        const auto hi1 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(hi, 8)));
+        std::memcpy(p + i, &lo0, 8);
+        std::memcpy(p + i + 8, &lo1, 4);
+        std::memcpy(p + i + 12, &hi0, 8);
+        std::memcpy(p + i + 20, &hi1, 4);
+    }
+    unsigned char r = p[i - 3], g = p[i - 2], b = p[i - 1];
+    for (; i + 3 <= len; i += 3) {
+        r = static_cast<unsigned char>(r + p[i]);
+        g = static_cast<unsigned char>(g + p[i + 1]);
+        b = static_cast<unsigned char>(b + p[i + 2]);
+        p[i] = r;
+        p[i + 1] = g;
+        p[i + 2] = b;
+    }
+    for (; i < len; ++i) p[i] = static_cast<unsigned char>(p[i] + p[i - 3]);
+}
+
+__attribute__((target("avx2")))
+void undo_pixel_delta_rgba32_avx2(unsigned char* p, std::size_t len) noexcept {
+    std::uint32_t first = 0;
+    std::memcpy(&first, p, 4);
+    __m128i carry = _mm_set1_epi32(static_cast<int>(first));
+    std::size_t i = 4;
+    for (; i + 32 <= len; i += 32) {
+        __m256i v;
+        std::memcpy(&v, p + i, 32);
+        v = _mm256_add_epi8(v, _mm256_slli_si256(v, 4));
+        v = _mm256_add_epi8(v, _mm256_slli_si256(v, 8));
+        const __m128i lo = _mm_add_epi8(_mm256_castsi256_si128(v), carry);
+        const __m128i mid_carry = _mm_shuffle_epi32(lo, _MM_SHUFFLE(3, 3, 3, 3));
+        const __m128i hi = _mm_add_epi8(_mm256_extracti128_si256(v, 1), mid_carry);
+        carry = _mm_shuffle_epi32(hi, _MM_SHUFFLE(3, 3, 3, 3));
+        std::memcpy(p + i, &lo, 16);
+        std::memcpy(p + i + 16, &hi, 16);
+    }
+    unsigned char r = p[i - 4], g = p[i - 3], b = p[i - 2], a = p[i - 1];
+    for (; i + 4 <= len; i += 4) {
+        r = static_cast<unsigned char>(r + p[i]);
+        g = static_cast<unsigned char>(g + p[i + 1]);
+        b = static_cast<unsigned char>(b + p[i + 2]);
+        a = static_cast<unsigned char>(a + p[i + 3]);
+        p[i] = r;
+        p[i + 1] = g;
+        p[i + 2] = b;
+        p[i + 3] = a;
+    }
+    for (; i < len; ++i) p[i] = static_cast<unsigned char>(p[i] + p[i - 4]);
+}
+
 __attribute__((target("ssse3")))
 void undo_pixel_delta_rgb24_ssse3(unsigned char* p, std::size_t len) noexcept {
     alignas(16) unsigned char seed[16] = {
@@ -247,6 +319,11 @@ void undo_pixel_delta(char* buf, std::size_t len, unsigned ch) noexcept {
     auto* p = reinterpret_cast<unsigned char*>(buf);
     if (ch == 3) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        if (has_avx2) {
+            undo_pixel_delta_rgb24_avx2(p, len);
+            return;
+        }
         static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
         if (has_ssse3) {
             undo_pixel_delta_rgb24_ssse3(p, len);
@@ -265,6 +342,13 @@ void undo_pixel_delta(char* buf, std::size_t len, unsigned ch) noexcept {
         }
         for (; i < len; ++i) p[i] = static_cast<unsigned char>(p[i] + p[i - 3]);
     } else {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        if (has_avx2) {
+            undo_pixel_delta_rgba32_avx2(p, len);
+            return;
+        }
+#endif
         std::size_t i = 4;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         __m128i carry = _mm_setzero_si128();

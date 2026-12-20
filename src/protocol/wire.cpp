@@ -62,6 +62,12 @@ constexpr Shape shapes[] = {
     {Opcode::Abort, Direction::Server, 14, 14},
     {Opcode::CreditReturn, Direction::Client, 12, 12},
     {Opcode::Settled, Direction::Client, 15, 15},
+    {Opcode::AudioConfig, Direction::Both, 13, 13},
+    {Opcode::AudioFrame, Direction::Both, 14, 8206},
+    {Opcode::ResumeToken, Direction::Server, 52, 52},
+    {Opcode::ResumeRequest, Direction::Client, 48, 48},
+    {Opcode::ResumeAck, Direction::Server, 4, 4},
+    {Opcode::QualityConfig, Direction::Client, 4, 4},
 };
 
 WireError check_header(Header header, Role sender, const Profile& profile) {
@@ -250,7 +256,8 @@ bool valid_offer(Reader& reader, const Profile& profile, std::uint64_t enabled,
     const bool codec_ok = codec == 0 ||
         (codec == 1 && (enabled & lz4_capability)) ||
         (codec == 2 && (enabled & zstd_capability)) ||
-        (codec == 3 && (enabled & zstd_delta_capability));
+        (codec == 3 && (enabled & zstd_delta_capability)) ||
+        (codec == 4 && (enabled & video_jpeg_capability) && kind != 3);
     if (!in_range(kind, 1, 3) || !codec_ok ||
         reserved != 0 || !in_range(encoded, 1, profile.encoded) ||
         !in_range(decoded, 1, profile.decoded) || (codec == 0 && encoded != decoded)) return false;
@@ -310,7 +317,8 @@ bool valid_offer(Reader& reader, const Profile& profile, std::uint64_t enabled,
     if (kind == 1) {
         const auto stride = reader.u32();
         const auto format = reader.u8();
-        if (!in_range(format, 1, 2) || stride != width * (format + 2U) ||
+        if (!in_range(format, 1, 2) || (codec == 4 && format != 1) ||
+            stride != width * (format + 2U) ||
             static_cast<std::uint64_t>(stride) * height != decoded) return false;
         if (out) {
             out->stride = stride;
@@ -320,7 +328,7 @@ bool valid_offer(Reader& reader, const Profile& profile, std::uint64_t enabled,
     }
     const auto format = reader.u8();
     const auto count = reader.u16();
-    if (!in_range(format, 1, 2) || !in_range(count, 1, profile.regions)) return false;
+    if (!in_range(format, 1, 2) || (codec == 4 && format != 1) || !in_range(count, 1, profile.regions)) return false;
     if (out) {
         out->format = format;
         out->regions.reserve(count);
@@ -479,6 +487,58 @@ bool valid_control(Opcode opcode, Reader& reader, const Profile& profile, std::u
         const auto reason = reader.u16();
         return in_range(outcome, 1, 3) && (outcome == 1 ? reason == 0 : in_range(reason, 1, 7));
     }
+    case Opcode::AudioConfig: {
+        const auto stream = reader.u8();
+        const auto mode = reader.u8();
+        const auto rate = reader.u32();
+        const auto ch = reader.u8();
+        const auto samples = reader.u16();
+        const auto bitrate = reader.u32();
+        const bool cap_ok = (stream == 1 && (enabled & audio_playback_capability)) ||
+                            (stream == 2 && (enabled & audio_mic_capability));
+        return cap_ok && mode <= 2 && rate == 48000 && in_range(ch, 1, 2) &&
+               (samples == 240 || samples == 480 || samples == 960) &&
+               (mode != 1 || in_range(bitrate, 16000, 510000));
+    }
+    case Opcode::AudioFrame: {
+        const auto stream = reader.u8();
+        const auto codec = reader.u8();
+        reader.u32(); // sequence
+        reader.u32(); // timestamp
+        const auto samples = reader.u16();
+        const auto body = reader.counted();
+        const bool cap_ok = (stream == 1 && (enabled & audio_playback_capability)) ||
+                            (stream == 2 && (enabled & audio_mic_capability));
+        return cap_ok && in_range(codec, 1, 4) && in_range(samples, 1, 960) &&
+               body.size() <= 8192 && (codec == 4 ? body.empty() : !body.empty());
+    }
+    case Opcode::ResumeToken: {
+        if (!(enabled & session_resume_capability)) return false;
+        const auto id = reader.take(16);
+        const auto secret = reader.take(32);
+        const auto keep_alive = reader.u32();
+        return id.size() == 16 && secret.size() == 32 && in_range(keep_alive, 1, 3600);
+    }
+    case Opcode::ResumeRequest: {
+        if (!(enabled & session_resume_capability)) return false;
+        const auto id = reader.take(16);
+        const auto secret = reader.take(32);
+        return id.size() == 16 && secret.size() == 32;
+    }
+    case Opcode::ResumeAck: {
+        if (!(enabled & session_resume_capability)) return false;
+        const auto ok = reader.u8();
+        const auto reserved = reader.u8();
+        reader.u16(); // status code
+        return ok <= 1 && reserved == 0;
+    }
+    case Opcode::QualityConfig: {
+        if (!(enabled & video_jpeg_capability)) return false;
+        const auto mode = reader.u8();
+        const auto quality = reader.u8();
+        const auto settle_ms = reader.u16();
+        return mode <= 2 && in_range(quality, 40, 95) && in_range(settle_ms, 50, 2000);
+    }
     default:
         return false;
     }
@@ -611,6 +671,131 @@ std::string payload_for(const LaunchRequest& message) {
     append(out, message.height);
     put_counted(out, message.executable);
     for (const auto& arg : message.arguments) put_counted(out, arg);
+    return out;
+}
+
+std::string payload_for(const ParsedAudioConfig& message) {
+    std::string out;
+    out.reserve(13);
+    append(out, message.stream);
+    append(out, message.mode);
+    append(out, message.sample_rate);
+    append(out, message.channels);
+    append(out, message.frame_samples);
+    append(out, message.bitrate);
+    return out;
+}
+
+std::string payload_for(const ParsedAudioFrame& message) {
+    if (message.payload.size() > 8192) return {};
+    std::string out;
+    out.reserve(14 + message.payload.size());
+    append(out, message.stream);
+    append(out, message.codec);
+    append(out, message.sequence);
+    append(out, message.timestamp);
+    append(out, message.samples);
+    put_counted(out, message.payload);
+    return out;
+}
+
+std::string payload_for(const ParsedResumeToken& message) {
+    std::string out;
+    out.reserve(52);
+    out.append(reinterpret_cast<const char*>(message.id.data()), message.id.size());
+    out.append(reinterpret_cast<const char*>(message.secret.data()), message.secret.size());
+    append(out, message.keep_alive_seconds);
+    return out;
+}
+
+std::string payload_for(const ParsedResumeRequest& message) {
+    std::string out;
+    out.reserve(48);
+    out.append(reinterpret_cast<const char*>(message.id.data()), message.id.size());
+    out.append(reinterpret_cast<const char*>(message.secret.data()), message.secret.size());
+    return out;
+}
+
+std::string payload_for(const ParsedQualityConfig& message) {
+    std::string out;
+    out.reserve(4);
+    append(out, message.mode);
+    append(out, message.jpeg_quality);
+    append(out, message.settle_ms);
+    return out;
+}
+
+std::expected<ParsedAudioConfig, WireError> parse_audio_config(std::string_view payload) {
+    Reader reader(payload);
+    ParsedAudioConfig out;
+    out.stream = reader.u8();
+    out.mode = reader.u8();
+    out.sample_rate = reader.u32();
+    out.channels = reader.u8();
+    out.frame_samples = reader.u16();
+    out.bitrate = reader.u32();
+    const bool ok = reader.done() && in_range(out.stream, 1, 2) && out.mode <= 2 &&
+        out.sample_rate == 48000 && in_range(out.channels, 1, 2) &&
+        (out.frame_samples == 240 || out.frame_samples == 480 || out.frame_samples == 960) &&
+        (out.mode != 1 || in_range(out.bitrate, 16000, 510000));
+    if (!ok) return std::unexpected(WireError::InvalidPayload);
+    return out;
+}
+
+std::expected<ParsedAudioFrame, WireError> parse_audio_frame(std::string_view payload) {
+    Reader reader(payload);
+    ParsedAudioFrame out;
+    out.stream = reader.u8();
+    out.codec = reader.u8();
+    out.sequence = reader.u32();
+    out.timestamp = reader.u32();
+    out.samples = reader.u16();
+    out.payload = reader.counted();
+    const bool ok = reader.done() && in_range(out.stream, 1, 2) && in_range(out.codec, 1, 4) &&
+        in_range(out.samples, 1, 960) && out.payload.size() <= 8192 &&
+        (out.codec == 4 ? out.payload.empty() : !out.payload.empty());
+    if (!ok) return std::unexpected(WireError::InvalidPayload);
+    return out;
+}
+
+std::expected<ParsedResumeToken, WireError> parse_resume_token(std::string_view payload) {
+    Reader reader(payload);
+    const auto id = reader.take(16);
+    const auto secret = reader.take(32);
+    const auto keep_alive = reader.u32();
+    if (!reader.done() || id.size() != 16 || secret.size() != 32 || !in_range(keep_alive, 1, 3600)) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
+    ParsedResumeToken out;
+    std::copy_n(id.data(), 16, reinterpret_cast<char*>(out.id.data()));
+    std::copy_n(secret.data(), 32, reinterpret_cast<char*>(out.secret.data()));
+    out.keep_alive_seconds = keep_alive;
+    return out;
+}
+
+std::expected<ParsedResumeRequest, WireError> parse_resume_request(std::string_view payload) {
+    Reader reader(payload);
+    const auto id = reader.take(16);
+    const auto secret = reader.take(32);
+    if (!reader.done() || id.size() != 16 || secret.size() != 32) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
+    ParsedResumeRequest out;
+    std::copy_n(id.data(), 16, reinterpret_cast<char*>(out.id.data()));
+    std::copy_n(secret.data(), 32, reinterpret_cast<char*>(out.secret.data()));
+    return out;
+}
+
+std::expected<ParsedQualityConfig, WireError> parse_quality_config(std::string_view payload) {
+    Reader reader(payload);
+    ParsedQualityConfig out;
+    out.mode = reader.u8();
+    out.jpeg_quality = reader.u8();
+    out.settle_ms = reader.u16();
+    if (!reader.done() || out.mode > 2 || !in_range(out.jpeg_quality, 40, 95) ||
+        !in_range(out.settle_ms, 50, 2000)) {
+        return std::unexpected(WireError::InvalidPayload);
+    }
     return out;
 }
 

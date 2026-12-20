@@ -345,14 +345,25 @@ bool send_launch(int fd, const LaunchOptions& options, Deadline until) {
     if (payload.empty() || !valid_ssh_destination(options.destination) ||
         options.timing.first_content < std::chrono::seconds(1) ||
         options.timing.first_content > std::chrono::hours(24) ||
-        payload.size() + options.destination.size() + 24 > launch_limit) return false;
+        static_cast<std::uint8_t>(options.audio) > 2 ||
+        static_cast<std::uint8_t>(options.quality) > 2 ||
+        options.renderer > 2 || options.reconnect_timeout > 3600 ||
+        payload.size() + options.destination.size() + 30 > launch_limit) return false;
     std::string bytes("XGL1");
-    append(bytes, static_cast<std::uint32_t>(payload.size() + options.destination.size() + 24));
+    append(bytes, static_cast<std::uint32_t>(payload.size() + options.destination.size() + 30));
     bytes.append(id_body(options.id));
     // Local launch flags never enter the remote LaunchRequest.
-    append(bytes, static_cast<std::uint8_t>((options.detach ? 1 : 0) | (options.show_damage ? 2 : 0)));
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        (options.detach ? 1 : 0) | (options.show_damage ? 2 : 0) |
+        (options.mic ? 4 : 0) | (options.no_tray ? 8 : 0));
+    append(bytes, flags);
     append(bytes, static_cast<std::uint8_t>(options.timing.wait_forever));
     append(bytes, static_cast<std::uint32_t>(options.timing.first_content.count()));
+    append(bytes, static_cast<std::uint8_t>(options.audio));
+    append(bytes, static_cast<std::uint8_t>(options.quality));
+    append(bytes, options.renderer);
+    append(bytes, std::uint8_t{0});
+    append(bytes, options.reconnect_timeout);
     append(bytes, static_cast<std::uint16_t>(options.destination.size()));
     bytes.append(options.destination);
     bytes.append(payload);
@@ -365,7 +376,7 @@ bool receive_launch(int fd, LaunchOptions& options, Deadline until) {
     Reader header_reader({envelope.data(), envelope.size()});
     if (header_reader.take(4) != "XGL1") return false;
     const auto size = header_reader.u32();
-    if (size < 25 || size > launch_limit) return false;
+    if (size < 31 || size > launch_limit) return false;
     std::string payload(size, '\0');
     if (!transfer_exact(fd, payload.data(), {}, size, until)) return false;
     Reader reader(payload);
@@ -374,13 +385,22 @@ bool receive_launch(int fd, LaunchOptions& options, Deadline until) {
     std::memcpy(options.id.data(), id.data(), options.id.size());
     const auto flags = reader.u8(), wait = reader.u8();
     const auto first = reader.u32();
+    const auto audio = reader.u8(), quality = reader.u8(), renderer = reader.u8(), reserved = reader.u8();
+    const auto reconnect_timeout = reader.u16();
     const auto destination = reader.counted();
-    if (flags > 3 || wait > 1 || first < 1000 || first > 86400000 || destination.empty() ||
-        !valid_ssh_destination(destination) || 24 + destination.size() > size) return false;
-    if (protocol::parse_launch(std::string_view(payload).substr(24 + destination.size()), protocol::reference_profile,
+    if (flags > 15 || wait > 1 || first < 1000 || first > 86400000 ||
+        audio > 2 || quality > 2 || renderer > 2 || reserved != 0 || reconnect_timeout > 3600 ||
+        destination.empty() || !valid_ssh_destination(destination) || 30 + destination.size() > size) return false;
+    if (protocol::parse_launch(std::string_view(payload).substr(30 + destination.size()), protocol::reference_profile,
                                options.request) != protocol::WireError::None) return false;
-    options.detach = flags & 1;
-    options.show_damage = flags & 2;
+    options.detach = (flags & 1) != 0;
+    options.show_damage = (flags & 2) != 0;
+    options.mic = (flags & 4) != 0;
+    options.no_tray = (flags & 8) != 0;
+    options.audio = static_cast<AudioMode>(audio);
+    options.quality = static_cast<QualityMode>(quality);
+    options.renderer = renderer;
+    options.reconnect_timeout = reconnect_timeout;
     options.timing.wait_forever = wait != 0;
     options.timing.first_content = std::chrono::milliseconds(first);
     options.destination = destination;

@@ -11,7 +11,7 @@
 namespace xgshell::protocol {
 
 enum class Role { Client, Server };
-enum class MediaCodec : std::uint8_t { Raw = 0, Lz4 = 1, Zstd = 2, ZstdDelta = 3 };
+enum class MediaCodec : std::uint8_t { Raw = 0, Lz4 = 1, Zstd = 2, ZstdDelta = 3, Jpeg = 4 };
 
 enum class Opcode : std::uint16_t {
     Hello = 0x0001, Select = 0x0002, HelloAck = 0x0003, Launch = 0x0004,
@@ -24,6 +24,9 @@ enum class Opcode : std::uint16_t {
     Diagnostic = 0x0030, AppOutput = 0x0031,
     Offer = 0x0040, Admit = 0x0041, Reject = 0x0042, Chunk = 0x0043, End = 0x0044,
     Cancel = 0x0045, Abort = 0x0046, CreditReturn = 0x0047, Settled = 0x0048,
+    AudioConfig = 0x0050, AudioFrame = 0x0051,
+    ResumeToken = 0x0052, ResumeRequest = 0x0053, ResumeAck = 0x0054,
+    QualityConfig = 0x0055,
 };
 
 enum class WireError {
@@ -42,9 +45,15 @@ constexpr std::uint64_t pipelined_regions_capability = 0x100;
 constexpr std::uint64_t zstd_capability = 0x200;
 constexpr std::uint64_t fast_small_push_capability = 0x400;
 constexpr std::uint64_t zstd_delta_capability = 0x800;
+constexpr std::uint64_t audio_playback_capability = 0x1000;
+constexpr std::uint64_t audio_mic_capability = 0x2000;
+constexpr std::uint64_t video_jpeg_capability = 0x4000;
+constexpr std::uint64_t session_resume_capability = 0x8000;
 constexpr std::uint64_t optional_capabilities =
     lz4_capability | pipelined_regions_capability | zstd_capability |
-    fast_small_push_capability | zstd_delta_capability;
+    fast_small_push_capability | zstd_delta_capability |
+    audio_playback_capability | audio_mic_capability |
+    video_jpeg_capability | session_resume_capability;
 constexpr std::uint32_t fast_small_push_max_encoded = 65536;
 constexpr std::uint32_t fast_small_push_max_decoded = 524288;
 constexpr std::uint32_t header_size = 16;
@@ -210,15 +219,61 @@ struct ParsedInput {
     std::int64_t dy = 0;
 };
 
+struct ParsedAudioConfig {
+    std::uint8_t stream = 1; // 1=playback, 2=mic
+    std::uint8_t mode = 1;   // 0=off, 1=opus, 2=lossless
+    std::uint32_t sample_rate = 48000;
+    std::uint8_t channels = 2;
+    std::uint16_t frame_samples = 480;
+    std::uint32_t bitrate = 160000;
+};
+
+struct ParsedAudioFrame {
+    std::uint8_t stream = 1;
+    std::uint8_t codec = 1; // 1=opus, 2=zstd_delta_pcm, 3=pcm16, 4=silence
+    std::uint32_t sequence = 0;
+    std::uint32_t timestamp = 0;
+    std::uint16_t samples = 480;
+    std::string_view payload;
+};
+
+struct ParsedResumeToken {
+    std::array<std::uint8_t, 16> id{};
+    std::array<std::uint8_t, 32> secret{};
+    std::uint32_t keep_alive_seconds = 300;
+};
+
+struct ParsedResumeRequest {
+    std::array<std::uint8_t, 16> id{};
+    std::array<std::uint8_t, 32> secret{};
+};
+
+struct ParsedQualityConfig {
+    std::uint8_t mode = 0; // 0=auto, 1=lossless, 2=video
+    std::uint8_t jpeg_quality = 82;
+    std::uint16_t settle_ms = 200;
+};
+
 std::string payload_for(const Hello& message);
 std::string payload_for(const Selection& message);
 std::string payload_for(const Acknowledgment& message);
 std::string payload_for(const LaunchRequest& message);
+std::string payload_for(const ParsedAudioConfig& message);
+std::string payload_for(const ParsedAudioFrame& message);
+std::string payload_for(const ParsedResumeToken& message);
+std::string payload_for(const ParsedResumeRequest& message);
+std::string payload_for(const ParsedQualityConfig& message);
 
 WireError parse_hello(std::string_view bytes, Hello& result);
 WireError parse_selection(std::string_view bytes, Selection& result);
 WireError parse_ack(std::string_view bytes, Acknowledgment& result);
 WireError parse_launch(std::string_view bytes, const Profile& profile, LaunchRequest& result);
+
+[[nodiscard]] std::expected<ParsedAudioConfig, WireError> parse_audio_config(std::string_view payload);
+[[nodiscard]] std::expected<ParsedAudioFrame, WireError> parse_audio_frame(std::string_view payload);
+[[nodiscard]] std::expected<ParsedResumeToken, WireError> parse_resume_token(std::string_view payload);
+[[nodiscard]] std::expected<ParsedResumeRequest, WireError> parse_resume_request(std::string_view payload);
+[[nodiscard]] std::expected<ParsedQualityConfig, WireError> parse_quality_config(std::string_view payload);
 
 [[nodiscard]] WireError validate_offer_payload(std::string_view payload, const Profile& profile,
                                                std::uint64_t enabled);

@@ -68,6 +68,9 @@ private:
     std::string owned_name_;
 };
 
+enum class AudioMode : std::uint8_t { Off = 0, Opus = 1, Lossless = 2 };
+enum class QualityMode : std::uint8_t { Auto = 0, Lossless = 1, Video = 2 };
+
 struct LaunchOptions {
     protocol::LaunchRequest request;
     SessionTiming timing;
@@ -75,6 +78,12 @@ struct LaunchOptions {
     SessionId id{};
     bool detach = false;
     bool show_damage = false;
+    bool mic = false;
+    bool no_tray = false;
+    AudioMode audio = AudioMode::Opus;
+    QualityMode quality = QualityMode::Auto;
+    std::uint8_t renderer = 0; // 0=auto, 1=gpu, 2=cpu
+    std::uint16_t reconnect_timeout = 300;
 };
 
 bool send_launch(int fd, const LaunchOptions& options, Deadline until);

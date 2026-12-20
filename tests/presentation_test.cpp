@@ -13,6 +13,13 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(__SANITIZE_ADDRESS__)
+// Mesa GLX keeps one-time display tables allocated until process teardown.
+extern "C" const char* __lsan_default_suppressions() {
+    return "leak:libGLX_mesa\nleak:libEGL_mesa\n";
+}
+#endif
+
 namespace {
 
 using namespace xgshell::s04;
@@ -400,6 +407,26 @@ int main(int argc, char** argv) {
                 verify_budget();
                 verify_damage();
                 verify_pipelining_and_popup_update();
+                {
+                    PresentStatus gpu_status{};
+                    PresentationOptions gpu_opts;
+                    gpu_opts.renderer = RendererMode::Gpu;
+                    gpu_opts.enable_tray = true;
+                    gpu_opts.has_audio = true;
+                    gpu_opts.has_mic = true;
+                    ReservationPool gpu_pool(1024);
+                    auto gpu_client = Presentation::open(session, reference_profile, gpu_pool, gpu_status, gpu_opts);
+                    check(gpu_client && gpu_status == PresentStatus::Accepted, "open GPU presentation mode");
+                    check(gpu_client->announce({1, 1, SurfaceRole::Normal, 0, true, "GPU Window"}) == PresentStatus::Accepted,
+                          "announce GPU window");
+                    check(gpu_client->geometry(1, 1, 3, 2) == PresentStatus::Accepted, "GPU window geometry");
+                    const auto committed = put(*gpu_client, rgb(1), rgb_bytes(44, 88, 132));
+                    check(committed.status == PresentStatus::Accepted && committed.first.has_value(),
+                          "commit full frame on GPU widget");
+                    gpu_client->set_tray_status(TrayStatus::Reconnecting, "retry 1");
+                    gpu_client->set_connection_banner("reconnecting");
+                    gpu_client->set_connection_banner({});
+                }
             }
         }
         if (display) display->stop();

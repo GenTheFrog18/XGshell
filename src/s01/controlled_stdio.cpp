@@ -1,7 +1,9 @@
 #include "xgshell/s01/session_controller.hpp"
 #include "xgshell/s01/session_supervisor.hpp"
+#include "xgshell/audio/audio_device.hpp"
 #include "s01/capture_bridge.hpp"
 #include "s01/host_quota.hpp"
+#include "s01/session_resume.hpp"
 #include "s01/transfer_deadline.hpp"
 #include "s01/unique_fd.hpp"
 #include "protocol/bytes.hpp"
@@ -91,10 +93,13 @@ public:
         if (worker_.joinable()) worker_.join();
     }
     void start(protocol::LaunchRequest launch, protocol::Profile profile,
-               bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined) {
+               bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined,
+               bool allow_audio_pb = false, bool allow_audio_mic = false, bool allow_jpeg = false) {
         worker_ = std::thread([this, launch = std::move(launch), profile,
-                               allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined] {
-            run(launch, profile, allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined);
+                               allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined,
+                               allow_audio_pb, allow_audio_mic, allow_jpeg] {
+            run(launch, profile, allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined,
+                allow_audio_pb, allow_audio_mic, allow_jpeg);
         });
     }
     void cancel() {
@@ -105,11 +110,29 @@ public:
     const RuntimeResult* result() const { return finished_.load() ? &result_ : nullptr; }
     bool started() const { return worker_.joinable(); }
     CaptureBridge& capture() { return capture_; }
+    audio::RemoteAudioEngine* audio_engine() {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        return audio_.get();
+    }
+    void configure_audio(const protocol::ParsedAudioConfig& cfg) {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        pending_audio_lossless_ = (cfg.mode == 2);
+        if (audio_) audio_->configure(cfg);
+    }
+    void receive_mic(const protocol::ParsedAudioFrame& frame) {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        if (audio_) audio_->receive_mic(frame);
+    }
+    bool pop_playback_audio(audio::OutgoingAudioFrame& out) {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        return audio_ && audio_->pop_playback_frame(out);
+    }
 
 private:
     void supervise(SessionSupervisor& supervisor, const protocol::LaunchRequest& launch,
                    const protocol::Profile& profile, bool allow_lz4, bool allow_zstd,
-                   bool allow_zstd_delta, bool allow_pipelined) {
+                   bool allow_zstd_delta, bool allow_pipelined,
+                   bool allow_audio_pb, bool allow_audio_mic, bool allow_jpeg) {
         const auto canceled = [&] { return canceled_.load(); };
         if (!supervisor.start_xvfb(launch.width, launch.height, 24, nullptr, canceled) ||
             !supervisor.check_readiness(false, canceled) || canceled() ||
@@ -121,14 +144,30 @@ private:
         stage_ = 3;
         if (canceled()) return;
         if (graphics_ && !capture_.start(supervisor.resources(), profile, allow_lz4, allow_zstd,
-                                         allow_zstd_delta, allow_pipelined, quota_->descriptor())) {
+                                         allow_zstd_delta, allow_pipelined, quota_->descriptor(), allow_jpeg)) {
             result_.error_stage = 3;
             result_.error_code = 13;
             return;
         }
+        std::vector<std::pair<std::string, std::string>> extra_env;
+        if (graphics_ && (allow_audio_pb || allow_audio_mic)) {
+            bool lossless = false;
+            {
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                lossless = pending_audio_lossless_;
+            }
+            auto eng = std::make_unique<audio::RemoteAudioEngine>(
+                supervisor.resources().runtime_directory, allow_audio_pb, allow_audio_mic, lossless,
+                [this] { capture_.notify_ready_wake(); });
+            if (eng->start()) {
+                extra_env = eng->app_env();
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                audio_ = std::move(eng);
+            }
+        }
         std::vector<std::string> argv{launch.executable};
         argv.insert(argv.end(), launch.arguments.begin(), launch.arguments.end());
-        if (!supervisor.launch_application(argv, nullptr)) {
+        if (!supervisor.launch_application(argv, nullptr, extra_env)) {
             result_.error_stage = 4;
             result_.error_code = 7;
             return;
@@ -174,7 +213,8 @@ private:
     }
 
     void run(const protocol::LaunchRequest& launch, const protocol::Profile& profile,
-             bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined) {
+             bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_pipelined,
+             bool allow_audio_pb, bool allow_audio_mic, bool allow_jpeg) {
         std::unique_ptr<SessionSupervisor> supervisor;
         try {
             if (graphics_) {
@@ -189,7 +229,8 @@ private:
             auto resources = private_resources();
             if (resources) {
                 supervisor = std::make_unique<SessionSupervisor>(std::move(*resources));
-                supervise(*supervisor, launch, profile, allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined);
+                supervise(*supervisor, launch, profile, allow_lz4, allow_zstd, allow_zstd_delta,
+                          allow_pipelined, allow_audio_pb, allow_audio_mic, allow_jpeg);
             } else {
                 result_.error_stage = 3;
                 result_.error_code = 5;
@@ -201,6 +242,14 @@ private:
         if (canceled_) {
             result_.error_code = 0;
             result_.exit = {RemoteExitKind::Stopped, 0, true};
+        }
+        {
+            std::unique_ptr<audio::RemoteAudioEngine> dying_audio;
+            {
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                dying_audio = std::move(audio_);
+            }
+            if (dying_audio) dying_audio->stop();
         }
         if (supervisor) {
             try {
@@ -221,6 +270,9 @@ private:
     bool graphics_;
     std::optional<HostQuota> quota_;
     CaptureBridge capture_;
+    std::mutex audio_mutex_;
+    bool pending_audio_lossless_ = false;
+    std::unique_ptr<audio::RemoteAudioEngine> audio_;
     std::thread worker_;
 };
 
@@ -247,6 +299,12 @@ public:
         } else if (opcode == Opcode::WindowRequest || opcode == Opcode::RefreshRequest ||
                    opcode == Opcode::ResyncRequired || opcode == Opcode::Input) {
             if (!runtime.capture().command(opcode, bytes)) return WireError::TransferResource;
+        } else if (opcode == Opcode::AudioConfig) {
+            if (const auto cfg = parse_audio_config(bytes)) runtime.configure_audio(*cfg);
+        } else if (opcode == Opcode::AudioFrame) {
+            if (const auto fr = parse_audio_frame(bytes)) runtime.receive_mic(*fr);
+        } else if (opcode == Opcode::QualityConfig) {
+            if (const auto qcfg = parse_quality_config(bytes)) runtime.capture().set_quality(*qcfg);
         }
         return WireError::None;
     }
@@ -254,6 +312,15 @@ public:
     void advance(RuntimeOwner& runtime, SessionController& peer, Deadline now) {
         using namespace protocol;
         if (!peer.transfers() || peer.stage() < 5 || peer.ended()) return;
+        if (!peer.stopping() && !runtime.result()) {
+            for (int i = 0; i < 8; ++i) {
+                audio::OutgoingAudioFrame pkt;
+                if (!runtime.pop_playback_audio(pkt)) break;
+                ParsedAudioFrame wire_fr{pkt.stream, static_cast<std::uint8_t>(pkt.codec),
+                                         pkt.sequence, pkt.timestamp, pkt.samples, pkt.payload};
+                if (!peer.send_optional(Opcode::AudioFrame, payload_for(wire_fr))) break;
+            }
+        }
         while (!peer.stopping() && !runtime.result() && peer.outgoing().empty()) {
             auto window = runtime.capture().take();
             if (!window) break;
@@ -300,6 +367,10 @@ public:
         }
     }
 
+    void reset_for_resume() {
+        active_.clear();
+    }
+
 private:
     struct Active {
         TransferDeadline deadline;
@@ -338,25 +409,42 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
         if (protocol::zstd_available()) {
             capabilities.supported |= protocol::zstd_capability | protocol::zstd_delta_capability;
         }
+        if (audio::pulse_runtime_available()) {
+            capabilities.supported |= protocol::audio_playback_capability | protocol::audio_mic_capability;
+        }
+        if (protocol::jpeg_available()) {
+            capabilities.supported |= protocol::video_jpeg_capability;
+        }
+        capabilities.supported |= protocol::session_resume_capability;
     }
-    SessionController peer(protocol::Role::Server, Clock::now(), timing, std::nullopt, capabilities);
+    auto peer = std::make_unique<SessionController>(
+        protocol::Role::Server, Clock::now(), timing, std::nullopt, capabilities);
     protocol::ReservationPool pool(remote_media_mib * 1024U * 1024U);
     RuntimeOwner runtime(graphics, pool);
     VisibleSlice slice;
-    if (graphics) {
+    ResumeListener resume_listener;
+    bool resume_token_sent = false;
+    auto bind_media = [&](SessionController& ctrl) {
+        if (!graphics) return;
         protocol::FrameSink sink;
         sink.frame = [&](const protocol::Header& header, std::string_view body) {
             return slice.receive(runtime, header.opcode, body);
         };
-        peer.enable_media(pool, std::move(sink));
-    }
+        ctrl.enable_media(pool, std::move(sink));
+    };
+    bind_media(*peer);
+
+    UniqueFd adopted_in, adopted_out;
+    int io_in = STDIN_FILENO;
+    int io_out = STDOUT_FILENO;
     bool input_open = true, output_open = true;
     std::optional<Deadline> final_flush;
+    std::optional<Deadline> detach_deadline;
 
     const auto flush_outgoing = [&] {
-        for (int i = 0; i < 16 && output_open && !peer.outgoing().empty(); ++i) {
+        for (int i = 0; i < 16 && output_open && !peer->outgoing().empty(); ++i) {
             std::array<std::string_view, 8> parts{};
-            const auto part_count = peer.outgoing_batch(parts.data(), parts.size());
+            const auto part_count = peer->outgoing_batch(parts.data(), parts.size());
             if (part_count == 0) break;
             std::array<iovec, 8> iov{};
             for (std::size_t p = 0; p < part_count; ++p) {
@@ -364,19 +452,19 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
                 iov[p].iov_len = parts[p].size();
             }
             const auto count = part_count == 1
-                ? ::write(STDOUT_FILENO, parts[0].data(), parts[0].size())
-                : ::writev(STDOUT_FILENO, iov.data(), static_cast<int>(part_count));
+                ? ::write(io_out, parts[0].data(), parts[0].size())
+                : ::writev(io_out, iov.data(), static_cast<int>(part_count));
             if (count > 0) {
                 const auto written_at = Clock::now();
-                peer.written_batch(static_cast<std::size_t>(count), written_at);
+                peer->written_batch(static_cast<std::size_t>(count), written_at);
                 if (graphics) {
-                    slice.advance(runtime, peer, written_at);
-                    peer.schedule_media(written_at);
+                    slice.advance(runtime, *peer, written_at);
+                    peer->schedule_media(written_at);
                 }
             } else {
                 if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
                     output_open = false;
-                    peer.transport_lost(false, Clock::now());
+                    peer->transport_lost(false, Clock::now());
                 }
                 break;
             }
@@ -385,62 +473,137 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
 
     for (;;) {
         const auto now = Clock::now();
-        peer.tick(now);
+        if (detach_deadline) {
+            if (interrupted || runtime.result() || now >= *detach_deadline) {
+                runtime.cancel();
+                resume_listener.close();
+                break;
+            }
+            if (auto handover = resume_listener.try_accept()) {
+                adopted_in = std::move(handover->in_fd);
+                adopted_out = std::move(handover->out_fd);
+                io_in = adopted_in.get();
+                io_out = adopted_out.get();
+                for (int fd : {io_in, io_out}) {
+                    const int fl = ::fcntl(fd, F_GETFL);
+                    if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                }
+                input_open = output_open = true;
+                detach_deadline.reset();
+                final_flush.reset();
+                slice.reset_for_resume();
+                peer = std::make_unique<SessionController>(
+                    protocol::Role::Server, now, timing, std::nullopt, capabilities);
+                protocol::FrameSink sink;
+                sink.frame = [&](const protocol::Header& header, std::string_view body) {
+                    return slice.receive(runtime, header.opcode, body);
+                };
+                if (!peer->adopt_resumed(handover->selection, pool, std::move(sink), now) ||
+                    !runtime.capture().trigger_full_resync()) {
+                    runtime.cancel();
+                    resume_listener.close();
+                    break;
+                }
+                flush_outgoing();
+                continue;
+            }
+            pollfd wait_fds[] = {
+                {resume_listener.fd(), POLLIN, 0},
+                {runtime.capture().ready_wake_fd(), POLLIN, 0},
+            };
+            const int r = ::poll(wait_fds, 2, 50);
+            if (r > 0 && (wait_fds[1].revents & POLLIN)) runtime.capture().drain_ready_wake();
+            continue;
+        }
+
+        peer->tick(now);
         if (interrupted && input_open) {
             input_open = false;
-            peer.transport_lost(output_open, now);
+            peer->transport_lost(output_open, now);
         }
-        if (peer.stopping() || peer.ended()) {
+        // Returning helper hands live stdio FDs to the original persistent server and exits 0.
+        if (graphics && peer->resume_request() && peer->selection() && !runtime.started()) {
+            const bool handed = handover_resume_session(*peer->resume_request(), *peer->selection(),
+                                                        STDIN_FILENO, STDOUT_FILENO);
+            if (handed) return 0;
+            peer->report_resume_ack(false, 1, now);
+            flush_outgoing();
+            return 1;
+        }
+
+        const bool unexpected_drop = graphics && !interrupted && resume_listener.active() &&
+            runtime.started() && !runtime.result() && peer->stage() >= 5 &&
+            peer->failure() == SessionFailure::Transport && !peer->stop_request();
+        if (unexpected_drop) {
+            adopted_in.reset();
+            adopted_out.reset();
+            detach_deadline = now + std::chrono::seconds(resume_listener.token().keep_alive_seconds);
+            continue;
+        }
+
+        if (peer->stopping() || peer->ended()) {
             runtime.cancel();
-            if (!peer.ended() && !runtime.started()) {
-                const auto kind = peer.failure() == SessionFailure::None ? RemoteExitKind::Stopped : RemoteExitKind::Failure;
-                peer.report_exit({kind, 0, true}, now);
+            if (!peer->ended() && !runtime.started()) {
+                const auto kind = peer->failure() == SessionFailure::None ? RemoteExitKind::Stopped : RemoteExitKind::Failure;
+                peer->report_exit({kind, 0, true}, now);
             }
-        } else if (peer.launch() && !runtime.started()) {
+        } else if (peer->launch() && !runtime.started()) {
             try {
-                const auto& selected = *peer.selection();
+                const auto& selected = *peer->selection();
                 const bool allow_lz4 = (selected.enabled & protocol::lz4_capability) != 0;
                 const bool allow_zstd = (selected.enabled & protocol::zstd_capability) != 0;
                 const bool allow_zstd_delta = (selected.enabled & protocol::zstd_delta_capability) != 0;
                 const bool allow_pipelined = (selected.enabled & protocol::pipelined_regions_capability) != 0;
-                runtime.start(*peer.launch(), selected.effective, allow_lz4, allow_zstd, allow_zstd_delta, allow_pipelined);
+                const bool allow_audio_pb = (selected.enabled & protocol::audio_playback_capability) != 0;
+                const bool allow_audio_mic = (selected.enabled & protocol::audio_mic_capability) != 0;
+                const bool allow_jpeg = (selected.enabled & protocol::video_jpeg_capability) != 0;
+                runtime.start(*peer->launch(), selected.effective, allow_lz4, allow_zstd, allow_zstd_delta,
+                              allow_pipelined, allow_audio_pb, allow_audio_mic, allow_jpeg);
             } catch (...) {
-                peer.report_error(3, 12, now);
-                peer.report_exit({RemoteExitKind::Failure, 0, true}, now);
+                peer->report_error(3, 12, now);
+                peer->report_exit({RemoteExitKind::Failure, 0, true}, now);
             }
         }
-        publish_progress(runtime, peer, now);
+        publish_progress(runtime, *peer, now);
+        if (graphics && !resume_token_sent && peer->stage() >= 5 && !peer->stopping() &&
+            peer->selection() && (peer->selection()->enabled & protocol::session_resume_capability)) {
+            if (resume_listener.open(300)) {
+                (void)peer->send_optional(protocol::Opcode::ResumeToken,
+                                          protocol::payload_for(resume_listener.token()));
+            }
+            resume_token_sent = true;
+        }
         if (graphics) {
-            slice.advance(runtime, peer, now);
-            peer.schedule_media(now);
+            slice.advance(runtime, *peer, now);
+            peer->schedule_media(now);
         }
         flush_outgoing();
-        if (peer.ended()) {
+        if (peer->ended()) {
             if (!final_flush) final_flush = now + 500ms;
             if ((!runtime.started() || runtime.result()) &&
-                (!output_open || peer.outgoing().empty() || now >= *final_flush)) break;
+                (!output_open || peer->outgoing().empty() || now >= *final_flush)) break;
         }
 
         pollfd fds[] = {
-            {input_open && !peer.ended() ? STDIN_FILENO : -1, POLLIN, 0},
-            {output_open && !peer.outgoing().empty() ? STDOUT_FILENO : -1, POLLOUT, 0},
+            {input_open && !peer->ended() ? io_in : -1, POLLIN, 0},
+            {output_open && !peer->outgoing().empty() ? io_out : -1, POLLOUT, 0},
             {graphics ? runtime.capture().ready_wake_fd() : -1, POLLIN, 0},
         };
         const auto ready = ::poll(fds, 3, 20);
         if (ready < 0 && errno != EINTR) {
             input_open = output_open = false;
-            peer.transport_lost(false, Clock::now());
+            peer->transport_lost(false, Clock::now());
         }
         if (fds[2].revents & POLLIN) runtime.capture().drain_ready_wake();
         if (fds[0].revents) {
-            for (int i = 0; i < 16 && input_open && !peer.ended(); ++i) {
+            for (int i = 0; i < 16 && input_open && !peer->ended(); ++i) {
                 char bytes[65536];
-                const auto count = ::read(STDIN_FILENO, bytes, sizeof(bytes));
-                if (count > 0) peer.receive({bytes, static_cast<std::size_t>(count)}, Clock::now());
+                const auto count = ::read(io_in, bytes, sizeof(bytes));
+                if (count > 0) peer->receive({bytes, static_cast<std::size_t>(count)}, Clock::now());
                 else {
                     if (count == 0 || (errno != EAGAIN && errno != EINTR)) {
                         input_open = false;
-                        peer.transport_lost(output_open, Clock::now());
+                        peer->transport_lost(output_open, Clock::now());
                     }
                     break;
                 }
@@ -449,9 +612,10 @@ int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
         if (fds[1].revents) flush_outgoing();
     }
 
+    resume_listener.close();
     const auto* result = runtime.result();
     return result && result->exit.cleanup_complete && result->exit.kind != RemoteExitKind::Failure &&
-           peer.failure() == SessionFailure::None ? 0 : 1;
+           peer->failure() == SessionFailure::None ? 0 : 1;
 }
 
 }  // namespace xgshell::s01

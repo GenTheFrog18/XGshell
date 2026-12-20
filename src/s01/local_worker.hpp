@@ -30,6 +30,7 @@ public:
 int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend& backend);
 int worker_main(int fd, const std::string& config = {});
 int run_graphical_worker(Connection launcher, const LaunchOptions& launch,
-                         std::unique_ptr<SshChannel> channel, Deadline start);
+                         std::unique_ptr<SshChannel> channel, Deadline start,
+                         const std::string& config = {});
 
 }  // namespace xgshell::s01::local

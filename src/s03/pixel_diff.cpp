@@ -340,18 +340,21 @@ std::vector<s02::Rect> diff_bgrx32_exact(std::span<const std::uint8_t> shadow,
     const std::size_t shadow_x_off = static_cast<std::size_t>(area.x) * 4U;
     const unsigned tx_count = (area.width + tile_size - 1U) / tile_size;
     const unsigned ty_count = (area.height + tile_size - 1U) / tile_size;
-    std::vector<std::uint8_t> dirty(static_cast<std::size_t>(tx_count) * ty_count, 0);
+    // Allocate tile bitmap lazily so identical noop frames incur zero heap traffic.
+    std::vector<std::uint8_t> dirty;
 
     bool any_dirty = false;
     for (unsigned ty = 0; ty < ty_count; ++ty) {
         const unsigned ly0 = ty * tile_size;
         const unsigned ly1 = std::min(area.height, ly0 + tile_size);
-        auto* row_flags = dirty.data() + static_cast<std::size_t>(ty) * tx_count;
         for (unsigned ly = ly0; ly < ly1; ++ly) {
             const auto* srow = shadow.data() + static_cast<std::size_t>(ay + ly) * shadow_stride + shadow_x_off;
             const auto* prow = patch.data() + static_cast<std::size_t>(ly) * patch_stride;
             if (bgrx32_equal(srow, prow, area.width, ignore_alpha)) continue;
-            for (unsigned tx = 0; tx < tx_count; ++tx) {
+            if (dirty.empty()) dirty.assign(static_cast<std::size_t>(tx_count) * ty_count, 0);
+            auto* row_flags = dirty.data() + static_cast<std::size_t>(ty) * tx_count;
+            const unsigned first_px = first_diff_bgrx32(srow, prow, 0, area.width, ignore_alpha);
+            for (unsigned tx = first_px / tile_size; tx < tx_count; ++tx) {
                 if (row_flags[tx]) continue;
                 const unsigned lx0 = tx * tile_size;
                 const unsigned tw = std::min(tile_size, area.width - lx0);

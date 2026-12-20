@@ -2,6 +2,8 @@
 #include "stats.hpp"
 
 #include "protocol/bytes.hpp"
+#include "xgshell/audio/audio_codec.hpp"
+#include "xgshell/protocol/jpeg_codec.hpp"
 #include "xgshell/protocol/lz4_blocks.hpp"
 #include "xgshell/protocol/session_codec.hpp"
 #include "xgshell/protocol/wire.hpp"
@@ -705,6 +707,148 @@ void bench_xvfb_capture(BenchReport& report) {
     (void)sup.cleanup_owned_files();
 }
 
+void bench_audio_and_video(BenchReport& report) {
+    using namespace xgshell::audio;
+
+    std::vector<std::int16_t> music(static_cast<std::size_t>(default_frame_samples) * 2U);
+    for (std::uint16_t i = 0; i < default_frame_samples; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(default_sample_rate);
+        music[i * 2U] = static_cast<std::int16_t>(
+            (std::sin(2.0 * 3.1415926535 * 440.0 * t) * 0.6 +
+             std::sin(2.0 * 3.1415926535 * 1320.0 * t) * 0.3) * 20000.0);
+        music[i * 2U + 1U] = static_cast<std::int16_t>(
+            (std::sin(2.0 * 3.1415926535 * 554.37 * t) * 0.6 +
+             std::sin(2.0 * 3.1415926535 * 880.0 * t) * 0.3) * 18000.0);
+    }
+
+    if (opus_runtime_available()) {
+        AudioEncoder enc(default_sample_rate, 2, false, default_stereo_bitrate);
+        AudioDecoder dec(default_sample_rate, 2);
+        SampleSeries opus_us;
+        opus_us.reserve(200);
+        EncodedAudio pkt;
+        std::vector<std::int16_t> out;
+        std::size_t encoded_bytes = 0;
+        for (int i = 0; i < 220; ++i) {
+            const auto t0 = Clock::now();
+            const bool ok = enc.encode(music.data(), default_frame_samples, pkt) &&
+                            dec.decode(pkt.codec, pkt.bytes, default_frame_samples, out);
+            const auto t1 = Clock::now();
+            if (!ok) throw std::runtime_error("Opus benchmark roundtrip failed");
+            encoded_bytes = pkt.bytes.size();
+            if (i >= 20) opus_us.record(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        const auto q = opus_us.raw_summary();
+        const double saved_pct = 100.0 * (1.0 - static_cast<double>(encoded_bytes) / (music.size() * 2.0));
+        ScenarioResult sc;
+        sc.name = "M5_audio_opus_10ms";
+        sc.profile = "micro";
+        sc.passed = q.p99 <= 500.0;
+        sc.raw_latency = q;
+        sc.co_latency = q;
+        sc.metrics["encoded_bytes"] = static_cast<double>(encoded_bytes);
+        sc.metrics["saved_pct"] = saved_pct;
+        sc.detail = "48kHz stereo 10ms Opus 160kbps encode+decode (us)";
+        report.scenarios.push_back(sc);
+        report.gates.push_back({
+            "PERF-19", "48kHz stereo 10ms Opus encode+decode p99 <= 500 us",
+            sc.passed, q.p99, 500.0, "us",
+            "p50=" + std::to_string(q.p50) + "us bytes=" + std::to_string(encoded_bytes) +
+                " (" + std::to_string(saved_pct) + "% saved)"
+        });
+    }
+
+    {
+        AudioEncoder enc(default_sample_rate, 2, true, 0);
+        AudioDecoder dec(default_sample_rate, 2);
+        SampleSeries ll_us;
+        ll_us.reserve(200);
+        EncodedAudio pkt;
+        std::vector<std::int16_t> out;
+        std::size_t encoded_bytes = 0;
+        bool exact = true;
+        for (int i = 0; i < 220; ++i) {
+            const auto t0 = Clock::now();
+            const bool ok = enc.encode(music.data(), default_frame_samples, pkt) &&
+                            dec.decode(pkt.codec, pkt.bytes, default_frame_samples, out);
+            const auto t1 = Clock::now();
+            if (!ok || out != music) exact = false;
+            encoded_bytes = pkt.bytes.size();
+            if (i >= 20) ll_us.record(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        const auto q = ll_us.raw_summary();
+        const double saved_pct = 100.0 * (1.0 - static_cast<double>(encoded_bytes) / (music.size() * 2.0));
+        ScenarioResult sc;
+        sc.name = "M5_audio_lossless_10ms";
+        sc.profile = "micro";
+        sc.passed = exact && q.p99 <= 300.0;
+        sc.raw_latency = q;
+        sc.co_latency = q;
+        sc.metrics["encoded_bytes"] = static_cast<double>(encoded_bytes);
+        sc.metrics["saved_pct"] = saved_pct;
+        sc.detail = "48kHz stereo 10ms bit-exact LPC2+Zstd encode+decode (us)";
+        report.scenarios.push_back(sc);
+        report.gates.push_back({
+            "PERF-20", "48kHz stereo 10ms lossless audio encode+decode p99 <= 300 us",
+            sc.passed, q.p99, 300.0, "us",
+            "p50=" + std::to_string(q.p50) + "us bytes=" + std::to_string(encoded_bytes) +
+                " (" + std::to_string(saved_pct) + "% saved)"
+        });
+    }
+
+    if (jpeg_available()) {
+        ReservationPool pool(32U * 1024U * 1024U);
+        const unsigned w = 1920, h = 1080;
+        std::string raw(static_cast<std::size_t>(w) * h * 3U, '\0');
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                const std::size_t o = (static_cast<std::size_t>(y) * w + x) * 3U;
+                raw[o] = static_cast<char>((x * 255U) / w);
+                raw[o + 1U] = static_cast<char>((y * 255U) / h);
+                raw[o + 2U] = static_cast<char>(((x ^ y) & 0x7FU) + 64U);
+            }
+        }
+        SampleSeries enc_ms, dec_ms;
+        enc_ms.reserve(15);
+        dec_ms.reserve(15);
+        std::string decoded(raw.size(), '\0');
+        std::size_t enc_bytes = 0;
+        for (int i = 0; i < 18; ++i) {
+            const auto t0 = Clock::now();
+            auto c = jpeg_compress_rgb24(raw, w, h, {}, 82, reference_profile.encoded, pool);
+            const auto t1 = Clock::now();
+            if (!c) throw std::runtime_error("1080p JPEG compress failed");
+            enc_bytes = c->bytes.size();
+            const bool ok = jpeg_decompress_rgb24(c->bytes, decoded, w, h, {}, reference_profile.encoded);
+            const auto t2 = Clock::now();
+            if (!ok) throw std::runtime_error("1080p JPEG decompress failed");
+            if (i >= 3) {
+                enc_ms.record(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                dec_ms.record(std::chrono::duration<double, std::milli>(t2 - t1).count());
+            }
+        }
+        const auto eq = enc_ms.raw_summary();
+        const auto dq = dec_ms.raw_summary();
+        const double saved_pct = 100.0 * (1.0 - static_cast<double>(enc_bytes) / static_cast<double>(raw.size()));
+        ScenarioResult sc;
+        sc.name = "M6_video_jpeg_1080p";
+        sc.profile = "micro";
+        sc.passed = eq.p50 <= 12.0 && dq.p50 <= 10.0 && saved_pct >= 90.0;
+        sc.raw_latency = eq;
+        sc.co_latency = dq;
+        sc.metrics["encoded_kib"] = static_cast<double>(enc_bytes) / 1024.0;
+        sc.metrics["saved_pct"] = saved_pct;
+        sc.detail = "1080p RGB24 SIMD JPEG q=82 encode(raw_latency) & decode(co_latency) (ms)";
+        report.scenarios.push_back(sc);
+        report.gates.push_back({
+            "PERF-21", "1080p fast-motion SIMD JPEG encode <= 12ms & >= 90% saved",
+            sc.passed, eq.p50, 12.0, "ms",
+            "enc=" + std::to_string(eq.p50) + "ms dec=" + std::to_string(dq.p50) +
+                "ms size=" + std::to_string(enc_bytes / 1024.0) + "KiB (" + std::to_string(saved_pct) + "% saved)"
+        });
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -726,6 +870,7 @@ int main(int argc, char** argv) {
         bench_codecs(report);
         bench_ledger_4k_credit(report);
         bench_xvfb_capture(report);
+        bench_audio_and_video(report);
 
         std::cout << report.to_markdown() << '\n';
         if (!out_dir.empty()) {

@@ -60,7 +60,7 @@ SessionController::SessionController(Role role, Deadline now, SessionTiming timi
                                      std::optional<LaunchRequest> launch, Hello capabilities)
     : role_(role), timing_(timing), codec_(role, capabilities), launch_(std::move(launch)),
       bootstrap_due_(now + timing.bootstrap) {
-    if (!start_valid(timing_) || (role_ == Role::Client) != launch_.has_value()) {
+    if (!start_valid(timing_) || (role_ == Role::Client && !launch_.has_value())) {
         fail(SessionFailure::Local, false, now);
         return;
     }
@@ -177,8 +177,15 @@ void SessionController::after_input(Deadline now) {
         }
     } else if (role_ == Role::Client && codec_.phase() == SessionPhase::Negotiated) {
         arm_peer(now);
-        if ((media_pool_ && codec_.enable_transfers(*media_pool_) != WireError::None) ||
-            !send(Opcode::Launch, payload_for(*launch_))) fail(SessionFailure::Bootstrap, true, now);
+        if (media_pool_ && codec_.enable_transfers(*media_pool_) != WireError::None) {
+            fail(SessionFailure::Bootstrap, true, now);
+            return;
+        }
+        if (resume_client_ && resume_req_) {
+            if (!send(Opcode::ResumeRequest, payload_for(*resume_req_))) fail(SessionFailure::Bootstrap, true, now);
+        } else if (!send(Opcode::Launch, payload_for(*launch_))) {
+            fail(SessionFailure::Bootstrap, true, now);
+        }
     }
 }
 
@@ -219,6 +226,29 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
             last_request_ = launch_->request;
         }
         return error;
+    }
+    case Opcode::ResumeRequest: {
+        auto parsed = parse_resume_request(payload);
+        if (!parsed) return parsed.error();
+        resume_req_ = *parsed;
+        launch_written_ = true;
+        last_request_ = 1;
+        return WireError::None;
+    }
+    case Opcode::ResumeAck: {
+        const auto ok = reader.u8();
+        reader.u8();
+        reader.u16();
+        if (ok == 1) {
+            resumed_ = true;
+            stage_ = 5;
+            first_content_ = true;
+            (void)codec_.first_content_accepted();
+            startup_due_.reset();
+        } else {
+            fail(SessionFailure::Transport, false, now);
+        }
+        break;
     }
     case Opcode::Stage: {
         reader.u64();
@@ -461,6 +491,55 @@ bool SessionController::request(protocol::Opcode opcode, std::string_view body) 
     if (!send(opcode, bytes)) return false;
     ++last_request_;
     return true;
+}
+
+bool SessionController::send_optional(protocol::Opcode opcode, std::string_view payload) {
+    if (stopping() || ended_) return false;
+    return send(opcode, payload);
+}
+
+bool SessionController::send_resume_request(const protocol::ParsedResumeRequest& req) {
+    if (role_ != Role::Client || ended_) return false;
+    resume_req_ = req;
+    resume_client_ = true;
+    return true;
+}
+
+bool SessionController::report_resume_ack(bool ok, std::uint16_t code, Deadline now) {
+    if (role_ != Role::Server || ended_) return false;
+    std::string payload;
+    append(payload, static_cast<std::uint8_t>(ok ? 1 : 0));
+    append(payload, std::uint8_t{0});
+    append(payload, code);
+    if (!send(Opcode::ResumeAck, payload)) {
+        fail(SessionFailure::Resource, true, now);
+        return false;
+    }
+    if (ok) {
+        stage_ = 5;
+        resumed_ = true;
+    } else {
+        ended_ = true;
+    }
+    return true;
+}
+
+bool SessionController::adopt_resumed(const protocol::Selection& selected,
+                                      protocol::ReservationPool pool,
+                                      protocol::FrameSink sink, Deadline now) {
+    if (role_ != Role::Server) return false;
+    output_.clear();
+    queued_bytes_ = 0;
+    selected_media_ = {};
+    media_pool_ = pool;
+    media_sink_ = std::move(sink);
+    if (codec_.adopt_resumed(selected, std::move(pool)) != WireError::None) return false;
+    launch_written_ = true;
+    last_request_ = 1;
+    stage_ = 5;
+    resumed_ = true;
+    arm_peer(now);
+    return report_resume_ack(true, 0, now);
 }
 
 bool SessionController::report_stage(unsigned stage, Deadline now) {

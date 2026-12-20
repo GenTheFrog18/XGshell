@@ -364,7 +364,8 @@ bool SessionSupervisor::start_openbox(std::string* error) {
 }
 
 bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
-                                           std::string* error) {
+                                           std::string* error,
+                                           const std::vector<std::pair<std::string, std::string>>& extra_env) {
     if (argv.empty() || argv.front().empty()) {
         if (error) *error = "application argv is empty";
         return false;
@@ -381,10 +382,12 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
     }
     const int log_fd = runtime_->log_descriptor(resources_.application_log);
 
+    std::vector<std::pair<std::string, std::string>> env{
+        {"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority},
+    };
+    env.insert(env.end(), extra_env.begin(), extra_env.end());
     OwnedProcess child{-1, -1, 0, ProcessKind::ApplicationGroup, "application"};
-    if (!spawn_child(child, argv,
-                     {{"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority}},
-                     log_fd, -1, error)) return false;
+    if (!spawn_child(child, argv, env, log_fd, -1, error)) return false;
     processes_.push_back(std::move(child));
     return true;
 }

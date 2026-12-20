@@ -87,7 +87,8 @@ public:
     bool wait_for_wm_ready(unsigned timeout_ms,
                            std::string* error = nullptr);
     bool launch_application(const std::vector<std::string>& argv,
-                            std::string* error = nullptr);
+                            std::string* error = nullptr,
+                            const std::vector<std::pair<std::string, std::string>>& extra_env = {});
 
     // Stops app group, then WM, then Xvfb using TERM then KILL on verified PIDs.
     StopReport stop_ordered(unsigned term_grace_ms = 5000,
