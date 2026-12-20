@@ -14,6 +14,7 @@ option(XGSHELL_ENABLE_ZSTD "Enable Zstd graphics when development files are avai
 option(XGSHELL_WERROR "Treat compiler warnings as errors" ON)
 option(XGSHELL_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(XGSHELL_ENABLE_CLANG_TIDY "Run clang-tidy during compilation when available" OFF)
+option(XGSHELL_BUILD_BENCHMARKS "Build the XGshell brutal qualification benchmark suite" OFF)
 
 if(XGSHELL_ENABLE_CLANG_TIDY)
     find_program(XGSHELL_CLANG_TIDY_EXE NAMES clang-tidy)
@@ -286,5 +287,45 @@ if(BUILD_TESTING)
                 COMMAND xgshell-session-controller-test --live "$<TARGET_FILE:xgshell-server>" ${mode})
             set_tests_properties(session_controller_private_${mode} PROPERTIES TIMEOUT 20)
         endforeach()
+    endif()
+endif()
+
+if(XGSHELL_BUILD_BENCHMARKS)
+    if(NOT XGSHELL_BUILD_CLIENT OR NOT XGSHELL_BUILD_SERVER)
+        message(FATAL_ERROR "XGSHELL_BUILD_BENCHMARKS requires both XGSHELL_BUILD_CLIENT and XGSHELL_BUILD_SERVER")
+    endif()
+
+    add_library(xgshell_bench_common
+        benchmarks/stats.cpp
+        benchmarks/net_shaper.cpp
+        benchmarks/proc_probe.cpp
+    )
+    target_include_directories(xgshell_bench_common PUBLIC benchmarks)
+    target_link_libraries(xgshell_bench_common PRIVATE Threads::Threads xgshell_warnings)
+
+    add_executable(xgshell-bench-micro benchmarks/micro_bench.cpp)
+    target_include_directories(xgshell-bench-micro PRIVATE src)
+    target_link_libraries(xgshell-bench-micro PRIVATE
+        xgshell_bench_common xgshell_capture xgshell_s02 xgshell_protocol X11::X11 xgshell_warnings)
+
+    add_executable(xgshell-bench-security benchmarks/security_bench.cpp)
+    target_include_directories(xgshell-bench-security PRIVATE src)
+    target_link_libraries(xgshell-bench-security PRIVATE
+        xgshell_bench_common xgshell_local xgshell_ssh xgshell_process xgshell_protocol xgshell_warnings)
+
+    add_executable(xgshell-bench-e2e benchmarks/e2e_bench.cpp)
+    target_include_directories(xgshell-bench-e2e PRIVATE src)
+    target_link_libraries(xgshell-bench-e2e PRIVATE
+        xgshell_bench_common xgshell_local xgshell_s02 xgshell_process
+        X11::X11 X11::Xtst X11::Xrender Threads::Threads xgshell_warnings)
+
+    add_executable(xgshell-bench-compare benchmarks/compare_bench.cpp)
+    target_link_libraries(xgshell-bench-compare PRIVATE xgshell_bench_common xgshell_warnings)
+
+    if(BUILD_TESTING)
+        add_executable(xgshell-bench-self-test benchmarks/bench_self_test.cpp)
+        target_link_libraries(xgshell-bench-self-test PRIVATE xgshell_bench_common Threads::Threads xgshell_warnings)
+        add_test(NAME bench_self_test COMMAND xgshell-bench-self-test)
+        set_tests_properties(bench_self_test PROPERTIES TIMEOUT 20)
     endif()
 endif()

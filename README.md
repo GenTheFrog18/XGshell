@@ -83,6 +83,7 @@ sudo cmake --install ../build-client --prefix /usr
 | `XGSHELL_WERROR` | `ON` | Treat compiler warnings as build errors. |
 | `XGSHELL_SANITIZERS` | `OFF` | Build with AddressSanitizer and UndefinedBehaviorSanitizer. |
 | `XGSHELL_TEST_PRIVATE_DISPLAY` | `OFF` | Enable live `Xvfb` and `Openbox` integration tests. |
+| `XGSHELL_BUILD_BENCHMARKS` | `OFF` | Build micro, security red-team, live end-to-end, and A/B compare benchmarks. |
 
 ## First launch
 
@@ -138,6 +139,21 @@ cmake --build ../build-asan -j
 ctest --test-dir ../build-asan --output-on-failure
 ```
 
+### Benchmarks and security red-team
+
+Build the optional benchmark suite in Release (or with `-DXGSHELL_SANITIZERS=ON` for `xgshell-bench-security`):
+
+```sh
+cmake -S . -B ../build-bench -DCMAKE_BUILD_TYPE=Release \
+  -DXGSHELL_BUILD_BENCHMARKS=ON
+cmake --build ../build-bench -j
+../build-bench/xgshell-bench-micro
+../build-bench/xgshell-bench-security
+../build-bench/xgshell-bench-e2e \
+  --client-bin ../build-bench/xgshell \
+  --server-bin ../build-bench/xgshell-server
+```
+
 ## Security model
 
 - **SSH owns trust and login.** XGshell enforces `BatchMode=yes`, blocks SSH forwarding and proxy routes, and never handles passwords or private keys.
@@ -167,3 +183,4 @@ ctest --test-dir ../build-asan --output-on-failure
 | `src/s04/` | Qt 6 window widgets and surface backing store |
 | `include/xgshell/` | Public module headers |
 | `tests/` | Unit tests, wire golden vectors, and private-display integration tests |
+| `benchmarks/` | Optional micro, security red-team, live end-to-end/chaos, and A/B compare tools |

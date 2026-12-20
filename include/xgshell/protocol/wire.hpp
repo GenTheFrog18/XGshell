@@ -67,7 +67,8 @@ constexpr Profile reference_profile{
 
 constexpr Profile goyshell_profile() noexcept {
     auto p = reference_profile;
-    p.slots = 4;
+    p.credit = 4U * 1024U * 1024U;
+    p.slots = 24;
     return p;
 }
 

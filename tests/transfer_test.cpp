@@ -534,6 +534,8 @@ int main() {
         shared_credit_and_pool();
         fair_sender_rotation();
         pipelined_same_source_regions();
+        require(valid_profile(goyshell_profile()) && goyshell_profile().slots == 24 &&
+                goyshell_profile().credit == 4U * 1024U * 1024U, "goyshell high-BDP profile bounds");
         Peers largest(reference_profile, 128ULL * 1024 * 1024);
         transfer_full(largest, 1, 1, 3840, 2160, reference_profile.credit);
         std::cout << "Transferred exact 3840x2160 RGBA fixture through the 2 MiB credit window\n";

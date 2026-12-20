@@ -1,0 +1,541 @@
+#include "proc_probe.hpp"
+#include "stats.hpp"
+
+#include "protocol/bytes.hpp"
+#include "xgshell/protocol/lz4_blocks.hpp"
+#include "xgshell/protocol/session_codec.hpp"
+#include "xgshell/protocol/wire.hpp"
+#include "xgshell/s01/session_supervisor.hpp"
+#include "xgshell/s02/x11_window_observer.hpp"
+#include "xgshell/s03/damage_planner.hpp"
+#include "xgshell/s03/full_capture.hpp"
+
+#include <X11/Xlib.h>
+#undef None
+#undef Status
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace xgshell::bench;
+using namespace xgshell::protocol;
+using namespace xgshell::s02;
+using namespace xgshell::s03;
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+double elapsed_us(Clock::time_point start) noexcept {
+    return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+}
+
+std::string make_terminal_frame(unsigned w, unsigned h) {
+    std::string raw(static_cast<std::size_t>(w) * h * 3, '\x14');
+    for (unsigned y = 20; y + 12 < h; y += 20) {
+        for (unsigned x = 16; x < w - 16; ++x) {
+            if (((x / 7) + (y / 20)) % 3 != 0) {
+                const auto idx = (static_cast<std::size_t>(y) * w + x) * 3;
+                raw[idx] = '\xd8';
+                raw[idx + 1] = '\xe2';
+                raw[idx + 2] = '\xef';
+            }
+        }
+    }
+    return raw;
+}
+
+std::string make_gradient_frame(unsigned w, unsigned h) {
+    std::string raw(static_cast<std::size_t>(w) * h * 3, '\0');
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; ++x) {
+            const auto idx = (static_cast<std::size_t>(y) * w + x) * 3;
+            raw[idx] = static_cast<char>((x * 255) / std::max(1U, w));
+            raw[idx + 1] = static_cast<char>((y * 255) / std::max(1U, h));
+            raw[idx + 2] = static_cast<char>(((x + y) * 127) / std::max(1U, w + h));
+        }
+    }
+    return raw;
+}
+
+std::string make_noise_frame(std::size_t bytes, std::uint64_t seed) {
+    std::string raw(bytes, '\0');
+    std::mt19937_64 rng(seed);
+    std::size_t i = 0;
+    while (i + 8 <= bytes) {
+        const auto v = rng();
+        std::memcpy(raw.data() + i, &v, 8);
+        i += 8;
+    }
+    for (; i < bytes; ++i) raw[i] = static_cast<char>(rng() & 0xff);
+    return raw;
+}
+
+std::string sample_offer_payload() {
+    std::string p;
+    append(p, std::uint64_t{7});
+    append(p, std::uint8_t{2});
+    append(p, std::uint8_t{2});
+    append(p, std::uint16_t{0});
+    append(p, std::uint32_t{4096});
+    append(p, std::uint32_t{60000});
+    append(p, std::uint64_t{1});
+    append(p, std::uint64_t{1});
+    append(p, std::uint64_t{1});
+    append(p, std::uint64_t{3});
+    append(p, std::uint64_t{9});
+    append(p, std::uint32_t{1920});
+    append(p, std::uint32_t{1080});
+    append(p, std::uint8_t{1});
+    append(p, std::uint16_t{2});
+    append(p, std::uint32_t{0});
+    append(p, std::uint32_t{0});
+    append(p, std::uint32_t{100});
+    append(p, std::uint32_t{100});
+    append(p, std::uint32_t{300});
+    append(p, std::uint32_t{1820});
+    append(p, std::uint32_t{980});
+    append(p, std::uint32_t{100});
+    append(p, std::uint32_t{100});
+    append(p, std::uint32_t{300});
+    return p;
+}
+
+std::string sample_input_payload() {
+    std::string p;
+    append(p, std::uint64_t{42});
+    append(p, std::uint64_t{1});
+    append(p, std::uint64_t{1});
+    append(p, std::uint64_t{5});
+    append(p, std::uint8_t{1});
+    append(p, std::uint8_t{1});
+    append(p, std::uint16_t{0});
+    append(p, std::uint32_t{100});
+    append(p, std::uint32_t{200});
+    append(p, std::uint64_t{42});
+    append(p, std::uint16_t{38});
+    append(p, std::uint32_t{0x0061});
+    append(p, std::uint32_t{1});
+    append(p, std::uint8_t{0});
+    return p;
+}
+
+void bench_wire_parse(BenchReport& report) {
+    const auto offer = sample_offer_payload();
+    const auto input = sample_input_payload();
+    const auto caps = core_capabilities | lz4_capability | zstd_capability | pipelined_regions_capability;
+    const auto prof = goyshell_profile();
+
+    for (int w = 0; w < 500; ++w) {
+        auto a = parse_offer(offer, prof, caps);
+        auto b = parse_input(input);
+        do_not_optimize(a);
+        do_not_optimize(b);
+    }
+
+    SampleSeries offer_us;
+    SampleSeries input_us;
+    offer_us.reserve(5000);
+    input_us.reserve(5000);
+    for (int i = 0; i < 5000; ++i) {
+        const auto t0 = Clock::now();
+        auto a = parse_offer(offer, prof, caps);
+        do_not_optimize(a);
+        offer_us.record(elapsed_us(t0));
+
+        const auto t1 = Clock::now();
+        auto b = parse_input(input);
+        do_not_optimize(b);
+        input_us.record(elapsed_us(t1));
+    }
+
+    const auto oq = offer_us.raw_summary();
+    const auto iq = input_us.raw_summary();
+    const double worst_p99 = std::max(oq.p99, iq.p99);
+
+    ScenarioResult sc;
+    sc.name = "M3_wire_parse";
+    sc.profile = "micro";
+    sc.raw_latency = oq;
+    sc.co_latency = iq;
+    sc.metrics["offer_p99_us"] = oq.p99;
+    sc.metrics["input_p99_us"] = iq.p99;
+    sc.detail = "parse_offer + parse_input 5000 iters (us)";
+    report.scenarios.push_back(sc);
+    report.gates.push_back({
+        "PERF-01", "Wire v1 parse_offer/parse_input p99",
+        worst_p99 <= 20.0, worst_p99, 20.0, "us",
+        "offer=" + std::to_string(oq.p99) + "us input=" + std::to_string(iq.p99) + "us"
+    });
+}
+
+void bench_damage_planner(BenchReport& report) {
+    std::vector<Rect> burst64;
+    burst64.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+        burst64.push_back({(i * 29) % 1800, (i * 17) % 1000, 48, 24});
+    }
+    for (int w = 0; w < 200; ++w) {
+        auto p = plan_damage(burst64, 1920, 1080);
+        do_not_optimize(p.rects.size());
+    }
+    SampleSeries plan_us;
+    plan_us.reserve(2000);
+    for (int i = 0; i < 2000; ++i) {
+        const auto t0 = Clock::now();
+        auto p = plan_damage(burst64, 1920, 1080);
+        do_not_optimize(p.rects.size());
+        plan_us.record(elapsed_us(t0));
+    }
+    const auto pq = plan_us.raw_summary();
+
+    const std::vector<Rect> corners{{0, 0, 100, 100}, {1820, 980, 100, 100}};
+    const auto corner_plan = plan_damage(corners, 1920, 1080);
+    std::uint64_t planned_px = 0;
+    for (const auto& r : corner_plan.rects) planned_px += static_cast<std::uint64_t>(r.width) * r.height;
+    const double bbox_px = 1920.0 * 1080.0;
+    const double saved_pct = (1.0 - static_cast<double>(planned_px) / bbox_px) * 100.0;
+
+    ScenarioResult sc;
+    sc.name = "M2_damage_planner";
+    sc.profile = "micro";
+    sc.raw_latency = pq;
+    sc.co_latency = pq;
+    sc.metrics["corner_rects"] = static_cast<double>(corner_plan.rects.size());
+    sc.metrics["corner_bytes_saved_pct"] = saved_pct;
+    sc.detail = "64-rect burst p99 (us) + 1080p opposite corners";
+    report.scenarios.push_back(sc);
+
+    report.gates.push_back({
+        "PERF-02", "plan_damage 64-rect burst p99",
+        pq.p99 <= 100.0, pq.p99, 100.0, "us", "2000 samples after warm-up"
+    });
+    report.gates.push_back({
+        "PERF-03", "Sparse disjoint 100x100x2 on 1080p byte savings",
+        corner_plan.kind == DamagePlan::Kind::Regions && corner_plan.rects.size() == 2 && saved_pct >= 98.0,
+        saved_pct, 98.0, "%", "rects=" + std::to_string(corner_plan.rects.size())
+    });
+}
+
+void bench_codecs(BenchReport& report) {
+    struct Workload {
+        const char* name = nullptr;
+        std::string raw;
+        int iters = 0;
+        bool small_gate = false;
+    };
+    std::vector<Workload> workloads;
+    workloads.push_back({"1080p_terminal", make_terminal_frame(1920, 1080), 30, false});
+    workloads.push_back({"1080p_gradient", make_gradient_frame(1920, 1080), 30, false});
+    workloads.push_back({"1080p_noise_raw_fallback", make_noise_frame(1920U * 1080U * 3U, 1337), 15, false});
+    workloads.push_back({"4k_max_rgba32", make_terminal_frame(3840, 2160) + std::string(3840U * 2160U, '\xff'), 8, false});
+    workloads.push_back({"small_64k_region", make_terminal_frame(160, 130), 300, true});
+    workloads.push_back({"disjoint_100x100x2", make_terminal_frame(200, 100), 300, true});
+
+    ReservationPool pool(160ULL * 1024 * 1024);
+    BlockCompressor comp;
+    BlockDecompressor decomp;
+    double worst_small_decode_p99 = 0.0;
+
+    for (const auto& wl : workloads) {
+        for (MediaCodec codec : {MediaCodec::Lz4, MediaCodec::Zstd}) {
+            if (codec == MediaCodec::Lz4 && !lz4_available()) continue;
+            if (codec == MediaCodec::Zstd && !zstd_available()) continue;
+            const std::string cname = codec == MediaCodec::Zstd ? "zstd" : "lz4";
+
+            auto first = comp.compress(wl.raw, reference_profile.encoded, pool, codec);
+            if (!first) {
+                ScenarioResult sc;
+                sc.name = std::string("M1_codec_") + wl.name + "_" + cname;
+                sc.profile = "micro";
+                sc.metrics["raw_fallback"] = 1.0;
+                sc.metrics["raw_bytes"] = static_cast<double>(wl.raw.size());
+                sc.detail = "fell back to raw (incompressible)";
+                report.scenarios.push_back(sc);
+                continue;
+            }
+            std::string decoded(wl.raw.size(), '\0');
+            for (int w = 0; w < 5; ++w) {
+                auto enc = comp.compress(wl.raw, reference_profile.encoded, pool, codec);
+                do_not_optimize(enc);
+                const bool ok = decomp.decompress(first->bytes, decoded, codec, reference_profile.encoded);
+                do_not_optimize(ok);
+            }
+
+            SampleSeries enc_us;
+            SampleSeries dec_us;
+            enc_us.reserve(static_cast<std::size_t>(wl.iters));
+            dec_us.reserve(static_cast<std::size_t>(wl.iters));
+            bool exact = true;
+            for (int i = 0; i < wl.iters; ++i) {
+                const auto t0 = Clock::now();
+                auto enc = comp.compress(wl.raw, reference_profile.encoded, pool, codec);
+                enc_us.record(elapsed_us(t0));
+                if (!enc) { exact = false; break; }
+
+                const auto t1 = Clock::now();
+                const bool ok = decomp.decompress(enc->bytes, decoded, codec, reference_profile.encoded);
+                dec_us.record(elapsed_us(t1));
+                if (!ok || decoded != wl.raw) { exact = false; break; }
+            }
+
+            const auto eq = enc_us.raw_summary();
+            const auto dq = dec_us.raw_summary();
+            if (wl.small_gate) worst_small_decode_p99 = std::max(worst_small_decode_p99, dq.p99);
+
+            const double raw_mib = static_cast<double>(wl.raw.size()) / (1024.0 * 1024.0);
+            ScenarioResult sc;
+            sc.name = std::string("M1_codec_") + wl.name + "_" + cname;
+            sc.profile = "micro";
+            sc.passed = exact && pool.used() == first->charge.bytes();
+            sc.raw_latency = dq;
+            sc.co_latency = eq;
+            sc.metrics["raw_bytes"] = static_cast<double>(wl.raw.size());
+            sc.metrics["encoded_bytes"] = static_cast<double>(first->bytes.size());
+            sc.metrics["ratio"] = static_cast<double>(wl.raw.size()) / static_cast<double>(first->bytes.size());
+            sc.metrics["enc_mib_s"] = eq.p50 > 0.0 ? raw_mib / (eq.p50 / 1e6) : 0.0;
+            sc.metrics["dec_mib_s"] = dq.p50 > 0.0 ? raw_mib / (dq.p50 / 1e6) : 0.0;
+            sc.detail = "decode p50/p99 in raw_latency (us), encode in co_latency (us)";
+            report.scenarios.push_back(sc);
+        }
+    }
+
+    report.gates.push_back({
+        "PERF-04", "Small-region (<=64 KiB) LZ4/Zstd decode p99",
+        worst_small_decode_p99 <= 500.0, worst_small_decode_p99, 500.0, "us",
+        "max p99 across LZ4 and Zstd small-region workloads"
+    });
+}
+
+void bench_ledger_4k_credit(BenchReport& report) {
+    const auto run_credit = [&](std::uint32_t credit_bytes, const char* label) {
+        auto prof = goyshell_profile();
+        prof.credit = credit_bytes;
+        ReservationPool tx_pool(128ULL * 1024 * 1024);
+        ReservationPool rx_pool(128ULL * 1024 * 1024);
+        SessionCodec server(Role::Server, {core_capabilities, core_capabilities, prof});
+        SessionCodec client(Role::Client, {core_capabilities, core_capabilities, prof});
+        std::string frame;
+        if (server.send_hello(frame) != WireError::None || client.receive(frame) != WireError::None ||
+            client.send_selection(frame) != WireError::None || server.receive(frame) != WireError::None ||
+            server.send_ack(frame) != WireError::None || client.receive(frame) != WireError::None ||
+            server.enable_transfers(tx_pool) != WireError::None ||
+            client.enable_transfers(rx_pool) != WireError::None) {
+            throw std::runtime_error("ledger bench handshake failed");
+        }
+        LaunchRequest launch{1, false, false, false, 3840, 2160, "bench", {}};
+        (void)client.send(Opcode::Launch, payload_for(launch), frame);
+        (void)server.receive(frame);
+        for (std::uint16_t s = 3; s <= 5; ++s) {
+            std::string p;
+            append(p, launch.request);
+            append(p, s);
+            append(p, std::uint16_t{0});
+            (void)server.send(Opcode::Stage, p, frame);
+            (void)client.receive(frame);
+        }
+
+        const std::uint32_t size = 3840U * 2160U * 4U;
+        std::string desc;
+        append(desc, std::uint64_t{1});
+        append(desc, std::uint8_t{1});
+        append(desc, std::uint8_t{0});
+        append(desc, std::uint16_t{0});
+        append(desc, size);
+        append(desc, size);
+        append(desc, std::uint64_t{1});
+        append(desc, std::uint64_t{1});
+        append(desc, std::uint64_t{1});
+        append(desc, std::uint64_t{0});
+        append(desc, std::uint64_t{1});
+        append(desc, std::uint64_t{0});
+        append(desc, std::uint32_t{3840});
+        append(desc, std::uint32_t{2160});
+        append(desc, std::uint32_t{3840U * 4U});
+        append(desc, std::uint8_t{2});
+
+        std::string payload(size, '\x2a');
+        auto charge = tx_pool.reserve(payload.capacity());
+        const auto t0 = Clock::now();
+        (void)server.send_offer(desc, std::move(charge), std::move(payload), frame);
+        (void)client.receive(frame);
+        (void)client.transfers()->reserve_receive(1, 0, [](const MediaOffer&) { return true; });
+        (void)client.send_transfer({Opcode::Admit, 1}, frame);
+        (void)server.receive(frame);
+
+        std::size_t copied = 0;
+        FrameSink sink;
+        sink.begin_chunk = [](const ChunkPrefix&) { return WireError::None; };
+        sink.chunk_data = [&](std::string_view data, bool) {
+            copied += data.size();
+            return WireError::None;
+        };
+        while (copied < size) {
+            std::string_view selected;
+            if (server.select_chunk(1, selected) != WireError::None) break;
+            if (client.receive(selected, sink) != WireError::None) break;
+            (void)server.chunk_written();
+            if (server.transfers()->available() < prof.chunk || copied == size) {
+                (void)client.send_transfer({Opcode::CreditReturn, 1, static_cast<std::uint32_t>(copied)}, frame);
+                (void)server.receive(frame);
+            }
+        }
+        (void)server.send_transfer({Opcode::End, 1, size}, frame);
+        (void)client.receive(frame);
+        (void)server.transfers()->release_object(1);
+        auto backing = rx_pool.reserve(size);
+        (void)client.transfers()->present(1, backing, [](const MediaOffer&) { return true; });
+        (void)client.transfers()->release_object(1);
+        (void)client.send_transfer({Opcode::Settled, 1, size, MediaReason::None, MediaOutcome::Accepted}, frame);
+        (void)server.receive(frame);
+        const double ms = elapsed_us(t0) / 1000.0;
+        const bool ok = copied == size && server.transfers()->available() == credit_bytes &&
+                        client.transfers()->available() == credit_bytes;
+
+        ScenarioResult sc;
+        sc.name = std::string("M3_ledger_4k_") + label;
+        sc.profile = "micro";
+        sc.passed = ok;
+        sc.metrics["elapsed_ms"] = ms;
+        sc.metrics["mib_s"] = ms > 0.0 ? (static_cast<double>(size) / (1024.0 * 1024.0)) / (ms / 1000.0) : 0.0;
+        sc.detail = "3840x2160 RGBA32 through rolling credit window";
+        report.scenarios.push_back(sc);
+    };
+
+    run_credit(131072, "credit_128k");
+    run_credit(2097152, "credit_2m");
+}
+
+void bench_xvfb_capture(BenchReport& report) {
+    auto pattern = (fs::temp_directory_path() / "xgshell-bench-cap.XXXXXX").string();
+    if (!::mkdtemp(pattern.data())) throw std::runtime_error("mkdtemp failed");
+    const fs::path dir(pattern);
+    struct Guard {
+        fs::path d;
+        ~Guard() { std::error_code ec; fs::remove_all(d, ec); }
+    } guard{dir};
+
+    xgshell::s01::SessionResources res;
+    res.runtime_directory = (dir / "xgshell-display").string();
+    res.xauthority = res.runtime_directory + "/authority";
+    res.wm_config = res.runtime_directory + "/openbox.xml";
+    res.private_wm_config = true;
+    xgshell::s01::SessionSupervisor sup(res);
+    std::string sup_err;
+    if (!sup.start_xvfb(1920, 1080, 24, &sup_err) || !sup.wait_for_x_ready(3000, &sup_err) ||
+        !sup.start_openbox(&sup_err) || !sup.wait_for_wm_ready(3000, &sup_err)) {
+        throw std::runtime_error("start private Xvfb for capture microbench: " + sup_err);
+    }
+    ::setenv("XAUTHORITY", sup.resources().xauthority.c_str(), 1);
+    Display* app_disp = XOpenDisplay(sup.resources().display.c_str());
+    if (!app_disp) throw std::runtime_error("open fixture display");
+    const Window win = XCreateSimpleWindow(app_disp, DefaultRootWindow(app_disp), 0, 0, 1920, 1080, 0, 0, 0x102030);
+    XStoreName(app_disp, win, "CaptureBench");
+    XMapWindow(app_disp, win);
+    XSync(app_disp, False);
+
+    auto obs = X11WindowObserver::open(sup.resources().display.c_str());
+    if (!obs) throw std::runtime_error("connect observer");
+    std::uint64_t lid = 0;
+    std::uint64_t epoch = 0;
+    for (int i = 0; i < 80 && !lid; ++i) {
+        (void)obs->poll();
+        for (const auto& rec : obs->registry().live_records()) {
+            if (rec.observation.xid == win && rec.observation.mapped && rec.state == WindowState::Normal) {
+                lid = rec.lifetime_id;
+                epoch = rec.geometry_epoch;
+            }
+        }
+        if (!lid) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (!lid) throw std::runtime_error("benchmark window not discovered");
+
+    ReservationPool pool(128ULL * 1024 * 1024);
+    CaptureStatus cap_status{};
+    auto cap = FullCapture::open(*obs, pool, cap_status);
+    if (!cap) throw std::runtime_error("open capture");
+    (void)cap->track_damage(lid, epoch);
+    const GC gc = XCreateGC(app_disp, win, 0, nullptr);
+
+    for (auto pref : {ReadPreference::PreferSharedMemory, ReadPreference::GetImageOnly}) {
+        const char* mode = pref == ReadPreference::PreferSharedMemory ? "shm" : "fallback";
+        SampleSeries full_us;
+        SampleSeries sparse_us;
+        for (int i = 0; i < 20; ++i) {
+            const auto t0 = Clock::now();
+            auto res_full = cap->capture(lid, epoch, pref);
+            const double dt = elapsed_us(t0);
+            if (i >= 3 && res_full.image) full_us.record(dt);
+        }
+        for (int i = 0; i < 40; ++i) {
+            XSetForeground(app_disp, gc, static_cast<unsigned long>(0x204000 + i * 3));
+            XFillRectangle(app_disp, win, gc, 0, 0, 100, 100);
+            XSetForeground(app_disp, gc, static_cast<unsigned long>(0x402000 + i * 5));
+            XFillRectangle(app_disp, win, gc, 1820, 980, 100, 100);
+            XSync(app_disp, False);
+            (void)obs->poll();
+            const auto t0 = Clock::now();
+            auto res_delta = cap->capture_changes(lid, epoch);
+            const double dt = elapsed_us(t0);
+            if (i >= 5 && res_delta.image) sparse_us.record(dt);
+        }
+        ScenarioResult sc;
+        sc.name = std::string("M4_xvfb_capture_") + mode;
+        sc.profile = "micro";
+        sc.passed = full_us.raw_size() > 0 && sparse_us.raw_size() > 0 && pool.used() == 0;
+        sc.raw_latency = sparse_us.raw_summary();
+        sc.co_latency = full_us.raw_summary();
+        sc.detail = "sparse 100x100x2 in raw_latency (us), full 1080p in co_latency (us)";
+        report.scenarios.push_back(sc);
+    }
+
+    XFreeGC(app_disp, gc);
+    XCloseDisplay(app_disp);
+    (void)sup.stop_ordered(1000, 1000);
+    (void)sup.cleanup_owned_files();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        std::string out_dir;
+        std::string revision = "goyshell";
+        for (int i = 1; i + 1 < argc; i += 2) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--out-dir") out_dir = argv[i + 1];
+            else if (arg == "--revision") revision = argv[i + 1];
+        }
+        BenchReport report;
+        report.suite = "micro";
+        report.revision = revision;
+        report.environment = host_environment_summary();
+
+        bench_wire_parse(report);
+        bench_damage_planner(report);
+        bench_codecs(report);
+        bench_ledger_4k_credit(report);
+        bench_xvfb_capture(report);
+
+        std::cout << report.to_markdown() << '\n';
+        if (!out_dir.empty()) {
+            fs::create_directories(out_dir);
+            (void)write_text_file(out_dir + "/summary.json", report.to_json());
+            (void)write_text_file(out_dir + "/metrics.csv", report.to_csv());
+            (void)write_text_file(out_dir + "/verdict.md", report.to_markdown());
+            (void)write_text_file(out_dir + "/environment.txt", report.environment + "\n");
+        }
+        return report.all_passed() ? 0 : 1;
+    } catch (const std::exception& err) {
+        std::cerr << "micro_bench error: " << err.what() << '\n';
+        return 1;
+    }
+}
