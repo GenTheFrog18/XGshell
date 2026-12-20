@@ -29,7 +29,7 @@ Same 4-core Linux machine, back-to-back runs.
 | Memory growth (1,500 updates) | 132 MiB | **0 KiB/update** | No leak |
 | All 24 speed and safety tests | 17 / 24 | **24 / 24** | All pass |
 
-More details in the [branch report](docs/GOYSHELL-REPORT.md) and [security audit](docs/security/SECURITY-REPORT.md).
+More details in the [branch report](docs/GOYSHELL-REPORT.md), [commit-by-commit speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md), and [security audit](docs/security/SECURITY-REPORT.md).
 
 ## Install
 
@@ -96,10 +96,10 @@ cmake --build ../build-bench -j
 ../build-bench/xgshell-bench-e2e --client-bin ../build-bench/xgshell --server-bin ../build-bench/xgshell-server
 ```
 
-If a window does not open, run `xgshell` from your desktop terminal, not a plain SSH shell. If SSH blocks login, run `ssh -G DEST` and turn off forwarding, proxy, or custom commands for that host. If a window looks stuck, press `Ctrl+Shift+F5`.
+If a window does not open, run `xgshell` inside your Linux desktop terminal. If SSH blocks login, run `ssh -G DEST` and turn off forwarding, proxy, or custom commands for that host. If a window looks stuck, press `Ctrl+Shift+F5`.
 
 ## Docs
 
-Check [docs/GOYSHELL-REPORT.md](docs/GOYSHELL-REPORT.md), [docs/security/SECURITY-REPORT.md](docs/security/SECURITY-REPORT.md), [docs/performance.md](docs/performance.md), and [SECURITY.md](SECURITY.md).
+Check [docs/GOYSHELL-REPORT.md](docs/GOYSHELL-REPORT.md), [docs/BENCHMARK-WALKTHROUGH.md](docs/BENCHMARK-WALKTHROUGH.md), [docs/security/SECURITY-REPORT.md](docs/security/SECURITY-REPORT.md), [docs/performance.md](docs/performance.md), and [SECURITY.md](SECURITY.md).
 
 Standards used here are [ISO C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines), [SEI CERT C++](https://wiki.sei.cmu.edu/confluence/display/cplusplus), [OpenSSF Hardening Guide](https://best.openssf.org/Compiler-Hardening-Guides/Compiler-Options-Hardening-Guide-for-C-and-C++.html), [NASA/JPL Power of 10](https://en.wikipedia.org/wiki/The_Power_of_10:_Rules_for_Developing_Safety-Critical_Code), [Google Engineering Practices](https://google.github.io/eng-practices/), [FIRST CVSS v4.0](https://www.first.org/cvss/v4.0/specification-document), [MITRE CWE Top 25](https://cwe.mitre.org/top25/), [OWASP ASVS v5.0](https://owasp.org/www-project-application-security-verification-standard/), [OWASP Threat Modeling](https://owasp.org/www-community/Threat_Modeling), and [NIST SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final).

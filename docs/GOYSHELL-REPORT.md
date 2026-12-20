@@ -47,4 +47,4 @@ Same 4-core Linux machine, back-to-back runs.
 4. Ready-to-install packages for Debian, Ubuntu, and Arch Linux.
 5. Optional fast-motion video mode for 3D or video apps while keeping exact pixels as default.
 
-Other docs are [README.md](../README.md), [security audit](security/SECURITY-REPORT.md), and [live stats](performance.md).
+Other docs are [README.md](../README.md), [commit-by-commit speed walkthrough](BENCHMARK-WALKTHROUGH.md), [security audit](security/SECURITY-REPORT.md), and [live stats](performance.md).
