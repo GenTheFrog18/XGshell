@@ -74,8 +74,7 @@ public:
     // Report the leader status once the whole owned application group has exited.
     bool application_outcome(std::optional<ApplicationExit>& status, std::string* error = nullptr) const;
 
-    // Start only the session-owned infrastructure. These methods never use a
-    // shell and never consult or modify the user's normal desktop settings.
+    // Starts isolated session processes without using a shell or desktop config.
     bool start_xvfb(unsigned width, unsigned height, unsigned depth,
                     std::string* error = nullptr);
     // The supervised startup can be canceled while a display child is waiting.
@@ -90,8 +89,7 @@ public:
     bool launch_application(const std::vector<std::string>& argv,
                             std::string* error = nullptr);
 
-    // Stop in the approved app-group -> WM -> Xvfb order. A TERM grace period
-    // is followed by KILL only for the same verified process identity.
+    // Stops app group, then WM, then Xvfb using TERM then KILL on verified PIDs.
     StopReport stop_ordered(unsigned term_grace_ms = 5000,
                             unsigned kill_grace_ms = 1000);
 

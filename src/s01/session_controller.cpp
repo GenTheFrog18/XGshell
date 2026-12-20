@@ -188,8 +188,7 @@ void SessionController::receive(std::string_view bytes, Deadline now) {
     if (ended_) return;
     FrameSink sink;
     sink.header = [&](const Header& header) {
-        // An ACK (or LAUNCH) cannot legitimately arrive before its prerequisite
-        // is fully written. Codec state alone advances when a frame is queued.
+        // Reject peer ACK/LAUNCH if its required outgoing frame has not finished writing yet.
         for (const auto& pending : output_) {
             if (needs_publication(pending.opcode, header.opcode)) return WireError::InvalidState;
         }
@@ -239,8 +238,7 @@ WireError SessionController::handle(const Header& header, std::string_view paylo
         const auto serial = reader.u64(), nonce = reader.u64();
         if (challenge_ && challenge_->published && serial == challenge_->id &&
             nonce == challenge_->nonce && now < challenge_->due) {
-            // Include local scheduling and SSH buffering. Only a matching
-            // timely reply can contribute a round trip.
+            // Measure full round trip only on a timely reply matching the active nonce.
             traffic_.last_round_trip = now - (challenge_->due - timing_.pong_deadline);
             ++traffic_.replies;
             challenge_.reset();
@@ -331,8 +329,7 @@ void SessionController::tick(Deadline now) {
             fail(SessionFailure::Resource, true, now);
             return;
         }
-        // The deadline starts at selection for service, before any bytes reach
-        // SSH. Waiting for a writable pipe never extends the peer deadline.
+        // Start peer timeout at scheduling time so local pipe backpressure never stretches it.
         ++traffic_.challenges;
         challenge_ = Challenge{++serial_, nonce, now + timing_.pong_deadline};
         std::string payload;
@@ -433,8 +430,7 @@ bool SessionController::media_control(const MediaControl& control, Deadline now)
 }
 
 bool SessionController::schedule_media(Deadline now) {
-    // Queued controls keep publication order. A committed chunk always
-    // finishes first, so its remaining bytes cannot be interleaved.
+    // Control frames keep queue order while an active chunk finishes without interleaving.
     if (!outgoing().empty() || stopping() || ended_ || !transfers()) return false;
     const auto chunk = transfers()->next_ready_chunk(last_media_turn_);
     if (!chunk || !select_media(chunk->transfer, now)) return false;
@@ -451,8 +447,7 @@ bool SessionController::select_media(std::uint64_t id, Deadline now) {
 
 void SessionController::media_failure(std::uint16_t code, Deadline now) {
     fail(SessionFailure::Protocol, true, now, code);
-    // Unsettled media cannot be followed by a clean EXIT. Close the stream
-    // after best effort ERROR while the runtime owner performs local cleanup.
+    // End with best-effort ERROR when media cannot settle cleanly; runtime cleans up locally.
     ended_ = true;
 }
 

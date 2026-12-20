@@ -135,8 +135,7 @@ std::string bounded_text(const unsigned char* data, unsigned long count) {
 X11WindowObserver::X11WindowObserver(Display* display, WindowRegistry registry)
     : display_(display), registry_(std::move(registry)) {
     root_ = DefaultRootWindow(display_);
-    // The connection is terminal on I/O failure, but the server loop still
-    // needs to stop its children and remove the private runtime.
+    // Flag disconnect without aborting so the server can stop children and clean up files.
     XSetIOErrorExitHandler(display_, [](Display*, void* data) {
         *static_cast<bool*>(data) = true;
     }, &connection_lost_);
@@ -240,8 +239,7 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
         observation.input_only = attributes.c_class == InputOnly;
         observation.in_client_list = clients_.count(xid) != 0;
         observation.mapped = attributes.map_state == IsViewable;
-        // Hidden WM helper windows can also set override-redirect. A new
-        // unlisted surface becomes a candidate when it is actually viewable.
+        // Ignore hidden WM helper windows until an unlisted override-redirect surface maps.
         if (observation.input_only ||
             (!previous && !observation.in_client_list &&
              (!observation.override_redirect || !observation.mapped))) return {};
@@ -291,8 +289,7 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
                          else if (state == 3) observation.wm_state = WmState::Iconic;
                      });
 
-        // Openbox may remove WM_STATE on withdrawal. Require the missing list
-        // entry and unmapped client to agree with a withdrawal or reparent event.
+        // Openbox can drop WM_STATE on withdrawal; require corroborating unmap or reparent evidence.
         if (previous && !observation.in_client_list && attributes.map_state == IsUnmapped &&
             observation.wm_state == WmState::Unknown &&
             (withdrawal_hints_.count(xid) ||
@@ -493,8 +490,7 @@ bool X11WindowObserver::poll(std::string* error) {
         sampled.emplace_back(*it, read_observation(*it));
         if (!healthy()) return false;
     }
-    // Reply reads can bring in a late DestroyNotify. Keep the dirty set until
-    // that event is applied so an old lifetime cannot receive a new snapshot.
+    // Apply any newly queued DestroyNotify before committing sampled observations.
     if (XEventsQueued(display_, QueuedAlready) != 0) return true;
 
     for (const auto& [xid, observation] : sampled) {
@@ -507,12 +503,10 @@ bool X11WindowObserver::poll(std::string* error) {
         const auto owner = observation->transient_for;
         if (owner != 0 && !registry_.find(owner)) unresolved_owners_[xid] = owner;
         else unresolved_owners_.erase(xid);
-        // A map or resize can replace backing even if several events leave the
-        // final sampled rectangle and visibility unchanged.
+        // Map or resize can replace window backing even if final bounds look unchanged.
         registry_.reconcile(*observation, backing_changed);
     }
-    // Once a new owner resolves a discovery-order gap, only refresh its
-    // waiting children. The registry still decides whether a hint is stale.
+    // Refresh waiting children once a previously missing transient owner appears.
     for (auto it = unresolved_owners_.begin(); it != unresolved_owners_.end();) {
         if (registry_.find(it->second)) {
             dirty_.insert(it->first);

@@ -103,8 +103,7 @@ ProcessStat proc_stat(const std::filesystem::path& path) {
     return result;
 }
 
-// Only inspect membership of the still-pinned private group. Other processes
-// are never signaled or reaped based on this snapshot.
+// Inspect only the pinned private process group; never signal or reap outside it.
 bool group_has_live_members(pid_t group, std::error_code& error) {
     const std::filesystem::directory_iterator end;
     for (std::filesystem::directory_iterator it("/proc", error); !error && it != end;
@@ -267,8 +266,7 @@ std::optional<StopIssue> stop_child(OwnedProcess& child, unsigned term_ms, unsig
         siginfo_t info{};
         std::string error;
         if (!wait_info(child.pid, info, &error)) return issue(StopFailure::OwnershipLost, error);
-        // Keep the leader waitable until the last signal. Its PID cannot be
-        // reused during TERM/KILL even if the application exits first.
+        // Keep leader unreaped until signals finish so the OS cannot reuse its PID.
         const pid_t target = group ? -child.pgid : child.pid;
         if (::kill(target, SIGTERM) < 0 && errno != ESRCH) {
             return issue(StopFailure::SignalFailed, std::strerror(errno));
@@ -293,8 +291,7 @@ std::optional<StopIssue> stop_child(OwnedProcess& child, unsigned term_ms, unsig
 
     if (group) {
         const auto deadline = Clock::now() + std::chrono::milliseconds(kill_ms);
-        // Drain adopted children by group. No signals are sent after the
-        // leader is reaped, even if a child appeared during the final scan.
+        // Reap remaining group members without sending signals after leader reap.
         for (;;) {
             const pid_t waited = ::waitpid(-child.pgid, nullptr, WNOHANG);
             if (waited < 0 && errno == ECHILD) break;

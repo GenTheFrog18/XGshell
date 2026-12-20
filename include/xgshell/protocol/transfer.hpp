@@ -75,17 +75,14 @@ struct TransferProgress {
     bool barrier;
 };
 
-// Only the connection owner mutates a ledger. Retained reservations can be
-// released by worker threads. The pool must also charge active consumer owners.
+// Only the connection owner mutates a ledger; reservations may be freed on worker threads.
 class TransferLedger {
 public:
     TransferLedger(Role local, Profile profile, std::uint64_t enabled, ReservationPool pool);
     TransferLedger(const TransferLedger&) = delete;
     TransferLedger& operator=(const TransferLedger&) = delete;
 
-    // OFFER is validated and copied into the ledger before publication. The server
-    // passes the reservation backing its immutable object. The client reserves
-    // its assembly, output and any other overlapping owners before sending ADMIT.
+    // Validates and stores OFFER; server passes object charge, client reserves before ADMIT.
     WireError offer(std::string_view payload, Reservation sender_object = {},
                     std::string sender_bytes = {});
     WireError reserve_receive(std::uint64_t id, std::uint64_t scratch_and_overlap,
@@ -93,8 +90,7 @@ public:
     Reservation hold_object(std::uint64_t id) const;
     const MediaOffer* descriptor(std::uint64_t id) const;
     std::string_view offer_payload(std::uint64_t id) const;
-    // Release after destroying local object buffers. The sender calls this
-    // after writing its terminal barrier.
+    // Call after freeing local buffers (sender calls this after writing End/Abort).
     WireError release_object(std::uint64_t id);
 
     WireError control(const MediaControl& message);
@@ -111,9 +107,7 @@ public:
     bool discarding(std::uint64_t id) const;
     std::optional<TransferProgress> progress(std::uint64_t id) const;
 
-    // The consumer owner supplies a separate charge for retained pixels and one
-    // synchronous recheck-and-commit operation. Callbacks must not reenter the ledger.
-    // The record stays fenced if the callback declines or cancellation won.
+    // Consumer passes a backing charge and commit callback; callback must not reenter ledger.
     WireError present(std::uint64_t id, const Reservation& consumer,
                       const std::function<bool(const MediaOffer&)>& commit);
 

@@ -144,8 +144,7 @@ std::string payload_for(const MediaControl& message) {
 TransferLedger::TransferLedger(Role local, Profile profile, std::uint64_t enabled, ReservationPool pool)
     : local_(local), profile_(profile), enabled_(enabled), pool_(std::move(pool)) {
     if (!valid_profile(profile_)) return;
-    // The sender charges both temporary serialization and the single selected
-    // frame. The receiver charges a fixed flow-control staging window.
+    // Server charges one scratch plus selected chunk; client charges its credit window.
     const auto staging = local_ == Role::Server
         ? 2U * (profile_.chunk + chunk_prefix_size + header_size) : profile_.credit;
     staging_ = pool_.reserve(staging);

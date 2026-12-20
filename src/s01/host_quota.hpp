@@ -7,8 +7,7 @@ namespace xgshell::s01 {
 constexpr unsigned local_media_mib = 160;
 constexpr unsigned remote_media_mib = 128;
 constexpr unsigned capture_media_mib = 80;
-// Include a finite allowance for control queues and other tracked data
-// outside the explicit media pools. These are provisional ceilings.
+// Per-session memory ceilings including control queues and tracked media pools.
 constexpr unsigned local_quota_mib = local_media_mib + 16;
 constexpr unsigned remote_quota_mib = remote_media_mib + capture_media_mib + 16;
 

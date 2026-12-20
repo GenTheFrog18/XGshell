@@ -73,9 +73,7 @@ bool valid_wm_config(const fs::path& path) {
 }
 
 bool write_authority(int fd, std::string* error) {
-    // Xauthority encodes the family and field lengths as big-endian 16-bit
-    // values. FamilyWild selects this session's cookie before we know its
-    // display number. Only the private file carries this credential.
+    // Write one big-endian FamilyWild MIT-MAGIC-COOKIE-1 record for this private display.
     constexpr unsigned char header[] = {
         0xff, 0xff, 0, 0, 0, 0, 0, 18,
         'M', 'I', 'T', '-', 'M', 'A', 'G', 'I', 'C', '-', 'C', 'O', 'O', 'K', 'I', 'E', '-', '1',

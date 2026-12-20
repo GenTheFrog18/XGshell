@@ -470,8 +470,7 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
             check(event.body[16] == 0, "real first content startup ACK");
             std::unique_ptr<Display, decltype(&XCloseDisplay)> draw(XOpenDisplay(nullptr), XCloseDisplay);
             check(static_cast<bool>(draw), "inspect actual local X11 pixels");
-            // A native window may retire between two fixture observations.
-            // Let polling fail normally and unwind the owned display on timeout.
+            // Let polling fail naturally if a fixture window retires mid-check.
             const auto default_x_error = XSetErrorHandler([](Display*, XErrorEvent* error) {
                 if (error->error_code == BadWindow || error->error_code == BadMatch) return 0;
                 std::cerr << "unexpected X11 fixture error " << +error->error_code << std::endl;
@@ -581,8 +580,7 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
             }
         } else {
             check(event.body[16] == 1, "missing or invalid pixels cannot satisfy startup");
-            // The invalid-image peer sends EXIT only after receiving a rejected settlement.
-            // A transport failure or a timeout must not satisfy either negative case.
+            // Require explicit rejected settlement before EXIT; timeouts do not count as passing.
             Reader details(std::string_view(event.body).substr(17));
             const auto code = details.u16();
             const auto detail = details.counted();

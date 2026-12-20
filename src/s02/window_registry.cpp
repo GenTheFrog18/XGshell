@@ -97,8 +97,7 @@ WindowRole WindowRegistry::classify(const WindowObservation& observation) {
         case RemoteType::Tooltip:
             return WindowRole::Tooltip;
         default:
-            // A root-level untyped or contradictory override-redirect window
-            // remains uncounted until independent corroboration exists.
+            // Leave untyped override-redirect windows uncounted until corroborated.
             return WindowRole::Unknown;
         }
     }
@@ -138,8 +137,7 @@ WindowState WindowRegistry::state_for(const WindowObservation& observation,
     case WmState::Withdrawn: return WindowState::Withdrawn;
     case WmState::Normal: return WindowState::Normal;
     case WmState::Unknown:
-        // A mapped client without WM_STATE metadata is provisional. Keep it
-        // visible to diagnostics but do not silently count it as managed.
+        // Keep mapped clients without WM_STATE provisional instead of counting them.
         return WindowState::Discovered;
     }
     return WindowState::Discovered;
@@ -178,8 +176,7 @@ void WindowRegistry::reconcile(const WindowObservation& observed, bool backing_c
         if (detached_owners_.count(observation.xid)) {
             observation.transient_for = 0;
         } else if (!live_.count(owner)) {
-            // Discovery can deliver the child first. Publish no owner until
-            // it is observed, and pin a stale hint if we saw that owner die.
+            // Hold owner unset until observed, and pin hints whose owner already died.
             if (std::find(recent_retirements_.begin(), recent_retirements_.end(), owner) !=
                 recent_retirements_.end()) {
                 detached_owners_[observation.xid] = owner;
@@ -219,8 +216,7 @@ void WindowRegistry::reconcile(const WindowObservation& observed, bool backing_c
     const Rect old_geometry = next.observation.geometry;
     next.observation = observation;
     next.role = classify(observation);
-    // Missing list membership alone can be a WM transition. Keep the known
-    // role so explicit WM_STATE withdrawal can still be reconciled.
+    // Keep the prior role across WM client-list transitions so withdrawal still reconciles.
     if (next.role == WindowRole::Unknown && is_managed_role(old_role) &&
         !observation.in_client_list && !observation.override_redirect && !observation.input_only &&
         observation.type != RemoteType::Dock && observation.type != RemoteType::Desktop &&
@@ -228,17 +224,14 @@ void WindowRegistry::reconcile(const WindowObservation& observed, bool backing_c
         next.role = old_role;
     }
     next.state = state_for(observation, next.role);
-    // Missing WM_STATE during a property/reparent race is not proof of
-    // withdrawal. Preserve a previously counted live state until a later
-    // observation supplies explicit contrary evidence.
+    // Keep prior live state if WM_STATE briefly disappears during a reparent race.
     if (observation.wm_state == WmState::Unknown &&
         (old_state == WindowState::Normal || old_state == WindowState::Iconic) &&
         next.role == old_role) {
         next.state = old_state;
     }
     next.counted = is_counted(next.role, next.state);
-    // A resumed lifetime needs a fresh capture even when its rectangle is
-    // unchanged. A new parent also changes the rectangle's coordinate context.
+    // Reparenting changes coordinate origin even when size stays identical.
     const bool geometry_changed = old_geometry != next.observation.geometry ||
                                   old_observation.parent != next.observation.parent;
     const bool role_changed = old_role != next.role;

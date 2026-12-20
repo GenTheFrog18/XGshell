@@ -173,8 +173,7 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
             }
         }
         if (!terminal_queued && launch.request.debug && !state.diagnostic.empty()) {
-            // Drop diagnostics under backpressure. Startup and terminal
-            // outcomes are kept ahead of optional background messages.
+            // Drop optional debug lines under backpressure to protect startup and exit frames.
             if (initial && !initial->pending()) initial->send(diagnostic(state.diagnostic));
             if (attached && attachment_active && !attached->pending()) {
                 attached->send(diagnostic(state.diagnostic));
@@ -275,8 +274,7 @@ int worker_main(int fd, const std::string& config) {
     ::umask(0077);
     Fd inherited(fd);
     if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || !trusted_peer(fd, ::geteuid()) || !install_handlers()) return 1;
-    // A socketpair is private by construction. Refuse a pathname listener or
-    // a manually supplied connection on the internal entry point.
+    // Require an unnamed socketpair so external pathname sockets cannot attach here.
     sockaddr_storage here{}, there{};
     socklen_t local_size = sizeof(here), peer_size = sizeof(there);
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&here), &local_size) != 0 ||

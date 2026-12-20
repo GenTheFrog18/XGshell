@@ -74,9 +74,7 @@ int take_quota(unsigned mib, int directory) {
         return -1;
     }
 
-    // Byte zero serializes all-or-nothing admission. Other bytes represent
-    // fixed-size units. OFD locks belong to this open file description, so
-    // the kernel releases them on last close without a PID or stale record.
+    // Byte 0 serializes claims; bytes 1..N hold unit OFD locks freed automatically on close.
     const auto until = std::chrono::steady_clock::now() + 100ms;
     while (change_lock(fd, F_WRLCK, 0) != 0) {
         if (!busy() || std::chrono::steady_clock::now() >= until) {

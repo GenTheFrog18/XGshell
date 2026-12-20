@@ -19,8 +19,7 @@ struct SshResult {
     const char* detail = "";
 };
 
-// The optional config path is a trusted local setting. It is never supplied by
-// the remote endpoint. The deadline includes effective-config evaluation.
+// Config path is local-only and never remote; deadline covers ssh -G inspection too.
 class SshChannel {
 public:
     static std::unique_ptr<SshChannel> open(std::string_view destination, Deadline deadline,
@@ -60,13 +59,11 @@ struct BootstrapResult {
     std::optional<PeerError> peer;
 };
 
-// Ok means the validated LAUNCH went onto the stream, before any application
-// startup or first-content result. The worker retains the negotiated codec.
+// Ok means LAUNCH reached the stream; caller keeps the negotiated codec.
 BootstrapResult send_remote_launch(SshChannel& channel, protocol::SessionCodec& codec,
                                    const protocol::LaunchRequest& launch, Deadline deadline);
 
-// Handoff for the remote session controller. The caller owns nonblocking stdin
-// and stdout descriptors and handles SIGPIPE for its process.
+// Caller owns nonblocking stdio descriptors and ignores SIGPIPE.
 BootstrapResult read_remote_launch(int input, int output, protocol::SessionCodec& codec,
                                    protocol::LaunchRequest& launch, Deadline deadline);
 

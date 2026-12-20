@@ -91,8 +91,7 @@ WireError SessionCodec::allow(Opcode opcode, Role sender) const {
             ? WireError::None : invalid;
     }
     if (phase_ == SessionPhase::Stopping) {
-        // The peer may have published lifecycle or an offer before seeing our
-        // STOP. A client can drain/reject those without opening new media.
+        // Drain or reject peer frames already in flight when STOP crosses the wire.
         if (local_ == Role::Client && sender == Role::Server && transfers_ &&
             (opcode == Opcode::Offer || opcode == Opcode::Stage || opcode == Opcode::WindowCreate ||
              opcode == Opcode::WindowGeometry || opcode == Opcode::WindowDestroy ||
@@ -107,8 +106,7 @@ WireError SessionCodec::allow(Opcode opcode, Role sender) const {
     if (opcode == Opcode::Stage || opcode == Opcode::Stop || opcode == Opcode::Exit) return WireError::None;
     if (stage_ < 4) return invalid;
 
-    // Media and its control traffic must work while the first image is still
-    // pending. User input from this client waits for local GUI acceptance.
+    // Media flows before the first frame commits, while user input waits for local GUI display.
     if (ordinary_control(opcode) &&
         (stage_ < 5 || (local_ == Role::Client && sender == local_ && !local_content_accepted_))) {
         return invalid;

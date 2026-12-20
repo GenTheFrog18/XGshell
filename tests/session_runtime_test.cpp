@@ -285,8 +285,7 @@ void verify_observer(const std::string& display, const std::string& authority,
                        !observer->registry().find(popup); }, "destroy events did not retire windows");
     check(!observer->request_close(first.lifetime_id), "retired ID still accepted a close request");
 
-    // Feed an obsolete WM list entry on the disposable display so that
-    // querying it produces a real BadWindow rather than a synthetic event.
+    // Feed an obsolete client-list XID to trigger a real X11 BadWindow reply.
     const Atom client_list = XInternAtom(connection, "_NET_CLIENT_LIST", False);
     const Window stale = XCreateSimpleWindow(connection, root, 0, 0, 1, 1, 0, 0, 0);
     XDestroyWindow(connection, stale);

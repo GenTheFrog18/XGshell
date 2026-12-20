@@ -19,8 +19,7 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
                  int log_fd, int display_fd, std::string* error,
                  const ChildStreams* streams = nullptr);
 
-// Observe exit without releasing the child's PID. The supervisor is its sole reaper.
-// Check only after observing the application leader exit without reaping it.
+// Inspect child exit without reaping so the supervisor stays the sole reaper.
 std::optional<bool> application_group_empty(const OwnedProcess& leader);
 bool child_exit(const OwnedProcess& child, std::optional<int>& status, std::string* error);
 bool child_outcome(const OwnedProcess& child, std::optional<ApplicationExit>& status, std::string* error);

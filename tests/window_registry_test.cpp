@@ -67,8 +67,7 @@ void verify_owner_reuse() {
           "A newly observed dangling hint must be cleared");
     registry.destroy(late_dialog.xid);
 
-    // Age the former owner's ID out of the fixed retirement history. The
-    // surviving dialog must still remember that its own hint is stale.
+    // Evict the dead owner from retirement history and verify the dialog stays detached.
     for (Xid xid = 1000; xid < 2024; ++xid) {
         auto temporary = owner;
         temporary.xid = xid;

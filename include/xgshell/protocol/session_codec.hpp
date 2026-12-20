@@ -8,8 +8,7 @@ namespace xgshell::protocol {
 
 enum class SessionPhase { Intro, Selection, Confirmation, Negotiated, Launching, Stopping, Ended };
 
-// Shared by both protocol endpoints. The transport sends handshake frames
-// explicitly so a peer cannot advance by guessing an unsent acknowledgment.
+// Send handshake frames explicitly so peers cannot skip ahead before acknowledgment.
 class SessionCodec {
 public:
     SessionCodec(Role local, Hello capabilities, std::optional<Profile> preferred = std::nullopt);
@@ -23,13 +22,11 @@ public:
     WireError send_offer(std::string_view descriptor, Reservation object, std::string bytes,
                          std::string& frame);
     WireError send_transfer(const MediaControl& message, std::string& frame);
-    // Selection charges the whole chunk and returns a view into codec-owned
-    // storage. The writer must finish it before marking completion.
+    // Charges one full chunk in codec storage; finish writing it before marking done.
     WireError select_chunk(std::uint64_t id, std::string_view& frame);
     WireError chunk_written();
 
-    // Media chunk callbacks synchronously copy into already reserved assembly.
-    // The codec discards canceled bytes without passing them to the application.
+    // Chunk callbacks copy into reserved memory; canceled bytes are dropped here.
     WireError receive(std::string_view bytes, const FrameSink& application = {});
     WireError finish();
 

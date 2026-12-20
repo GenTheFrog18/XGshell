@@ -6,8 +6,7 @@
 
 namespace xgshell::s01::local {
 
-// Only numeric observations cross the private socket. Percentiles are computed
-// by the observer, never in the GUI or protocol event loops.
+// Send raw numeric counters over IPC; observer computes percentiles off the hot loops.
 struct Samples {
     std::uint64_t total = 0;
     std::array<std::uint64_t, 128> us{};

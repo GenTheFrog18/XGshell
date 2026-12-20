@@ -26,8 +26,7 @@ struct Shape {
     std::uint32_t maximum;
 };
 
-// The header admission table is independent of payload parsing so invalid
-// directions, unknown opcodes and oversized bodies fail before buffering.
+// Reject bad directions, unknown opcodes, and oversized frames before buffering bytes.
 constexpr Shape shapes[] = {
     {Opcode::Hello, Direction::Server, 72, 72},
     {Opcode::Select, Direction::Client, 132, 132},
@@ -116,6 +115,28 @@ bool valid_arg(std::string_view value) {
     return value.size() <= 16384 && value.find('\0') == std::string_view::npos;
 }
 
+bool valid_executable(std::string_view executable, bool absolute) {
+    if (executable.empty() || !valid_arg(executable)) return false;
+    for (const unsigned char byte : executable) {
+        if (byte < 0x20 || byte == 0x7f) return false;
+    }
+    if (!absolute) {
+        return executable != "." && executable != ".." &&
+               executable.find('/') == std::string_view::npos;
+    }
+    if (executable.front() != '/' || executable.back() == '/') return false;
+    std::size_t pos = 1;
+    while (pos < executable.size()) {
+        const auto slash = executable.find('/', pos);
+        const auto part = slash == std::string_view::npos
+            ? executable.substr(pos) : executable.substr(pos, slash - pos);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
 bool valid_text(std::string_view text) {
     if (text.size() > 4096) return false;
     std::size_t i = 0;
@@ -130,8 +151,7 @@ bool valid_text(std::string_view text) {
         else return false;
         if (extra > text.size() - i) return false;
         const auto next = static_cast<unsigned char>(text[i]);
-        // These bounds exclude overlong sequences, surrogates and values
-        // beyond Unicode's maximum before checking the remaining octets.
+        // Reject overlong UTF-8, surrogates, and code points past U+10FFFF.
         if ((first == 0xe0 && next < 0xa0) || (first == 0xed && next > 0x9f) ||
             (first == 0xf0 && next < 0x90) || (first == 0xf4 && next > 0x8f)) return false;
         for (unsigned j = 0; j < extra; ++j) {
@@ -345,10 +365,7 @@ WireError decode_launch(std::string_view bytes, const Profile& profile, LaunchRe
     const auto height = reader.u32();
     const auto executable = reader.counted();
     if (request == 0 || mode > 1 || (flags & ~3) || count > 256 ||
-        !dimensions(width, height, profile) || executable.empty() || !valid_arg(executable)) {
-        return WireError::InvalidPayload;
-    }
-    if (mode == 1 ? executable.front() != '/' : executable.find('/') != std::string_view::npos) {
+        !dimensions(width, height, profile) || !valid_executable(executable, mode == 1)) {
         return WireError::InvalidPayload;
     }
     std::array<std::string_view, 256> arguments{};
@@ -892,8 +909,7 @@ WireError FrameReader::feed(std::string_view bytes, const FrameSink& sink) {
                                   header_.payload_size - chunk_prefix_size, profile_, prefix)) {
                     error_ = WireError::InvalidPayload;
                 } else {
-                    // M2-03 supplies the admission gate. Never buffer chunk
-                    // data in the codec while waiting for a reservation.
+                    // Never buffer chunk bytes in the codec before transfer admission.
                     error_ = sink.begin_chunk && sink.chunk_data
                         ? sink.begin_chunk(prefix) : WireError::MediaNotAdmitted;
                 }

@@ -156,8 +156,7 @@ void capture_pixels(X11WindowObserver& observer, FullCapture& capturer, Reservat
           "exercise the expected actual X11 image path");
     verify_pixels(*first.image, red, blue, 3);
 
-    // Both odd-width reads touch the client edge on a window with a border.
-    // The second draw must still arrive after the first damage clear.
+    // Exercise odd-width border-adjacent sparse updates across two back-to-back draws.
     for (const auto& rect : {xgshell::s02::Rect{126, 90, 5, 3}, xgshell::s02::Rect{0, 0, 3, 7}}) {
         const GC gc = XCreateGC(draw, window, 0, nullptr);
         XSetForeground(draw, gc, 0x3f206e);
@@ -293,8 +292,7 @@ void capture_alpha(X11WindowObserver& observer, FullCapture& capturer, Display* 
     check(frame.image && frame.image->format() == PixelFormat::PremultipliedRgba32, "RGBA comes from actual alpha visual");
     verify_pixels(*frame.image, {0, 0, 0, 0}, {30, 60, 3, 90}, 4);
 
-    // Coalesce a real unmap/remap into one registry poll. Visibility and
-    // geometry end up unchanged, but the retained epoch must still be fenced.
+    // Coalesce an unmap/remap into one poll and verify the old epoch is fenced.
     XUnmapWindow(draw, popup);
     XMapRaised(draw, popup);
     XSync(draw, False);

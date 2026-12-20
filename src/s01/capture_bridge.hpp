@@ -44,8 +44,7 @@ struct CapturedWindow {
     }
 };
 
-// The Xlib subprocess may block. Only this bridge's parent owns its PID,
-// bounded reader and cleanup. A new image is pulled only after settlement.
+// Isolates blocking Xlib capture in a child owned solely by this bridge.
 class CaptureBridge {
 public:
     explicit CaptureBridge(protocol::ReservationPool pool) : pool_(std::move(pool)) {}

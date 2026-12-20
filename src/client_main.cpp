@@ -131,8 +131,7 @@ void request_end(Connection& connection, const SessionId& id) {
     connection.send(stop);
 }
 
-// One foreground terminal reads a startup verdict and then a scoped exit.
-// Missing or truncated cleanup reports are failures, regardless of SSH status.
+// Tracks startup and exit on the attached terminal; missing cleanup confirmation fails.
 int terminal(Connection& connection, const SessionId& id, bool starting, bool detach,
              bool debug, Deadline startup_due, bool* detached = nullptr) {
     std::optional<Deadline> stopping;
@@ -298,8 +297,7 @@ int monitor(int argc, char** argv) {
     std::optional<SessionStats> previous;
     while (!interrupted) {
         SessionStats current;
-        // A fresh read-only connection holds no attachment while output
-        // is blocked, and closing it can never request session shutdown.
+        // Use a fresh read-only socket per poll so closing stdout never stops the session.
         if (existing(Kind::StatsQuery, *id, &current)) {
             if (interrupted) return 0;
             if (previous) return error("monitor lost contact with worker (session ended or unavailable)");

@@ -89,8 +89,7 @@ struct CommittedFull {
     std::optional<FirstContent> first;
 };
 
-// Construct, call and destroy this owner on the QApplication thread. The
-// decoder can retain an immutable permit, but posts final commit to that thread.
+// Own and call Presentation strictly on the Qt GUI thread.
 class Presentation {
 public:
     static std::unique_ptr<Presentation> open(SessionIdentity session, protocol::Profile profile,
@@ -114,8 +113,7 @@ public:
 
     PreparedFull prepare(const FullFrame& frame);
     PresentStatus cancel(const std::shared_ptr<const FullPermit>& permit);
-    // Bytes remain immutable for the duration of the call. A successful
-    // commit owns a separate QImage and reports first content at most once.
+    // Copies immutable pixels into a charged QImage and reports first content once.
     CommittedFull commit(const std::shared_ptr<const FullPermit>& permit, std::string_view bytes,
                          const std::function<bool()>& still_current = {});
     std::optional<std::uintptr_t> native_window(Lifetime id) const;

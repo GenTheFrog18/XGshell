@@ -6,8 +6,7 @@ namespace xgshell::s01 {
 
 enum class MediaDeadline { Live, Cancel, Timeout, Settlement };
 
-// One timer set for the active raw object, independent of stage/SSH timers.
-// Duplicate credit and partial writes do not extend meaningful progress.
+// Tracks active media transfer progress independently; duplicate credits never reset timers.
 class TransferDeadline {
 public:
     explicit TransferDeadline(Deadline now) : opened_(now), advanced_(now) {}

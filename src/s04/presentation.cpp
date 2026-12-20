@@ -53,8 +53,7 @@ struct Backing {
     QImage image;
 };
 
-// One timer per enabled surface. Marks use widget coordinates and are
-// discarded on resize, so expiry can repaint just the affected area.
+// Tracks temporary green QA highlight rects per window in widget coordinates.
 class DamageHighlights {
 public:
     explicit DamageHighlights(QWidget& widget) {
@@ -84,8 +83,7 @@ public:
         const auto until = Clock::now() + std::chrono::milliseconds(200);
         if (regions.empty()) marks_.push_back({viewport, until});
         for (const auto& r : regions) {
-            // Round outward, including when a source pixel is smaller than
-            // a widget pixel. Integer boundaries avoid floating-point drift.
+            // Round outward with integer math to avoid floating-point drift when scaled.
             const auto left = qint64(r.x) * viewport.width() / image.width();
             const auto top = qint64(r.y) * viewport.height() / image.height();
             const auto right = (qint64(r.x + r.width) * viewport.width() - 1) / image.width();
@@ -146,8 +144,7 @@ public:
         update();
     }
     void accept(Backing content) {
-        // Moving both objects together keeps the old image charged until its
-        // Qt storage has actually been destroyed.
+        // Swap charge and QImage together so old pixels stay charged until freed.
         std::swap(backing_, content);
         if (!initial_size_) {
             remote_size_ = backing_.image.size();
@@ -581,7 +578,11 @@ void Presentation::update_surface(const Surface& surface) {
         entry.widget->windowHandle()->setTransientParent(parent.windowHandle());
         if (!ordinary(surface.role)) {
             const auto& anchor = owner->second.surface;
-            entry.widget->anchor_to(&parent, QPoint(surface.x - anchor.x, surface.y - anchor.y));
+            const auto dx = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(surface.x) - static_cast<std::int64_t>(anchor.x), -32768, 32768);
+            const auto dy = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(surface.y) - static_cast<std::int64_t>(anchor.y), -32768, 32768);
+            entry.widget->anchor_to(&parent, QPoint(static_cast<int>(dx), static_cast<int>(dy)));
         }
     } else {
         entry.widget->anchor_to(nullptr, {});
@@ -751,8 +752,7 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
         }
     }
 
-    // The GUI thread owns this whole commit. No event loop is entered between
-    // validating the permit and replacing the authoritative image.
+    // GUI thread commits atomically without re-entering the event loop.
     if (still_current && !still_current()) return {PresentStatus::Stale, {}};
     entry.generation = frame.generation;
     entry.sequence = 0;

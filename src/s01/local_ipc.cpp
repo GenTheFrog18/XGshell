@@ -194,8 +194,7 @@ Progress Connection::flush() {
 }
 
 Progress Connection::receive(Message& message) {
-    // Parse at most one bounded frame. Any second message waits in this same
-    // small buffer until the application has accepted the first one.
+    // Parse one bounded frame at a time; later frames stay buffered until read.
     const auto parse = [&] {
         if (input_.size() < header) return Progress::Wait;
         Reader fields(std::string_view(input_).substr(0, header));
@@ -241,8 +240,7 @@ bool Directory::open(bool create) {
 }
 
 std::string Directory::socket_path(const std::string& name) const {
-    // Resolve the basename through a pinned directory, independent of its
-    // original pathname length or a concurrent rename of an ancestor.
+    // Pin path through the open directory fd so ancestor renames cannot redirect it.
     return "/proc/self/fd/" + std::to_string(directory_.get()) + "/" + name;
 }
 

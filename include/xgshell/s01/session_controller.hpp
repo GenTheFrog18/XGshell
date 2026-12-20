@@ -29,8 +29,7 @@ struct RemoteExit {
     bool cleanup_complete;
 };
 
-// The protocol owner calls these methods in one event loop. All timestamps use
-// steady_clock. No method waits on the network or on a display backend.
+// Single-threaded non-blocking protocol state machine using steady_clock deadlines.
 class SessionController {
 public:
     SessionController(protocol::Role role, Deadline now, SessionTiming timing = {},
@@ -52,8 +51,7 @@ public:
     bool request_stop(unsigned reason, Deadline now);
     void report_error(std::uint16_t stage, std::uint16_t code, Deadline now);
     void report_exit(RemoteExit result, Deadline now);
-    // Configure before negotiation. Control frames remain ahead of each new
-    // chunk, while a chunk already selected keeps its indivisible wire order.
+    // Configure before handshake; control frames stay ahead of new chunks, active chunks finish atomically.
     void enable_media(protocol::ReservationPool pool, protocol::FrameSink sink = {});
     const std::optional<protocol::Selection>& selection() const { return codec_.selection(); }
     protocol::TransferLedger* transfers() { return codec_.transfers(); }
@@ -126,9 +124,7 @@ private:
     friend void advance_client(SshChannel&, SessionController&, Deadline);
 };
 
-// The future worker calls this from its event loop after SshChannel::open.
-// It services at most one read and one write without waiting for readiness.
-// On a terminal outcome it performs the channel's bounded local child cleanup.
+// Drains ready client SSH I/O without blocking and reaps SSH on session end.
 void advance_client(SshChannel& channel, SessionController& controller, Deadline now);
 
 int run_controlled_stdio_session(SessionTiming timing = {}, bool graphics = false);

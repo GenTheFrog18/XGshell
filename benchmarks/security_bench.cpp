@@ -430,7 +430,15 @@ GateResult run_sec04_ssh_and_launch_injection() {
     const std::vector<LaunchRequest> bad_launches = {
         {1, false, false, false, 800, 600, "../../bin/sh", {}},
         {1, false, false, false, 800, 600, "/bin/sh", {}},
+        {1, false, false, false, 800, 600, ".", {}},
+        {1, false, false, false, 800, 600, "..", {}},
+        {1, false, false, false, 800, 600, "xterm\nid", {}},
         {1, true, false, false, 800, 600, "relative/prog", {}},
+        {1, true, false, false, 800, 600, "/usr/bin/../../../tmp/evil", {}},
+        {1, true, false, false, 800, 600, "/usr/./bin/sh", {}},
+        {1, true, false, false, 800, 600, "/usr/bin//sh", {}},
+        {1, true, false, false, 800, 600, "/usr/bin/", {}},
+        {1, true, false, false, 800, 600, "/", {}},
         {1, false, false, false, 800, 600, std::string("xterm\0id", 8), {}},
         {1, false, false, false, 800, 600, "xterm", {std::string("a\0b", 3)}},
     };

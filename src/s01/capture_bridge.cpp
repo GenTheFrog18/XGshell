@@ -683,8 +683,7 @@ bool CaptureBridge::step() {
             std::memcpy(incoming_->pixels.data() + received_, bytes.data(), bytes.size());
             received_ += bytes.size();
             if (received_ != incoming_->pixels.size()) continue;
-            // Compress on the runtime thread before publishing the immutable offer.
-            // Both copies are charged during compression. Resource refusal leaves raw intact.
+            // Compress before publishing; keep raw pixels intact if pool refuses extra memory.
             if (compression_limit_) {
                 const unsigned ch = incoming_->cursor ? 4U : static_cast<unsigned>(incoming_->format) + 2U;
                 if (auto encoded = compressor_.compress_auto(

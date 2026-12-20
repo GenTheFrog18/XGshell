@@ -16,8 +16,7 @@ struct WorkerState {
     std::string diagnostic;
 };
 
-// The local control loop observes a backend snapshot. Production only sets
-// accepted_content after the client controller records local presentation.
+// Local control loop reads snapshots; accepted_content turns true only after GUI commit.
 class WorkerBackend {
 public:
     virtual ~WorkerBackend() = default;

@@ -201,6 +201,10 @@ void verify_native() {
           painted(*dialog).pixelColor(2, 1) == QColor(40, 50, 60), "old-generation region cannot repaint");
     check(client->withdraw(3, 2) == PresentStatus::Accepted && !popup->isVisible() &&
           client->prepare(alpha).status == PresentStatus::Stale, "withdrawn source is fenced");
+    Surface extreme_owner{1, 1, SurfaceRole::Normal, 0, true, "Owner", 1, -2000000000, 2000000000, false, true};
+    Surface extreme_popup{3, 2, SurfaceRole::Popup, 1, false, "Popup", 2, 2000000000, -2000000000, false, true};
+    client->update_surface(extreme_owner);
+    client->update_surface(extreme_popup);
     check(client->destroy(1) == PresentStatus::Accepted && !client->native_window(1) &&
           dialog->isVisible() && !dialog->windowHandle()->transientParent(), "dialog survives owner teardown");
     check(client->announce({1, 3, SurfaceRole::Normal, 0, true, {}}) == PresentStatus::Stale,

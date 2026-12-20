@@ -53,8 +53,7 @@ struct IgnoreX11Errors {
 };
 
 bool wm_properties_ready(Display* display, Window root) {
-    // Openbox can publish its identity before it starts intercepting maps.
-    // Wait for root redirection so the app's first map reaches the WM.
+    // Wait for SubstructureRedirectMask so the app's first window map reaches Openbox.
     XWindowAttributes root_attributes{};
     if (!XGetWindowAttributes(display, root, &root_attributes) ||
         !(root_attributes.all_event_masks & SubstructureRedirectMask)) return false;
@@ -322,8 +321,7 @@ bool SessionSupervisor::check_readiness(bool wm, const std::function<bool()>& ca
     const auto* xvfb = find_process(ProcessKind::Xvfb);
     if (!required || !xvfb || resources_.display.empty() || readiness_probe_) return false;
 
-    // Xlib can block in a round trip. Run its probe in an owned process so
-    // cancellation can reap it without relying on the X server to respond.
+    // Probe in a child process so a hung X11 round-trip can always be canceled cleanly.
     auto& probe = readiness_probe_.emplace(OwnedProcess{-1, -1, 0, ProcessKind::Xvfb, "display readiness probe"});
     if (!spawn_child(probe, {"/proc/self/exe", "--readiness-probe-v1", wm ? "wm" : "x"},
                      {{"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority}},
@@ -422,8 +420,7 @@ bool SessionSupervisor::wait_for_wm_ready(unsigned timeout_ms,
                 wm_ready_ = true;
                 return true;
             }
-            // Retry within the deadline. The WM can advertise its identity
-            // before its event loop can handle the first frame-extents request.
+            // Retry until Openbox answers frame-extents, since its event loop starts slightly later.
             if (probe != None) request_wm_round_trip(display.get(), root, probe);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));

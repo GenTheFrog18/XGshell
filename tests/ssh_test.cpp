@@ -164,8 +164,7 @@ void verify_stdio(const char* server) {
     require(client.send_selection(wire) == WireError::None, "build SELECT");
     for (const auto byte : wire) child.write({&byte, 1});
     until(SessionPhase::Confirmation);
-    // Exercise the real binary bootstrap in the default test without creating a
-    // display. The optional private-display test covers LAUNCH and cleanup.
+    // Verify binary handshake without launching Xvfb; private-display tests cover LAUNCH.
     require(::shutdown(child.pipe, SHUT_WR) == 0, "close before LAUNCH");
     std::optional<PeerError> failure;
     until(SessionPhase::Negotiated, error_sink(failure));

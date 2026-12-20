@@ -290,6 +290,15 @@ void verify_negotiation_limits(const Vectors& fixtures) {
     expect(parse_launch(body, reference_profile, max), WireError::None, "read largest legal launch");
     max.arguments.back() = "extra";
     require(payload_for(max).empty(), "encoder accepted oversized argument sum");
+
+    for (const auto& bad : std::vector<std::pair<bool, std::string>>{
+             {true, "/usr/bin/../sh"}, {true, "/usr/./bin/sh"}, {true, "/usr/bin//sh"},
+             {true, "/usr/bin/"}, {true, "/"}, {false, "."}, {false, ".."}, {false, "xterm\nid"}}) {
+        LaunchRequest probe{1, bad.first, false, false, 800, 600, bad.second, {}};
+        LaunchRequest decoded;
+        expect(parse_launch(payload_for(probe), reference_profile, decoded),
+               WireError::InvalidPayload, "reject unnormalized or control-char executable");
+    }
 }
 
 }  // namespace

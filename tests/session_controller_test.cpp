@@ -343,8 +343,7 @@ void check_blocked_writer(TestChild& child, SessionController& client, const fs:
         if (n < 0 && errno == EAGAIN) break;
         check(n > 0, "fill only the fixture's outgoing socket");
     }
-    // Keep both directions open and never read the injected backlog. The
-    // server must end on the watchdog and clean up even without FIN or RST.
+    // Leave sockets open and unread so the server must exit via its own watchdog.
     std::optional<int> status;
     for (const auto until = Clock::now() + 5s; !status && Clock::now() < until;) {
         check(child_exit(child.process, status, nullptr), "observe blocked writer's owned child");
