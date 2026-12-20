@@ -100,6 +100,7 @@ public:
     WireError control(const MediaControl& message);
     WireError control(Opcode opcode, std::string_view payload);
     WireError cancel_send(std::uint64_t id);
+    void forget_source(std::uint64_t source) noexcept;
 
     std::optional<ChunkPrefix> next_chunk(std::uint64_t id) const;
     std::optional<ChunkPrefix> next_ready_chunk(std::uint64_t after) const;

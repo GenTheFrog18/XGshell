@@ -263,6 +263,9 @@ public:
                     for (auto& [_, item] : active_) {
                         if (!item.cursor && item.source == src) item.fenced = true;
                     }
+                    if (window->event == Opcode::WindowDestroy && peer.transfers()) {
+                        peer.transfers()->forget_source(src);
+                    }
                 }
                 if (!peer.publish(window->event, window->payload, now)) return;
             } else {

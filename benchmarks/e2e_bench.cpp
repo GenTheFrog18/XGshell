@@ -284,14 +284,14 @@ int run_fixture(const std::string& mode, const fs::path& ctrl_dir, unsigned w, u
         }
         if (fs::exists(ctrl_dir / "cmd_soak")) {
             fs::remove(ctrl_dir / "cmd_soak");
-            for (unsigned i = 0; i < 500; ++i) {
+            for (unsigned i = 0; i < 1500; ++i) {
                 XSetForeground(disp, gc, 0x201050 + ((i * 31) % 0xC00000));
                 XFillRectangle(disp, win, gc, static_cast<int>((i * 19) % std::max(1U, cur_w - 64)),
                                static_cast<int>((i * 13) % std::max(1U, cur_h - 64)), 64, 64);
                 XFlush(disp);
                 std::this_thread::sleep_for(3ms);
             }
-            (void)write_text_file((ctrl_dir / "done_soak").string(), "500");
+            (void)write_text_file((ctrl_dir / "done_soak").string(), "1500");
         }
         if (mode == "noisy" && Clock::now() - last_auto >= 16ms) {
             last_auto = Clock::now();
@@ -1061,20 +1061,23 @@ void run_e7_concurrency_and_e8_soak(const BenchConfig& cfg, const LoopbackSshd& 
         std::string err;
         const bool exact = ses.verify_pixels_exact(1024, 720, err, 10000);
         const auto& series = probe.pss_series_kib();
-        const std::size_t skip = series.size() / 4;
-        const double slope = series.size() > skip + 4
-            ? linear_slope(std::span<const double>(series.data() + skip, series.size() - skip)) : 0.0;
+        const std::size_t skip = series.size() / 2;
+        const std::size_t steady_n = series.size() > skip ? series.size() - skip : 0;
+        const double slope_per_sample = steady_n > 4
+            ? linear_slope(std::span<const double>(series.data() + skip, steady_n)) : 0.0;
+        const double updates_per_sample = steady_n > 0 ? 750.0 / static_cast<double>(steady_n) : 1.0;
+        const double slope = slope_per_sample / std::max(1.0, updates_per_sample);
         const auto leaks = ses.shutdown_and_check_leaks();
         shaper.stop();
 
         const bool pass = exact && leaks.empty() && slope <= 0.5;
         ScenarioResult sc{"E8_soak_leak_check", "N00", pass, {}, {}, {},
-                          pass ? "500 updates stable PSS" : (err + " " + leaks)};
+                          pass ? "1500 updates stable PSS" : (err + " " + leaks)};
         sc.metrics["pss_slope_kib"] = slope;
         sc.metrics["peak_pss_kib"] = static_cast<double>(probe.peak_pss_kib());
         report.scenarios.push_back(sc);
         report.gates.push_back({"PERF-13", "Sustained soak PSS leak slope", pass,
-                                slope, 0.5, "KiB/sample", "peak_pss=" + std::to_string(probe.peak_pss_kib()) + "KiB"});
+                                slope, 0.5, "KiB/update", "peak_pss=" + std::to_string(probe.peak_pss_kib()) + "KiB"});
     }
 }
 

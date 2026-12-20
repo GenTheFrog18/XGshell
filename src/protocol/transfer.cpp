@@ -262,6 +262,10 @@ WireError TransferLedger::cancel_send(std::uint64_t id) {
     return WireError::None;
 }
 
+void TransferLedger::forget_source(std::uint64_t source) noexcept {
+    accepted_full_.erase(source);
+}
+
 std::optional<ChunkPrefix> TransferLedger::next_chunk(std::uint64_t id) const {
     const auto item = active_.find(id);
     if (local_ != Role::Server || item == active_.end() || selected_) return std::nullopt;
@@ -458,6 +462,10 @@ void TransferLedger::retire(std::map<std::uint64_t, Transfer>::iterator item, co
     const auto& offer = item->second.offer;
     if (offer.kind == MediaKind::Full) {
         if (terminal.opcode == Opcode::Settled && terminal.outcome == MediaOutcome::Accepted) {
+            const std::size_t cap = static_cast<std::size_t>(profile_.managed) + profile_.ephemeral + 32U;
+            if (accepted_full_.size() >= cap && !accepted_full_.count(offer.source)) {
+                accepted_full_.erase(accepted_full_.begin());
+            }
             accepted_full_[offer.source] = {offer.epoch, offer.generation};
         } else {
             const auto found = accepted_full_.find(offer.source);

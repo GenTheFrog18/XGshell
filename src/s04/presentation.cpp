@@ -20,6 +20,9 @@
 #include <deque>
 #include <map>
 #include <utility>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <tmmintrin.h>
+#endif
 
 namespace xgshell::s04 {
 namespace {
@@ -127,9 +130,12 @@ public:
         if (show_damage) damage_ = std::make_unique<DamageHighlights>(*this);
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_ShowWithoutActivating);
-        // Set before native creation so an alpha-bearing image can be used
-        // for ephemeral surfaces. Ordinary native decoration stays intact.
-        if (!ordinary(role)) setAttribute(Qt::WA_TranslucentBackground);
+        if (!ordinary(role)) {
+            setAttribute(Qt::WA_TranslucentBackground);
+        } else {
+            setAttribute(Qt::WA_OpaquePaintEvent);
+            setAttribute(Qt::WA_NoSystemBackground);
+        }
     }
     void clear(bool suppress) {
         if (damage_) damage_->clear();
@@ -307,14 +313,27 @@ protected:
         event->ignore();
         if (close_) close_();
     }
-    void paintEvent(QPaintEvent*) override {
+    void paintEvent(QPaintEvent* event) override {
         QPainter painter(this);
         painter.setCompositionMode(QPainter::CompositionMode_Source);
-        painter.fillRect(rect(), testAttribute(Qt::WA_TranslucentBackground) ? Qt::transparent : Qt::black);
-        if (backing_.image.isNull()) return;
+        const Qt::GlobalColor bg = testAttribute(Qt::WA_TranslucentBackground) ? Qt::transparent : Qt::black;
+        if (backing_.image.isNull()) {
+            painter.fillRect(event->rect(), bg);
+            return;
+        }
         const auto box = viewport();
-        painter.setRenderHint(QPainter::SmoothPixmapTransform, box.size() != backing_.image.size());
-        painter.drawImage(box, backing_.image);
+        if (box == rect() && box.size() == backing_.image.size()) {
+            for (const auto& dirty : event->region()) {
+                painter.drawImage(dirty.topLeft(), backing_.image, dirty);
+            }
+        } else {
+            for (const auto& bar : QRegion(event->rect()) - QRegion(box)) {
+                painter.fillRect(bar, bg);
+            }
+            painter.setClipRegion(event->region());
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, box.size() != backing_.image.size());
+            painter.drawImage(box, backing_.image);
+        }
         if (damage_) damage_->paint(painter);
     }
 private:
@@ -340,8 +359,31 @@ unsigned channels(FullFrame::Format format) {
     return 0;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("ssse3")))
+bool premultiplied_ssse3(const unsigned char* bytes, std::size_t size) noexcept {
+    const __m128i alpha_mask = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    std::size_t i = 0;
+    for (; i + 16 <= size; i += 16) {
+        __m128i v;
+        std::memcpy(&v, bytes + i, 16);
+        const __m128i alphas = _mm_shuffle_epi8(v, alpha_mask);
+        const __m128i mx = _mm_max_epu8(v, alphas);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(mx, alphas)) != 0xFFFF) return false;
+    }
+    for (; i + 4 <= size; i += 4) {
+        if (std::max({bytes[i], bytes[i + 1], bytes[i + 2]}) > bytes[i + 3]) return false;
+    }
+    return true;
+}
+#endif
+
 bool premultiplied(std::string_view data) {
     const auto* bytes = reinterpret_cast<const unsigned char*>(data.data());
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+    if (has_ssse3) return premultiplied_ssse3(bytes, data.size());
+#endif
     for (std::size_t i = 0; i < data.size(); i += 4) {
         if (std::max({bytes[i], bytes[i + 1], bytes[i + 2]}) > bytes[i + 3]) return false;
     }

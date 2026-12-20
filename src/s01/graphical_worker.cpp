@@ -11,6 +11,7 @@
 #include <QMetaObject>
 #include <QTimer>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -324,16 +325,28 @@ private:
     void enqueue(s04::Action action) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            // Only unpublished consecutive motion may be coalesced.
-            if (!actions_.empty() && action.kind == s04::ActionKind::Motion) {
+            if (!actions_.empty()) {
                 auto& last = actions_.back();
-                if (last.kind == action.kind && last.id == action.id && last.context == action.context) {
+                if (action.kind == s04::ActionKind::Motion && last.kind == action.kind &&
+                    last.id == action.id && last.context == action.context) {
                     last = action;
+                    io_wake_.notify();
+                    return;
+                }
+                if (action.kind == s04::ActionKind::Scroll && last.kind == action.kind &&
+                    last.id == action.id && last.epoch == action.epoch && last.context == action.context &&
+                    last.space == action.space && last.mods == action.mods) {
+                    constexpr std::int64_t limit = 16LL * 65536;
+                    last.dx = static_cast<int>(std::clamp(static_cast<std::int64_t>(last.dx) + action.dx, -limit, limit));
+                    last.dy = static_cast<int>(std::clamp(static_cast<std::int64_t>(last.dy) + action.dy, -limit, limit));
+                    last.x = action.x;
+                    last.y = action.y;
                     io_wake_.notify();
                     return;
                 }
             }
             if (actions_.size() >= 128) {
+                if (action.kind == s04::ActionKind::Motion) return;
                 stop_reason_ = 4;
                 io_wake_.notify();
                 return;
@@ -345,77 +358,79 @@ private:
 
     void send_action(SessionController& peer, Deadline now) {
         using Kind = s04::ActionKind;
-        if (!peer.started() || peer.stopping() || !peer.outgoing().empty()) return;
-        s04::Action action{};
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (actions_.empty()) return;
-            action = actions_.front();
-            actions_.pop_front();
+        for (int batch = 0; batch < 4; ++batch) {
+            if (!peer.started() || peer.stopping() || peer.outgoing().size() >= 4096 || pending_.size() >= 64) return;
+            s04::Action action{};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (actions_.empty()) return;
+                action = actions_.front();
+                actions_.pop_front();
+            }
+            const auto view = views_.find(action.id);
+            const bool key = action.kind <= Kind::KeyUp;
+            const bool up = action.kind == Kind::KeyUp || action.kind == Kind::ButtonUp;
+            if (!up && action.kind != Kind::ReleaseAll &&
+                (view == views_.end() || view->second.surface.epoch != action.epoch)) continue;
+            const auto request = peer.next_request();
+            std::string body;
+            append(body, action.id);
+            append(body, action.epoch);
+            Opcode opcode = Opcode::Input;
+            if (action.kind == Kind::Refresh) {
+                if (view->second.refresh) continue;
+                opcode = Opcode::RefreshRequest;
+            } else if (action.kind >= Kind::Activate) {
+                opcode = Opcode::WindowRequest;
+                const auto& limits = peer.selection()->effective;
+                if (action.kind == Kind::Resize && (action.x <= 0 || action.y <= 0 ||
+                    static_cast<unsigned>(action.x) > limits.axis || static_cast<unsigned>(action.y) > limits.axis ||
+                    static_cast<std::uint64_t>(action.x) * action.y > limits.area)) continue;
+                append(body, static_cast<std::uint8_t>(action.kind == Kind::Close ? 1 : action.kind == Kind::Resize ? 2 :
+                    action.kind == Kind::Minimize ? 3 : action.kind == Kind::Restore ? 4 : 5));
+                append(body, static_cast<std::uint32_t>(action.x));
+                append(body, static_cast<std::uint32_t>(action.y));
+            } else {
+                append(body, action.context);
+                append(body, static_cast<std::uint8_t>(action.kind));
+                append(body, static_cast<std::uint8_t>(action.space));
+                append(body, static_cast<std::uint16_t>(action.mods));
+                append(body, static_cast<std::uint32_t>(action.x));
+                append(body, static_cast<std::uint32_t>(action.y));
+                if (key || action.kind == Kind::ButtonDown || up) {
+                    const auto device = std::make_pair(key, action.code);
+                    if (up || action.kind == Kind::Repeat) {
+                        auto press = held_.find(device);
+                        if (press == held_.end()) continue;
+                        append(body, press->second);
+                        if (up) held_.erase(press);
+                    } else {
+                        if (!held_.emplace(device, request).second) continue;
+                        append(body, request);
+                    }
+                    if (!key || !up) append(body, static_cast<std::uint16_t>(action.code));
+                    if (key && !up) {
+                        append(body, action.symbol);
+                        append(body, std::uint32_t{1});
+                        append(body, std::uint8_t{0});
+                    }
+                } else if (action.kind == Kind::Scroll) {
+                    append(body, static_cast<std::uint32_t>(action.dx));
+                    append(body, static_cast<std::uint32_t>(action.dy));
+                } else if (action.kind == Kind::ReleaseAll) held_.clear();
+            }
+            if (pending_.size() >= 128 || !peer.request(opcode, body)) {
+                peer.media_failure(11, now);
+                return;
+            }
+            if (opcode == Opcode::RefreshRequest) {
+                view->second.refresh = request;
+                view->second.refresh_start = Clock::now();
+                ++refreshes_;
+                ++refresh_pending_;
+            }
+            pending_.emplace(request, action);
         }
-        const auto view = views_.find(action.id);
-        const bool key = action.kind <= Kind::KeyUp;
-        const bool up = action.kind == Kind::KeyUp || action.kind == Kind::ButtonUp;
-        if (!up && action.kind != Kind::ReleaseAll &&
-            (view == views_.end() || view->second.surface.epoch != action.epoch)) return;
-        const auto request = peer.next_request();
-        std::string body;
-        append(body, action.id);
-        append(body, action.epoch);
-        Opcode opcode = Opcode::Input;
-        if (action.kind == Kind::Refresh) {
-            if (view->second.refresh) return;
-            opcode = Opcode::RefreshRequest;
-        } else if (action.kind >= Kind::Activate) {
-            opcode = Opcode::WindowRequest;
-            const auto& limits = peer.selection()->effective;
-            if (action.kind == Kind::Resize && (action.x <= 0 || action.y <= 0 ||
-                static_cast<unsigned>(action.x) > limits.axis || static_cast<unsigned>(action.y) > limits.axis ||
-                static_cast<std::uint64_t>(action.x) * action.y > limits.area)) return;
-            append(body, static_cast<std::uint8_t>(action.kind == Kind::Close ? 1 : action.kind == Kind::Resize ? 2 :
-                action.kind == Kind::Minimize ? 3 : action.kind == Kind::Restore ? 4 : 5));
-            append(body, static_cast<std::uint32_t>(action.x));
-            append(body, static_cast<std::uint32_t>(action.y));
-        } else {
-            append(body, action.context);
-            append(body, static_cast<std::uint8_t>(action.kind));
-            append(body, static_cast<std::uint8_t>(action.space));
-            append(body, static_cast<std::uint16_t>(action.mods));
-            append(body, static_cast<std::uint32_t>(action.x));
-            append(body, static_cast<std::uint32_t>(action.y));
-            if (key || action.kind == Kind::ButtonDown || up) {
-                const auto device = std::make_pair(key, action.code);
-                if (up || action.kind == Kind::Repeat) {
-                    auto press = held_.find(device);
-                    if (press == held_.end()) return;
-                    append(body, press->second);
-                    if (up) held_.erase(press);
-                } else {
-                    if (!held_.emplace(device, request).second) return;
-                    append(body, request);
-                }
-                if (!key || !up) append(body, static_cast<std::uint16_t>(action.code));
-                if (key && !up) {
-                    append(body, action.symbol);
-                    append(body, std::uint32_t{1});
-                    append(body, std::uint8_t{0});
-                }
-            } else if (action.kind == Kind::Scroll) {
-                append(body, static_cast<std::uint32_t>(action.dx));
-                append(body, static_cast<std::uint32_t>(action.dy));
-            } else if (action.kind == Kind::ReleaseAll) held_.clear();
-        }
-        if (pending_.size() >= 128 || !peer.request(opcode, body)) {
-            peer.media_failure(11, now);
-            return;
-        }
-        if (opcode == Opcode::RefreshRequest) {
-            view->second.refresh = request;
-            view->second.refresh_start = Clock::now();
-            ++refreshes_;
-            ++refresh_pending_;
-        }
-        pending_.emplace(request, action);
     }
 
     void clear_refresh(View& view) {
@@ -565,6 +580,11 @@ private:
             if (!last_event_) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 profile_ = limits;
+            }
+            if (opcode == Opcode::WindowDestroy && peer.transfers()) {
+                Reader fields(payload);
+                fields.u64();
+                peer.transfers()->forget_source(fields.u64());
             }
             return window_fact(opcode, payload, limits);
         }

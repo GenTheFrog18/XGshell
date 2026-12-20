@@ -592,6 +592,18 @@ void fast_small_push_regions() {
     ok(peers.client.receive(big_offer), "receive oversized region offer");
     require(!peers.tx().progress(3)->admitted && !peers.rx().progress(3)->admitted,
             "oversized region requires explicit Admit");
+
+    // Forgetting a destroyed source revokes fast-push eligibility so stale IDs cannot accumulate.
+    peers.tx().forget_source(1);
+    peers.rx().forget_source(1);
+    peers.from_client({Opcode::Reject, 3, 0, MediaReason::Canceled});
+    std::string post_destroy;
+    auto post_charge = peers.sender_pool.reserve(std::max<std::size_t>(8, std::string{}.capacity()));
+    ok(peers.server.send_offer(region_offer(4, 1, 3, 2, 1), std::move(post_charge), std::string(8, '\x33'), post_destroy),
+       "send post-forget region offer");
+    ok(peers.client.receive(post_destroy), "receive post-forget region offer");
+    require(!peers.tx().progress(4)->admitted && !peers.rx().progress(4)->admitted,
+            "forgotten source does not auto-admit");
 }
 
 }  // namespace

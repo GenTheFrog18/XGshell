@@ -125,7 +125,7 @@ unsigned DisplayInput::apply(std::string_view payload, const s02::WindowRecord* 
         held_.emplace(in.request, Held{false, in.code, in.window});
         return 1;
     }
-    if (std::abs(in.dx) > 16 * 65536 || std::abs(in.dy) > 16 * 65536) return 2;
+    if (in.dx < -16 * 65536 || in.dx > 16 * 65536 || in.dy < -16 * 65536 || in.dy > 16 * 65536) return 2;
     auto scroll = [&](std::int64_t& remainder, std::int64_t amount, unsigned positive, unsigned negative) {
         remainder += amount;
         while (std::abs(remainder) >= 65536) {
