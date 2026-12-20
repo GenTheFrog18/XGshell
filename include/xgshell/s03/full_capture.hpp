@@ -105,14 +105,27 @@ private:
         std::uint64_t last_used = 0;
     };
 
+    struct CachedPixmap {
+        unsigned long pixmap = 0;
+        std::uint64_t epoch = 0;
+        unsigned width = 0;
+        unsigned height = 0;
+        unsigned inset = 0;
+        unsigned depth = 0;
+        unsigned long visual_id = 0;
+        void* visual = nullptr;
+    };
+
     struct Source {
         s02::Xid xid = 0;
         unsigned long damage = 0;
         bool changed = false;
         std::vector<s02::Rect> deferred_rects;
         ShadowFrame shadow;
+        CachedPixmap cached_pixmap;
     };
 
+    void drop_pixmap(Source& source) noexcept;
     void drop_shadow(Source& source) noexcept;
     void store_shadow(Source& source, std::uint64_t epoch, unsigned width, unsigned height,
                       PixelFormat format, bool raw_bgr32, std::span<const std::uint8_t> pixels) noexcept;

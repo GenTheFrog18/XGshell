@@ -79,7 +79,7 @@ add_library(xgshell_protocol
 )
 target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(xgshell_protocol PUBLIC cxx_std_23)
-target_link_libraries(xgshell_protocol PRIVATE xgshell_warnings)
+target_link_libraries(xgshell_protocol PRIVATE xgshell_warnings Threads::Threads)
 
 if(XGSHELL_ENABLE_LZ4)
     find_path(LZ4_INCLUDE_DIR NAMES lz4.h)
@@ -137,7 +137,7 @@ if(XGSHELL_BUILD_SERVER)
         src/s03/pixel_diff.cpp
     )
     target_link_libraries(xgshell_capture PUBLIC xgshell_s02 xgshell_protocol
-        PRIVATE X11::Xcomposite X11::Xdamage X11::Xfixes X11::Xrender X11::Xext xgshell_warnings)
+        PRIVATE X11::Xcomposite X11::Xdamage X11::Xfixes X11::Xrender X11::Xext Threads::Threads xgshell_warnings)
 
     add_library(xgshell_remote_session
         src/s01/controlled_stdio.cpp

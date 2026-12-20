@@ -3,13 +3,13 @@
 #include <algorithm>
 #include <cstring>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 namespace xgshell::s03 {
 namespace {
 
-constexpr unsigned tile_size = 16;
+constexpr unsigned tile_size = 8;
 
 struct SpanBlock {
     unsigned tx0 = 0;
@@ -52,8 +52,52 @@ unsigned last_diff_pixel_end(const std::uint8_t* a, const std::uint8_t* b,
     return off > min_off ? static_cast<unsigned>((off - 1) / channels) + 1U : min_end_px;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+bool bgrx32_equal_avx2(const std::uint8_t* a, const std::uint8_t* b,
+                       unsigned pixels, bool ignore_alpha) noexcept {
+    const __m256i mask = _mm256_set1_epi32(ignore_alpha ? 0x00FFFFFF : -1);
+    unsigned x = 0;
+    for (; x + 32 <= pixels; x += 32) {
+        __m256i a0, b0, a1, b1, a2, b2, a3, b3;
+        std::memcpy(&a0, a + x * 4U, 32);
+        std::memcpy(&b0, b + x * 4U, 32);
+        std::memcpy(&a1, a + (x + 8) * 4U, 32);
+        std::memcpy(&b1, b + (x + 8) * 4U, 32);
+        std::memcpy(&a2, a + (x + 16) * 4U, 32);
+        std::memcpy(&b2, b + (x + 16) * 4U, 32);
+        std::memcpy(&a3, a + (x + 24) * 4U, 32);
+        std::memcpy(&b3, b + (x + 24) * 4U, 32);
+        const __m256i d0 = _mm256_xor_si256(a0, b0);
+        const __m256i d1 = _mm256_xor_si256(a1, b1);
+        const __m256i d2 = _mm256_xor_si256(a2, b2);
+        const __m256i d3 = _mm256_xor_si256(a3, b3);
+        const __m256i any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+        if (!_mm256_testz_si256(any, mask)) return false;
+    }
+    for (; x + 8 <= pixels; x += 8) {
+        __m256i va, vb;
+        std::memcpy(&va, a + x * 4U, 32);
+        std::memcpy(&vb, b + x * 4U, 32);
+        if (!_mm256_testz_si256(_mm256_xor_si256(va, vb), mask)) return false;
+    }
+    const std::uint32_t smask = ignore_alpha ? 0x00FFFFFFU : 0xFFFFFFFFU;
+    for (; x < pixels; ++x) {
+        std::uint32_t va = 0, vb = 0;
+        std::memcpy(&va, a + x * 4U, 4);
+        std::memcpy(&vb, b + x * 4U, 4);
+        if (((va ^ vb) & smask) != 0) return false;
+    }
+    return true;
+}
+#endif
+
 bool bgrx32_equal(const std::uint8_t* a, const std::uint8_t* b, unsigned pixels, bool ignore_alpha) noexcept {
     if (!ignore_alpha) return std::memcmp(a, b, static_cast<std::size_t>(pixels) * 4U) == 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2) return bgrx32_equal_avx2(a, b, pixels, true);
+#endif
     unsigned x = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     const __m128i mask = _mm_set1_epi32(0x00FFFFFF);

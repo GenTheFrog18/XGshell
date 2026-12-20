@@ -10,11 +10,14 @@
 #include <X11/extensions/Xrender.h>
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <sys/shm.h>
+#include <thread>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <tmmintrin.h>
+#include <immintrin.h>
 #endif
 
 namespace xgshell::s03 {
@@ -127,6 +130,67 @@ std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+void bgrx32_to_rgb24_avx2(const std::uint8_t* src_base, std::size_t raw_stride,
+                          unsigned width, unsigned height, std::uint8_t* dst) noexcept {
+    const __m256i mask = _mm256_setr_epi8(
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* src = src_base + y * raw_stride;
+        unsigned x = 0;
+        for (; x + 8 <= width; x += 8, src += 32, dst += 24) {
+            __m256i v;
+            std::memcpy(&v, src, 32);
+            const __m256i shuf = _mm256_shuffle_epi8(v, mask);
+            const __m128i lo = _mm256_castsi256_si128(shuf);
+            const __m128i hi = _mm256_extracti128_si256(shuf, 1);
+            const __m128i out0 = _mm_or_si128(lo, _mm_slli_si128(hi, 12));
+            const auto out1 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hi, 4)));
+            std::memcpy(dst, &out0, 16);
+            std::memcpy(dst + 16, &out1, 8);
+        }
+        for (; x < width; ++x, src += 4, dst += 3) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+        }
+    }
+}
+
+__attribute__((target("avx2")))
+bool bgra32_to_rgba32_avx2(const std::uint8_t* src_base, std::size_t raw_stride,
+                           unsigned width, unsigned height, std::uint8_t* dst) noexcept {
+    const __m256i swap_mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    const __m256i alpha_mask = _mm256_setr_epi8(
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* src = src_base + y * raw_stride;
+        unsigned x = 0;
+        for (; x + 8 <= width; x += 8, src += 32, dst += 32) {
+            __m256i v;
+            std::memcpy(&v, src, 32);
+            const __m256i rgba = _mm256_shuffle_epi8(v, swap_mask);
+            const __m256i alphas = _mm256_shuffle_epi8(rgba, alpha_mask);
+            const __m256i mx = _mm256_max_epu8(rgba, alphas);
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(mx, alphas)) != -1) return false;
+            std::memcpy(dst, &rgba, 32);
+        }
+        for (; x < width; ++x, src += 4, dst += 4) {
+            const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
+            if (std::max({r, g, b}) > a) return false;
+            dst[0] = r;
+            dst[1] = g;
+            dst[2] = b;
+            dst[3] = a;
+        }
+    }
+    return true;
+}
+
 __attribute__((target("ssse3")))
 void bgrx32_to_rgb24_ssse3(const std::uint8_t* src_base, std::size_t raw_stride,
                            unsigned width, unsigned height, std::uint8_t* dst) noexcept {
@@ -205,9 +269,17 @@ bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, uns
         (layout.channels == 3 || layout.shifts[3] == 24);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (fast_bgr32) {
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
         static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+        const auto* src = reinterpret_cast<const std::uint8_t*>(raw.data);
+        if (has_avx2) {
+            if (layout.channels == 3) {
+                bgrx32_to_rgb24_avx2(src, raw_stride, width, height, dst);
+                return true;
+            }
+            return bgra32_to_rgba32_avx2(src, raw_stride, width, height, dst);
+        }
         if (has_ssse3) {
-            const auto* src = reinterpret_cast<const std::uint8_t*>(raw.data);
             if (layout.channels == 3) {
                 bgrx32_to_rgb24_ssse3(src, raw_stride, width, height, dst);
                 return true;
@@ -320,7 +392,15 @@ void pack_rect_from_patches(const s02::Rect& dst_rect, std::uint8_t* dst,
 bool normalize_bgr32_rect(const std::uint8_t* src_base, std::size_t raw_stride,
                           unsigned width, unsigned height, unsigned channels, std::uint8_t* dst) noexcept {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
     static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+    if (has_avx2) {
+        if (channels == 3) {
+            bgrx32_to_rgb24_avx2(src_base, raw_stride, width, height, dst);
+            return true;
+        }
+        return bgra32_to_rgba32_avx2(src_base, raw_stride, width, height, dst);
+    }
     if (has_ssse3) {
         if (channels == 3) {
             bgrx32_to_rgb24_ssse3(src_base, raw_stride, width, height, dst);
@@ -450,6 +530,104 @@ struct FullCapture::ShmCache {
     std::map<std::pair<VisualID, int>, std::optional<Layout>> layouts;
     std::unique_ptr<std::uint8_t[]> norm_scratch;
     std::size_t norm_capacity = 0;
+    XImage* shm_image = nullptr;
+    Visual* shm_visual = nullptr;
+    unsigned shm_depth = 0;
+    unsigned shm_width = 0;
+    unsigned shm_height = 0;
+
+    // bounded 3-worker pool for parallel 1080p/4K pixel-diff stripes
+    std::mutex diff_mutex;
+    std::condition_variable diff_cv;
+    std::condition_variable diff_done_cv;
+    std::vector<std::thread> diff_threads;
+    void (*diff_fn)(void*, unsigned) = nullptr;
+    void* diff_ctx = nullptr;
+    unsigned diff_active = 0;
+    unsigned diff_remaining = 0;
+    std::size_t diff_gen = 0;
+    bool diff_stop = false;
+
+    unsigned max_diff_lanes() const noexcept {
+        static const unsigned cached = [] {
+            const unsigned hw = std::thread::hardware_concurrency();
+            return std::clamp(hw ? hw : 1U, 1U, 4U);
+        }();
+        return cached;
+    }
+
+    template <typename Fn>
+    void run_diff_lanes(unsigned lanes, Fn&& fn) {
+        if (lanes <= 1U) {
+            fn(0);
+            return;
+        }
+        const unsigned need = lanes - 1U;
+        while (diff_threads.size() < need) {
+            const unsigned id = static_cast<unsigned>(diff_threads.size()) + 1U;
+            diff_threads.emplace_back([this, id] {
+                std::size_t seen = 0;
+                for (;;) {
+                    void (*task)(void*, unsigned) = nullptr;
+                    void* ctx = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lock(diff_mutex);
+                        diff_cv.wait(lock, [&] { return diff_gen != seen; });
+                        seen = diff_gen;
+                        if (diff_stop) return;
+                        if (id <= diff_active) {
+                            task = diff_fn;
+                            ctx = diff_ctx;
+                        }
+                    }
+                    if (task) {
+                        task(ctx, id);
+                        std::lock_guard<std::mutex> lock(diff_mutex);
+                        if (--diff_remaining == 0) diff_done_cv.notify_one();
+                    }
+                }
+            });
+        }
+        const auto thunk = [](void* ctx, unsigned lane) { (*static_cast<Fn*>(ctx))(lane); };
+        {
+            std::lock_guard<std::mutex> lock(diff_mutex);
+            diff_fn = thunk;
+            diff_ctx = &fn;
+            diff_active = need;
+            diff_remaining = need;
+            ++diff_gen;
+        }
+        diff_cv.notify_all();
+        fn(0);
+        std::unique_lock<std::mutex> lock(diff_mutex);
+        diff_done_cv.wait(lock, [&] { return diff_remaining == 0; });
+    }
+
+    void drop_shm_image() noexcept {
+        if (shm_image) {
+            shm_image->data = nullptr;
+            XDestroyImage(shm_image);
+            shm_image = nullptr;
+            shm_visual = nullptr;
+            shm_depth = shm_width = shm_height = 0;
+        }
+    }
+
+    XImage* acquire_shm_image(Display* d, Visual* visual, unsigned depth, unsigned w, unsigned h) noexcept {
+        if (shm_image && shm_visual == visual && shm_depth == depth &&
+            shm_width == w && shm_height == h && shm_image->data == segment.shmaddr) {
+            return shm_image;
+        }
+        drop_shm_image();
+        shm_image = XShmCreateImage(d, visual, depth, ZPixmap, segment.shmaddr, &segment, w, h);
+        if (shm_image) {
+            shm_visual = visual;
+            shm_depth = depth;
+            shm_width = w;
+            shm_height = h;
+        }
+        return shm_image;
+    }
 
     bool ensure_norm_scratch(std::size_t needed, std::size_t cap_limit) noexcept {
         if (needed == 0 || needed > cap_limit) return false;
@@ -463,6 +641,17 @@ struct FullCapture::ShmCache {
 
     explicit ShmCache(X11WindowObserver& display) : observer(display) { segment.shmid = -1; }
     ~ShmCache() {
+        if (!diff_threads.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(diff_mutex);
+                diff_stop = true;
+                ++diff_gen;
+            }
+            diff_cv.notify_all();
+            for (auto& t : diff_threads) {
+                if (t.joinable()) t.join();
+            }
+        }
         if (damage_region) {
             observer.checked_request(0, [&](Display* d) { XFixesDestroyRegion(d, damage_region); });
             damage_region = 0;
@@ -471,6 +660,7 @@ struct FullCapture::ShmCache {
     }
 
     void release() {
+        drop_shm_image();
         if (attached) observer.checked_request(0, [&](Display* d) { XShmDetach(d, &segment); });
         attached = false;
         if (segment.shmaddr) ::shmdt(segment.shmaddr);
@@ -555,6 +745,13 @@ FullCapture::~FullCapture() {
     while (!redirected_.empty()) forget(redirected_.begin()->first);
 }
 
+void FullCapture::drop_pixmap(Source& source) noexcept {
+    if (!source.cached_pixmap.pixmap) return;
+    const auto pixmap = static_cast<Pixmap>(source.cached_pixmap.pixmap);
+    source.cached_pixmap = {};
+    observer_.checked_request(pixmap, [&](Display* d) { XFreePixmap(d, pixmap); }, false);
+}
+
 void FullCapture::drop_shadow(Source& source) noexcept {
     if (source.shadow.bytes <= shadow_bytes_used_) shadow_bytes_used_ -= source.shadow.bytes;
     else shadow_bytes_used_ = 0;
@@ -604,6 +801,7 @@ void FullCapture::store_shadow(Source& source, std::uint64_t epoch, unsigned wid
 void FullCapture::forget(s02::LifetimeId id) {
     const auto found = redirected_.find(id);
     if (found == redirected_.end()) return;
+    drop_pixmap(found->second);
     drop_shadow(found->second);
     const auto xid = found->second.xid;
     const auto damage = found->second.damage;
@@ -706,16 +904,23 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     Status got = 0;
     std::vector<s02::Rect> raw_rects;
     const bool clear_damage = tracked != redirected_.end() && tracked->second.damage;
+    const bool have_cached_pixmap = changed_only && tracked != redirected_.end() &&
+        tracked->second.cached_pixmap.pixmap != 0 &&
+        tracked->second.cached_pixmap.epoch == epoch &&
+        tracked->second.cached_pixmap.width == geometry.width &&
+        tracked->second.cached_pixmap.height == geometry.height;
     auto request = observer_.checked_request(xid, [&](Display* d) {
         if (clear_damage && !changed_only) {
             tracked->second.changed = false;
             tracked->second.deferred_rects.clear();
             XDamageSubtract(d, tracked->second.damage, 0, 0);
         }
-        got = XGetWindowAttributes(d, xid, &attr);
-        if (!changed_only || !got || attr.map_state != IsViewable || attr.c_class != InputOutput ||
-            attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
-            geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return;
+        if (!have_cached_pixmap) {
+            got = XGetWindowAttributes(d, xid, &attr);
+            if (!changed_only || !got || attr.map_state != IsViewable || attr.c_class != InputOutput ||
+                attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
+                geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return;
+        }
         tracked->second.changed = false;
         const auto region = shm_cache_->damage_region;
         XDamageSubtract(d, tracked->second.damage, 0, region);
@@ -735,9 +940,12 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         tracked->second.deferred_rects.clear();
     }
     if (request != X11Request::Complete) return {status_for(request), {}};
-    if (!got || attr.map_state != IsViewable || attr.c_class != InputOutput) return {CaptureStatus::Unavailable, {}};
-    if (attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
-        geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return {CaptureStatus::Stale, {}};
+    if (!have_cached_pixmap) {
+        if (!got || attr.map_state != IsViewable || attr.c_class != InputOutput) return {CaptureStatus::Unavailable, {}};
+        if (attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
+            geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return {CaptureStatus::Stale, {}};
+        if (attr.border_width > 32767) return {CaptureStatus::ResourceLimit, {}};
+    }
 
     std::vector<s02::Rect> areas;
     if (changed_only) {
@@ -749,14 +957,19 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     } else {
         areas.push_back({0, 0, geometry.width, geometry.height});
     }
-    if (attr.border_width > 32767) return {CaptureStatus::ResourceLimit, {}};
 
     std::optional<Layout> layout;
-    if (!attr.visual) return {CaptureStatus::Unsupported, {}};
-    const auto key = std::make_pair(attr.visual->visualid, attr.depth);
+    Visual* active_visual = have_cached_pixmap ? static_cast<Visual*>(tracked->second.cached_pixmap.visual) : attr.visual;
+    const unsigned active_depth = have_cached_pixmap ? tracked->second.cached_pixmap.depth : static_cast<unsigned>(attr.depth);
+    const unsigned inset = have_cached_pixmap ? tracked->second.cached_pixmap.inset : static_cast<unsigned>(attr.border_width);
+    if (!active_visual) return {CaptureStatus::Unsupported, {}};
+    const VisualID visual_id = have_cached_pixmap ? static_cast<VisualID>(tracked->second.cached_pixmap.visual_id)
+                                                  : attr.visual->visualid;
+    const auto key = std::make_pair(visual_id, static_cast<int>(active_depth));
     if (const auto cached = shm_cache_->layouts.find(key); cached != shm_cache_->layouts.end()) {
         layout = cached->second;
     } else {
+        if (have_cached_pixmap) return {CaptureStatus::Unsupported, {}};
         request = observer_.checked_request(xid, [&](Display* d) {
             layout = layout_for(d, attr, shm_cache_->formats);
         });
@@ -813,22 +1026,36 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
 
     state = redirect(record);
     if (state != CaptureStatus::Captured) return {state, {}};
-    PixmapOwner pixmap{observer_};
-    Window root = 0;
-    int x = 0, y = 0;
-    unsigned pw = 0, ph = 0, border = 0, depth = 0;
-    got = 0;
-    request = observer_.checked_request(xid, [&](Display* d) {
-        pixmap.value = XCompositeNameWindowPixmap(d, xid);
-        if (pixmap.value) got = XGetGeometry(d, pixmap.value, &root, &x, &y, &pw, &ph, &border, &depth);
-    }, false);
-    if (request != X11Request::Complete || !pixmap.value) {
-        if (request != X11Request::Complete) pixmap.value = 0;
-        return {request == X11Request::Complete ? CaptureStatus::Unavailable : status_for(request), {}};
+    Pixmap active_pixmap = 0;
+    PixmapOwner transient_pixmap{observer_};
+    if (have_cached_pixmap) {
+        active_pixmap = static_cast<Pixmap>(tracked->second.cached_pixmap.pixmap);
+    } else {
+        Window root = 0;
+        int x = 0, y = 0;
+        unsigned pw = 0, ph = 0, border = 0, depth = 0;
+        got = 0;
+        request = observer_.checked_request(xid, [&](Display* d) {
+            transient_pixmap.value = XCompositeNameWindowPixmap(d, xid);
+            if (transient_pixmap.value) got = XGetGeometry(d, transient_pixmap.value, &root, &x, &y, &pw, &ph, &border, &depth);
+        }, false);
+        if (request != X11Request::Complete || !transient_pixmap.value) {
+            if (request != X11Request::Complete) transient_pixmap.value = 0;
+            return {request == X11Request::Complete ? CaptureStatus::Unavailable : status_for(request), {}};
+        }
+        if (!got || root != observer_.root() || depth != active_depth ||
+            pw != geometry.width + 2 * inset || ph != geometry.height + 2 * inset) return {CaptureStatus::Stale, {}};
+        active_pixmap = transient_pixmap.value;
+        if (const auto live = redirected_.find(id); live != redirected_.end()) {
+            drop_pixmap(live->second);
+            live->second.cached_pixmap = {
+                static_cast<unsigned long>(transient_pixmap.value), epoch,
+                geometry.width, geometry.height, inset, active_depth,
+                static_cast<unsigned long>(visual_id), active_visual,
+            };
+            transient_pixmap.value = 0;
+        }
     }
-    const auto inset = static_cast<unsigned>(attr.border_width);
-    if (!got || root != observer_.root() || depth != static_cast<unsigned>(attr.depth) ||
-        pw != geometry.width + 2 * inset || ph != geometry.height + 2 * inset) return {CaptureStatus::Stale, {}};
 
     std::shared_ptr<FullImage> image;
     std::uint8_t* read_target = nullptr;
@@ -862,12 +1089,11 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         auto* dst = read_target ? read_target + write_offset : nullptr;
         bool copied = false;
         if (use_shm) {
-            ImageOwner shm_img{XShmCreateImage(observer_.display(), attr.visual, depth, ZPixmap,
-                                               shm_cache_->segment.shmaddr, &shm_cache_->segment,
-                                               area.width, area.height), true};
-            if (shm_img.value && shm_img.value->bytes_per_line == static_cast<int>(raw_stride)) {
-                request = observer_.checked_request(pixmap.value, [&](Display* d) {
-                    got = XShmGetImage(d, pixmap.value, shm_img.value, offset_x, offset_y, AllPlanes);
+            XImage* shm_img = shm_cache_->acquire_shm_image(
+                observer_.display(), active_visual, active_depth, area.width, area.height);
+            if (shm_img && shm_img->bytes_per_line == static_cast<int>(raw_stride)) {
+                request = observer_.checked_request(active_pixmap, [&](Display* d) {
+                    got = XShmGetImage(d, active_pixmap, shm_img, offset_x, offset_y, AllPlanes);
                 }, false);
                 if (request == X11Request::Complete && got) {
                     if (single_raw_fast) {
@@ -875,21 +1101,27 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
                         single_raw_stride = raw_stride;
                     } else if (use_raw_shadow) {
                         std::memcpy(dst, shm_cache_->segment.shmaddr, raw_stride * area.height);
-                    } else if (!normalize_into(*shm_img.value, *layout, area.width, area.height, raw_stride, dst)) {
+                    } else if (!normalize_into(*shm_img, *layout, area.width, area.height, raw_stride, dst)) {
                         return {CaptureStatus::Unsupported, {}};
                     }
                     copied = true;
                     used_shm = true;
+                } else if (request != X11Request::Complete && have_cached_pixmap) {
+                    drop_pixmap(tracked->second);
+                    return {status_for(request), {}};
                 }
             }
             if (!copied) use_shm = false;
         }
         if (!copied) {
             ImageOwner raw;
-            request = observer_.checked_request(pixmap.value, [&](Display* d) {
-                raw.value = XGetImage(d, pixmap.value, offset_x, offset_y, area.width, area.height, AllPlanes, ZPixmap);
+            request = observer_.checked_request(active_pixmap, [&](Display* d) {
+                raw.value = XGetImage(d, active_pixmap, offset_x, offset_y, area.width, area.height, AllPlanes, ZPixmap);
             }, false);
-            if (request != X11Request::Complete) return {status_for(request), {}};
+            if (request != X11Request::Complete) {
+                if (have_cached_pixmap) drop_pixmap(tracked->second);
+                return {status_for(request), {}};
+            }
             if (!raw.value || !raw.value->data || raw.value->bytes_per_line != static_cast<int>(raw_stride)) {
                 return {CaptureStatus::X11Failure, {}};
             }
@@ -930,10 +1162,32 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         std::vector<s02::Rect> exact_rects;
         if (single_raw_fast) {
             const auto& area = areas.front();
-            exact_rects = diff_bgrx32_exact(
-                shadow_span,
-                std::span<const std::uint8_t>(single_raw_ptr, single_raw_stride * area.height),
-                single_raw_stride, geometry.width, geometry.height, area, layout->channels == 3);
+            const unsigned lanes = (area.height >= 256 &&
+                                    static_cast<std::uint64_t>(area.width) * area.height >= 262144ULL)
+                ? shm_cache_->max_diff_lanes() : 1U;
+            if (lanes > 1U) {
+                std::array<std::vector<s02::Rect>, 4> stripe_rects;
+                const unsigned tile_rows = (area.height + 7U) / 8U;
+                shm_cache_->run_diff_lanes(lanes, [&](unsigned w) {
+                    const unsigned r0 = ((tile_rows * w) / lanes) * 8U;
+                    const unsigned r1 = std::min(area.height, ((tile_rows * (w + 1U)) / lanes) * 8U);
+                    if (r0 >= r1) return;
+                    const s02::Rect slice{area.x, area.y + static_cast<int>(r0), area.width, r1 - r0};
+                    stripe_rects[w] = diff_bgrx32_exact(
+                        shadow_span,
+                        std::span<const std::uint8_t>(single_raw_ptr + static_cast<std::size_t>(r0) * single_raw_stride,
+                                                      static_cast<std::size_t>(slice.height) * single_raw_stride),
+                        single_raw_stride, geometry.width, geometry.height, slice, layout->channels == 3);
+                });
+                for (unsigned w = 0; w < lanes; ++w) {
+                    exact_rects.insert(exact_rects.end(), stripe_rects[w].begin(), stripe_rects[w].end());
+                }
+            } else {
+                exact_rects = diff_bgrx32_exact(
+                    shadow_span,
+                    std::span<const std::uint8_t>(single_raw_ptr, single_raw_stride * area.height),
+                    single_raw_stride, geometry.width, geometry.height, area, layout->channels == 3);
+            }
         } else if (use_raw_shadow) {
             for (const auto& patch : patches) {
                 const std::size_t pstride = static_cast<std::size_t>(patch.rect.width) * 4U;
@@ -968,8 +1222,8 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         // Keep exact changed boxes crisp without merging across empty gaps.
         DamageMergePolicy tight_policy;
         tight_policy.max_regions = limits_.max_regions;
-        tight_policy.free_merge_pixels = 64;
-        tight_policy.max_waste_percent = 10;
+        tight_policy.free_merge_pixels = 0;
+        tight_policy.max_waste_percent = 5;
         tight_policy.full_coverage_percent = 85;
         const auto plan = plan_damage(exact_rects, geometry.width, geometry.height, tight_policy);
         if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};

@@ -21,7 +21,7 @@
 #include <map>
 #include <utility>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <tmmintrin.h>
+#include <immintrin.h>
 #endif
 
 namespace xgshell::s04 {
@@ -50,6 +50,26 @@ Qt::WindowFlags flags(SurfaceRole role) {
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+__attribute__((target("avx2")))
+void rgb24_row_to_rgb32_avx2(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+    const __m128i mask = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    const __m128i alpha = _mm_set1_epi32(static_cast<int>(0xFF000000U));
+    unsigned x = 0;
+    for (; x + 10 <= width; x += 8, src += 24, dst += 32) {
+        __m128i v0, v1;
+        std::memcpy(&v0, src, 16);
+        std::memcpy(&v1, src + 12, 16);
+        const __m128i o0 = _mm_or_si128(_mm_shuffle_epi8(v0, mask), alpha);
+        const __m128i o1 = _mm_or_si128(_mm_shuffle_epi8(v1, mask), alpha);
+        std::memcpy(dst, &o0, 16);
+        std::memcpy(dst + 16, &o1, 16);
+    }
+    for (; x < width; ++x, src += 3, dst += 4) {
+        const QRgb px = qRgb(src[0], src[1], src[2]);
+        std::memcpy(dst, &px, 4);
+    }
+}
+
 __attribute__((target("ssse3")))
 void rgb24_row_to_rgb32_ssse3(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
     const __m128i mask = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
@@ -67,12 +87,55 @@ void rgb24_row_to_rgb32_ssse3(const unsigned char* src, unsigned char* dst, unsi
         std::memcpy(dst, &px, 4);
     }
 }
+
+__attribute__((target("avx2")))
+void rgba32_row_to_argb32_avx2(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+    const __m256i mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    unsigned x = 0;
+    for (; x + 8 <= width; x += 8, src += 32, dst += 32) {
+        __m256i v;
+        std::memcpy(&v, src, 32);
+        const __m256i out = _mm256_shuffle_epi8(v, mask);
+        std::memcpy(dst, &out, 32);
+    }
+    for (; x < width; ++x, src += 4, dst += 4) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+}
+
+__attribute__((target("ssse3")))
+void rgba32_row_to_argb32_ssse3(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+    const __m128i mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    unsigned x = 0;
+    for (; x + 4 <= width; x += 4, src += 16, dst += 16) {
+        __m128i v;
+        std::memcpy(&v, src, 16);
+        const __m128i out = _mm_shuffle_epi8(v, mask);
+        std::memcpy(dst, &out, 16);
+    }
+    for (; x < width; ++x, src += 4, dst += 4) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+}
 #endif
 
 void rgb24_row_to_rgb32(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
     static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+    if (has_avx2) {
+        rgb24_row_to_rgb32_avx2(src, dst, width);
+        return;
+    }
     if (has_ssse3) {
         rgb24_row_to_rgb32_ssse3(src, dst, width);
         return;
@@ -80,6 +143,26 @@ void rgb24_row_to_rgb32(const unsigned char* src, unsigned char* dst, unsigned w
 #endif
     for (unsigned x = 0; x < width; ++x, src += 3, dst += 4) {
         const QRgb px = qRgb(src[0], src[1], src[2]);
+        std::memcpy(dst, &px, 4);
+    }
+}
+
+void rgba32_row_to_argb32(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+    if (has_avx2) {
+        rgba32_row_to_argb32_avx2(src, dst, width);
+        return;
+    }
+    if (has_ssse3) {
+        rgba32_row_to_argb32_ssse3(src, dst, width);
+        return;
+    }
+#endif
+    for (unsigned x = 0; x < width; ++x, src += 4, dst += 4) {
+        const QRgb px = qRgba(src[0], src[1], src[2], src[3]);
         std::memcpy(dst, &px, 4);
     }
 }
@@ -102,7 +185,10 @@ public:
                 dirty += marks_.front().area.adjusted(-1, -1, 1, 1);
                 marks_.pop_front();
             }
-            if (!dirty.isEmpty()) widget.update(dirty);
+            if (!dirty.isEmpty()) {
+                cache_dirty_ = true;
+                widget.update(dirty);
+            }
             if (!marks_.empty()) arm();
         });
     }
@@ -110,6 +196,9 @@ public:
     void clear() {
         timer_.stop();
         marks_.clear();
+        fill_cache_ = {};
+        border_cache_ = {};
+        cache_dirty_ = false;
     }
 
     void add(QRect viewport, QSize image, const std::vector<RegionRect>& regions) {
@@ -127,20 +216,23 @@ public:
             if (marks_.size() == max_marks) marks_.pop_front();
             marks_.push_back({area.translated(viewport.topLeft()), until});
         }
+        cache_dirty_ = true;
         if (!timer_.isActive()) arm();
     }
 
     void paint(QPainter& painter) const {
         if (marks_.empty()) return;
-        // Union first so overlapping commits don't accumulate opacity.
-        QRegion fill;
-        for (const auto& mark : marks_) fill |= mark.area;
-        // A pixel is on the outline if any direct neighbor is outside.
-        const auto inside = fill.translated(1, 0) & fill.translated(-1, 0) &
-                            fill.translated(0, 1) & fill.translated(0, -1);
+        if (cache_dirty_) {
+            fill_cache_ = {};
+            for (const auto& mark : marks_) fill_cache_ |= mark.area;
+            const auto inside = fill_cache_.translated(1, 0) & fill_cache_.translated(-1, 0) &
+                                fill_cache_.translated(0, 1) & fill_cache_.translated(0, -1);
+            border_cache_ = fill_cache_ - inside;
+            cache_dirty_ = false;
+        }
         painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        for (const auto& area : fill) painter.fillRect(area, QColor(0, 255, 0, 76));
-        for (const auto& area : fill - inside) painter.fillRect(area, QColor(0, 255, 0, 120));
+        for (const auto& area : fill_cache_) painter.fillRect(area, QColor(0, 255, 0, 76));
+        for (const auto& area : border_cache_) painter.fillRect(area, QColor(0, 255, 0, 120));
     }
 
 private:
@@ -148,6 +240,9 @@ private:
     static constexpr std::size_t max_marks = 512;
     struct Mark { QRect area; Clock::time_point until; };
     std::deque<Mark> marks_;
+    mutable QRegion fill_cache_;
+    mutable QRegion border_cache_;
+    mutable bool cache_dirty_ = false;
     QTimer timer_;
 
     void arm() {
@@ -201,7 +296,7 @@ public:
                 if (channels == 3) {
                     rgb24_row_to_rgb32(reinterpret_cast<const unsigned char*>(bytes.data()), target, rect.width);
                 } else {
-                    std::memcpy(target, bytes.data(), rect.stride);
+                    rgba32_row_to_argb32(reinterpret_cast<const unsigned char*>(bytes.data()), target, rect.width);
                 }
                 bytes.remove_prefix(rect.stride);
             }
@@ -368,7 +463,12 @@ protected:
                 painter.fillRect(bar, bg);
             }
             painter.setClipRegion(event->region());
-            painter.setRenderHint(QPainter::SmoothPixmapTransform, box.size() != backing_.image.size());
+            const auto src_size = backing_.image.size();
+            const bool integer_scale = src_size.width() > 0 && src_size.height() > 0 &&
+                box.width() >= src_size.width() && box.height() >= src_size.height() &&
+                (box.width() % src_size.width()) == 0 && (box.height() % src_size.height()) == 0;
+            painter.setRenderHint(QPainter::SmoothPixmapTransform,
+                                  box.size() != src_size && !integer_scale);
             painter.drawImage(box, backing_.image);
         }
         if (damage_) damage_->paint(painter);
@@ -779,18 +879,14 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
     }
 
     Backing next{permit->reservation(), QImage(static_cast<int>(frame.width), static_cast<int>(frame.height),
-         alpha ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGB32)};
+         alpha ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32)};
     if (next.image.isNull() || static_cast<std::uint64_t>(next.image.sizeInBytes()) != next.charge.bytes()) {
         return {PresentStatus::Resource, {}};
     }
     if (alpha) {
-        if (static_cast<std::size_t>(next.image.bytesPerLine()) == frame.stride) {
-            std::memcpy(next.image.bits(), bytes.data(), bytes.size());
-        } else {
-            for (unsigned y = 0; y < frame.height; ++y) {
-                auto* row = next.image.scanLine(static_cast<int>(y));
-                std::memcpy(row, bytes.data() + static_cast<std::size_t>(y) * frame.stride, frame.stride);
-            }
+        for (unsigned y = 0; y < frame.height; ++y) {
+            const auto* src = reinterpret_cast<const unsigned char*>(bytes.data() + static_cast<std::size_t>(y) * frame.stride);
+            rgba32_row_to_argb32(src, next.image.scanLine(static_cast<int>(y)), frame.width);
         }
     } else {
         for (unsigned y = 0; y < frame.height; ++y) {

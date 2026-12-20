@@ -603,6 +603,11 @@ bool CaptureBridge::start(const SessionResources& resources, const protocol::Pro
     compression_limit_ = (allow_lz4_ || allow_zstd_ || allow_zstd_delta_) ? profile_.encoded : 0;
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return false;
+    const int sock_buf = 1024 * 1024;
+    for (int fd : fds) {
+        (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof(sock_buf));
+    }
     child_.kind = ProcessKind::Xvfb;
     child_.label = "capture helper";
     const ChildStreams streams{fds[1], fds[1], STDERR_FILENO};
