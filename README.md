@@ -20,14 +20,15 @@ Same 4-core Linux machine, back-to-back runs.
 
 | Test | `main` | `goyshell` | Gain |
 | --- | ---: | ---: | --- |
-| Local network (0 ms ping) | 137 ms | **3.1 ms** | **44x faster**, 85% less data |
-| Home internet (20 ms ping) | 182 ms | **24.2 ms** | **7.5x faster**, 80% less data |
-| Wi-Fi (100 ms ping) | 440 ms | **104 ms** | **4.2x faster**, 58% less data |
-| Mobile hotspot (400 ms ping) | 1,339 ms | **404 ms** | **3.3x faster**, 30% less data |
-| Lossy Wi-Fi (100 ms, 2% loss) | 485 ms | **140 ms** | **3.5x faster**, 61% less data |
+| Local network (0 ms ping) | 137 ms | **2.2 ms** | **62x faster**, 85% less data |
+| Home internet (20 ms ping) | 182 ms | **23.2 ms** | **7.8x faster**, 80% less data |
+| Wi-Fi (100 ms ping) | 440 ms | **103 ms** | **4.3x faster**, 58% less data |
+| Mobile hotspot (400 ms ping) | 1,339 ms | **403 ms** | **3.3x faster**, 30% less data |
+| Lossy Wi-Fi (100 ms, 2% loss) | 485 ms | **138 ms** | **3.5x faster**, 61% less data |
+| Browser full repaint (1080p, tiny icon) | 6,075 KiB | **1.7 KiB** | **99.97% less data** |
 | Two small corner edits (1080p) | 108 KiB | **15.6 KiB** | **85% less data** |
 | Memory growth (1,500 updates) | 132 MiB | **0 KiB/update** | No leak |
-| All 24 speed and safety tests | 17 / 24 | **24 / 24** | All pass |
+| All 25 speed and safety tests | 17 / 24 | **25 / 25** | All pass |
 
 More details in the [branch report](docs/GOYSHELL-REPORT.md), [commit-by-commit speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md), and [security audit](docs/security/SECURITY-REPORT.md).
 
