@@ -25,6 +25,10 @@ volatile std::sig_atomic_t interrupted = 0;
 void interrupt(int) { interrupted = 1; }
 
 bool signals() {
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    ::sigemptyset(&ignore.sa_mask);
+    if (::sigaction(SIGPIPE, &ignore, nullptr) != 0) return false;
     struct sigaction action{};
     action.sa_handler = interrupt;
     ::sigemptyset(&action.sa_mask);

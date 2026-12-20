@@ -7,7 +7,7 @@
 #include <memory>
 #include <new>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <emmintrin.h>
+#include <tmmintrin.h>
 #endif
 
 #ifdef XGSHELL_HAVE_LZ4
@@ -61,17 +61,64 @@ void apply_pixel_delta(const char* src, char* dst, std::size_t len, unsigned ch)
     const auto* in = reinterpret_cast<const unsigned char*>(src);
     auto* out = reinterpret_cast<unsigned char*>(dst);
     for (unsigned i = 0; i < ch; ++i) out[i] = in[i];
-    if (ch == 3) {
-        for (std::size_t i = 3; i < len; ++i) out[i] = static_cast<unsigned char>(in[i] - in[i - 3]);
-    } else {
-        for (std::size_t i = 4; i < len; ++i) out[i] = static_cast<unsigned char>(in[i] - in[i - 4]);
+    std::size_t i = ch;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    for (; i + 16 <= len; i += 16) {
+        __m128i cur, prev;
+        std::memcpy(&cur, in + i, 16);
+        std::memcpy(&prev, in + i - ch, 16);
+        const __m128i diff = _mm_sub_epi8(cur, prev);
+        std::memcpy(out + i, &diff, 16);
     }
+#endif
+    for (; i < len; ++i) out[i] = static_cast<unsigned char>(in[i] - in[i - ch]);
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("ssse3")))
+void undo_pixel_delta_rgb24_ssse3(unsigned char* p, std::size_t len) noexcept {
+    alignas(16) unsigned char seed[16] = {
+        p[0], p[1], p[2], p[0], p[1], p[2], p[0], p[1], p[2], p[0], p[1], p[2], 0, 0, 0, 0};
+    __m128i carry;
+    std::memcpy(&carry, seed, 16);
+    const __m128i carry_mask = _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
+    std::size_t i = 3;
+    for (; i + 16 <= len; i += 12) {
+        __m128i v;
+        std::memcpy(&v, p + i, 16);
+        v = _mm_add_epi8(v, _mm_slli_si128(v, 3));
+        v = _mm_add_epi8(v, _mm_slli_si128(v, 6));
+        v = _mm_add_epi8(v, carry);
+        const auto lo = static_cast<std::uint64_t>(_mm_cvtsi128_si64(v));
+        const auto hi = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(v, 8)));
+        std::memcpy(p + i, &lo, 8);
+        std::memcpy(p + i + 8, &hi, 4);
+        carry = _mm_shuffle_epi8(v, carry_mask);
+    }
+    unsigned char r = p[i - 3], g = p[i - 2], b = p[i - 1];
+    for (; i + 3 <= len; i += 3) {
+        r = static_cast<unsigned char>(r + p[i]);
+        g = static_cast<unsigned char>(g + p[i + 1]);
+        b = static_cast<unsigned char>(b + p[i + 2]);
+        p[i] = r;
+        p[i + 1] = g;
+        p[i + 2] = b;
+    }
+    for (; i < len; ++i) p[i] = static_cast<unsigned char>(p[i] + p[i - 3]);
+}
+#endif
 
 void undo_pixel_delta(char* buf, std::size_t len, unsigned ch) noexcept {
     if (len <= ch) return;
     auto* p = reinterpret_cast<unsigned char*>(buf);
     if (ch == 3) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+        if (has_ssse3) {
+            undo_pixel_delta_rgb24_ssse3(p, len);
+            return;
+        }
+#endif
         unsigned char r = p[0], g = p[1], b = p[2];
         std::size_t i = 3;
         for (; i + 3 <= len; i += 3) {

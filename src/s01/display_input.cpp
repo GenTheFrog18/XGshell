@@ -62,8 +62,8 @@ unsigned DisplayInput::apply(std::string_view payload, const s02::WindowRecord* 
     const auto parsed = protocol::parse_input(payload);
     if (!parsed) return 2;
     const auto& in = *parsed;
-    const auto x = static_cast<int>(in.x / 65536);
-    const auto y = static_cast<int>(in.y / 65536);
+    const auto x = static_cast<int>(in.x >> 16);
+    const auto y = static_cast<int>(in.y >> 16);
     if (in.kind == 8) return release_all() ? 3 : 0;
     if (in.kind == 3 || in.kind == 6) {
         const auto old = held_.find(in.related_request);

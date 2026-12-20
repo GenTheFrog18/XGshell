@@ -143,6 +143,23 @@ int main() {
             std::string rgba_out(rgba_grad.size(), '\0');
             check(delta_rgba && decompressor.decompress(delta_rgba->bytes, rgba_out, MediaCodec::ZstdDelta) &&
                   rgba_out == rgba_grad, "ZstdDelta RGBA32 exact round trip");
+
+            // Check odd and multi-block RGB24 and RGBA32 lengths across SIMD tail boundaries.
+            for (const std::size_t n : {std::size_t{15}, std::size_t{16}, std::size_t{27},
+                                        std::size_t{37}, std::size_t{100}, std::size_t{65536},
+                                        std::size_t{65539}, std::size_t{131075}}) {
+                std::string raw(n, '\0');
+                for (std::size_t i = 0; i < n; ++i) {
+                    raw[i] = static_cast<char>((i / 3) * 5 + (i % 3) * 17);
+                }
+                for (const unsigned ch : {3U, 4U}) {
+                    if (const auto enc = compressor.compress(raw, raw.size(), big_pool, MediaCodec::ZstdDelta, ch)) {
+                        std::string dec(n, '\0');
+                        check(decompressor.decompress(enc->bytes, dec, MediaCodec::ZstdDelta) && dec == raw,
+                              "ZstdDelta odd-length exact round trip");
+                    }
+                }
+            }
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
