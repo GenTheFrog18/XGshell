@@ -1,38 +1,49 @@
 # XGshell live stats
 
-Watch live speed, data, and memory for a running session.
+> How I use `xgshell stats` to watch speed, network delay, and memory on a live session.
 
 ```sh
 xgshell stats SESSION_ID [--jsonl] [--once]
 ```
 
-The worker keeps fixed counters and the last 128 timing samples. Each check reads over a local socket once per second. It adds zero network traffic. Closing `xgshell stats` never stops your app. Missing values show as `n/a` (or `null` in `--jsonl`). Suffixes show units (`_us` microseconds, `_ms` milliseconds, `_s` seconds, `_B` bytes).
+Each check reads over a local socket once per second. It adds zero network traffic. Closing `xgshell stats` never stops your remote app. Missing values show as `n/a` (or `null` in `--jsonl`). Unit suffixes are `_us` (microseconds), `_ms` (milliseconds), `_s` (seconds), and `_B` (bytes).
+
+## Quick health check
+
+I start with these four lines to spot lag, bad Wi-Fi, or memory issues in 10 seconds.
+
+| What to watch | Healthy | Trouble sign | What it means |
+| --- | --- | --- | --- |
+| `heartbeat_rtt_ms` and `heartbeat_timeouts` | Steady ping, `0` timeouts | Spiking ping or `> 0` timeouts | Wi-Fi lag or dropped packets |
+| `pending_age_us` and `transfer_timeouts` | Small wait, `0` timeouts | Growing wait or `> 0` timeouts | Link is full or paused |
+| `lz4_decode_ms` and `qt_commit_ms` | Under `2 ms` on small edits | Over `15 ms` on every edit | Your desktop CPU is busy |
+| `reserved_B` and `peak_reserved_B` | Drops back when windows close | Climbs nonstop while idle | Heavy windows or memory pressure |
 
 ## Counter fields
 
 | Field | Meaning |
 | --- | --- |
 | `session`, `state`, `stopping` | Session ID, state (`running`, `stopping`, `failed`), and stop flag (`0` or `1`). |
-| `uptime_us`, `worker_first_commit_us` | Time since start and time until first window showed up. |
-| `interval_s` | Seconds since the last line. |
-| `rx_protocol_B`, `tx_protocol_B` | Total XGshell bytes read and sent over SSH (without SSH header bytes). |
+| `uptime_us`, `worker_first_commit_us` | Time since start and time until first window appeared. |
+| `interval_s` | Seconds since the last stats line. |
+| `rx_protocol_B`, `tx_protocol_B` | Total XGshell bytes read and sent over SSH (without SSH headers). |
 | `rx_protocol_B_s`, `tx_protocol_B_s` | Current read and send speed in bytes per second. |
 | `full`, `region`, `updates_s` | Full frames shown, partial edits shown, and updates per second. |
-| `raw_B`, `encoded_B`, `raw_over_encoded` | Raw pixel bytes vs wire bytes and shrink ratio (`10` means 10x smaller). |
+| `raw_B`, `encoded_B`, `raw_over_encoded` | Raw pixel bytes vs sent bytes and shrink ratio (`10` means 10x smaller). |
 | `lz4_raw_B`, `lz4_encoded_B` | Raw vs compressed bytes for compressed updates. |
 | `pending`, `pending_encoded_B`, `pending_age_us` | Active transfer flag (`0` or `1`), size, and wait time. |
-| `credit_outstanding_B`, `credit_available_B` | Transfer budget used vs free. |
+| `credit_outstanding_B`, `credit_available_B` | Send budget currently used vs free. |
 | `reserved_B`, `peak_reserved_B` | Current and peak client image memory. |
 | `rejected`, `canceled`, `discarded` | Refused, stopped, or dropped updates. |
-| `transfer_timeouts` | Updates that hit a timeout. |
+| `transfer_timeouts` | Updates that timed out before finishing. |
 | `heartbeat_attempts`, `heartbeat_timeouts` | Ping checks sent every 15 seconds and how many timed out. |
 | `refresh_requests`, `refresh_pending` | Manual `Ctrl+Shift+F5` redraws sent and still waiting. |
-| `remote_warnings`, `remote_error_code` | Server warnings and last server error code (`0` means none, `1` to `13` mark framing, version, feature, state, memory, display, launch, drop, timeout, finish, input, internal, or capture errors). |
+| `remote_warnings`, `remote_error_code` | Server warnings and last server error (`0` none, `1` to `13` mark framing, version, feature, state, memory, display, launch, drop, timeout, finish, input, internal, or capture errors). |
 | `failure_code` | Client error (`0` none, `1` start, `2` format, `3` network, `4` remote timeout, `5` display timeout, `6` first-image timeout, `7` stop timeout, `8` remote error, `9` memory limit, `10` local error, `11` cleanup error). |
 
 ## Timing fields
 
-Each timer prints `total`, `n` (up to 128 samples), `last`, `avg`, `p50`, `p95`, `p99` (100+ samples), and `max` in milliseconds.
+Each timer prints `total`, `n` (last 128 samples), `last`, `avg`, `p50`, `p95`, `p99` (100+ samples), and `max` in milliseconds.
 
 | Timer | What it measures |
 | --- | --- |
@@ -40,11 +51,13 @@ Each timer prints `total`, `n` (up to 128 samples), `last`, `avg`, `p50`, `p95`,
 | `admission_ms` | Wait from offer to memory reserve and accept (near `0 ms` on fast small edits). |
 | `assembly_ms` | Time from first piece arriving to finished image check. |
 | `lz4_decode_ms` | Time spent unpacking a compressed update. |
-| `qt_commit_ms` | Time spent copying pixels into the local window. |
+| `qt_commit_ms` | Time spent copying pixels into your local window. |
 | `refresh_commit_ms` | Full wait time for a manual `Ctrl+Shift+F5` redraw. |
 
 ## Limits and exit codes
 
-Stats cannot measure raw network ping (`network_rtt_ms`), key-to-monitor lag (`input_commit_ms`, `physical_display_ms`), or server clocks (`server_capture_ms`, `server_encode_ms`). Those stay `n/a` or `null`.
+Stats cannot read raw network ping (`network_rtt_ms`), key-to-screen lag (`input_commit_ms`, `physical_display_ms`), or server clocks (`server_capture_ms`, `server_encode_ms`). Those stay `n/a` or `null`.
 
-If `xgshell stats` says session not found, run `xgshell status SESSION_ID` under the same Linux user. The session may still be starting or already closed. Exit `0` means clean stop. Exit `1` means the session ended or access failed. Exit `2` means bad flags.
+If `xgshell stats` cannot find your session, run `xgshell status SESSION_ID` under the same Linux user. The session may still be starting or already closed. Exit `0` means clean stop. Exit `1` means the session ended or access failed. Exit `2` means bad flags.
+
+Other docs are [README.md](../README.md), my [branch report](GOYSHELL-REPORT.md), my [speed walkthrough](BENCHMARK-WALKTHROUGH.md), and my [security audit](security/SECURITY-REPORT.md).
