@@ -422,7 +422,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-V")) {
-            std::cout << "XGshell wire v1\n";
+            std::cout << "goyslop experimental\n";
             return 0;
         }
         if (argc >= 2 && std::string_view(argv[1]) == "stats") return monitor(argc, argv);

@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "--version" || mode == "-V") {
-            std::cout << "XGshell server wire v1\n";
+            std::cout << "goyslop experimental\n";
             return 0;
         }
     }
