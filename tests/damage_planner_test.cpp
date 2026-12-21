@@ -180,6 +180,23 @@ void test_pixel_diff_exact() {
         const std::uint64_t expected_area = 1280ULL * 720ULL + 240ULL * 24ULL + 32ULL * 160ULL;
         check(area == expected_area, "zero non-moving pixels may be added across stripes or L-shapes");
     }
+    // Case 7: >512 fragmented rects inside a 720p video area must not collapse to the full 1080p window.
+    {
+        std::vector<Rect> burst;
+        for (int y = 180; y < 860; y += 24) {
+            for (int x = 200; x < 1400; x += 48) {
+                burst.push_back({x, y, 16, 12});
+            }
+        }
+        check(burst.size() > 600, "burst exceeds old 512 whole-screen collapse threshold");
+        const auto plan = plan_damage(burst, 1920, 1080);
+        check(plan.kind == DamagePlan::Kind::Regions && !plan.rects.empty() && plan.rects.size() <= 16,
+              "large fragmented burst condenses via spatial grid into compact regions");
+        verify_non_overlapping(plan.rects, 1920, 1080);
+        std::uint64_t area = 0;
+        for (const auto& r : plan.rects) area += static_cast<std::uint64_t>(r.width) * r.height;
+        check(area < 1920ULL * 1080ULL * 60 / 100, "spatial grid must not blast the full 1080p window");
+    }
 }
 
 }  // namespace

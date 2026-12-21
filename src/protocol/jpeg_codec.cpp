@@ -1,17 +1,13 @@
 #include "xgshell/protocol/jpeg_codec.hpp"
 #include "bytes.hpp"
+#include "common/work_pool.hpp"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <condition_variable>
 #include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
-#include <mutex>
-#include <thread>
 #include <vector>
 
 #ifdef XGSHELL_HAVE_JPEG
@@ -24,116 +20,8 @@ namespace {
 constexpr unsigned max_jpeg_lanes = 4;
 constexpr unsigned min_parallel_height = 480;
 
-// Dynamic work-stealing pool reused across 1080p/4K motion frames without preemption stalls.
-class JpegPool {
-public:
-    JpegPool() noexcept {
-        const unsigned hw = std::thread::hardware_concurrency();
-        max_lanes_ = std::clamp(hw ? hw : 1U, 1U, max_jpeg_lanes);
-    }
-    ~JpegPool() {
-        if (threads_.empty()) return;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-            active_job_.reset();
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (auto& t : threads_) {
-            if (t.joinable()) t.join();
-        }
-    }
-    unsigned max_lanes() const noexcept { return max_lanes_; }
-
-    template <typename Fn>
-    void run(unsigned lanes, Fn&& fn) {
-        if (lanes <= 1U) {
-            fn(0);
-            return;
-        }
-        std::unique_lock<std::mutex> call_lock(call_mutex_, std::try_to_lock);
-        if (!call_lock.owns_lock()) {
-            for (unsigned i = 0; i < lanes; ++i) fn(i);
-            return;
-        }
-        const unsigned need = std::min(lanes, max_lanes_) - 1U;
-        while (threads_.size() < need) {
-            threads_.emplace_back([this] { loop(); });
-        }
-        auto job = std::make_shared<WorkItem>();
-        job->total = lanes;
-        job->pending.store(lanes, std::memory_order_relaxed);
-        job->exec = [](void* ctx, unsigned idx) { (*static_cast<Fn*>(ctx))(idx); };
-        job->ctx = &fn;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            active_job_ = job;
-            ++gen_;
-        }
-        cv_.notify_all();
-        drain(*job);
-        if (job->pending.load(std::memory_order_acquire) != 0) {
-            std::unique_lock<std::mutex> lock(done_mutex_);
-            done_cv_.wait(lock, [&] { return job->pending.load(std::memory_order_acquire) == 0; });
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            active_job_.reset();
-        }
-    }
-
-private:
-    struct WorkItem {
-        std::atomic<unsigned> next{0};
-        std::atomic<unsigned> pending{0};
-        unsigned total = 0;
-        void (*exec)(void*, unsigned) = nullptr;
-        void* ctx = nullptr;
-    };
-
-    void drain(WorkItem& job) {
-        for (;;) {
-            const unsigned idx = job.next.fetch_add(1U, std::memory_order_acq_rel);
-            if (idx >= job.total) return;
-            job.exec(job.ctx, idx);
-            if (job.pending.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
-                std::lock_guard<std::mutex> lock(done_mutex_);
-                done_cv_.notify_one();
-            }
-        }
-    }
-
-    void loop() {
-        std::size_t seen = 0;
-        for (;;) {
-            std::shared_ptr<WorkItem> job;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&] { return gen_ != seen; });
-                seen = gen_;
-                if (stop_) return;
-                job = active_job_;
-            }
-            if (job) drain(*job);
-        }
-    }
-
-    std::mutex call_mutex_;
-    std::mutex mutex_;
-    std::mutex done_mutex_;
-    std::condition_variable cv_;
-    std::condition_variable done_cv_;
-    std::vector<std::thread> threads_;
-    std::shared_ptr<WorkItem> active_job_;
-    unsigned max_lanes_ = 1;
-    std::size_t gen_ = 0;
-    bool stop_ = false;
-};
-
-JpegPool& jpeg_pool() noexcept {
-    static JpegPool pool;
-    return pool;
+common::WorkPool& jpeg_pool() noexcept {
+    return common::WorkPool::shared();
 }
 
 #ifdef XGSHELL_HAVE_JPEG
@@ -329,6 +217,37 @@ unsigned plan_strips(std::uint32_t full_height, unsigned lanes, std::array<Strip
     return count;
 }
 
+    std::optional<CompressedBlocks> pack_parts(const std::string* parts, std::size_t count,
+                                               std::size_t raw_size, std::size_t encoded_limit,
+                                               const ReservationPool& pool) {
+        std::size_t total = 2U;
+        for (std::size_t i = 0; i < count; ++i) total += parts[i].size();
+        if (total > encoded_limit || total * 10U >= raw_size * 8U) return {};
+        auto charge = pool.reserve(std::max(total, std::string{}.capacity()));
+        if (!charge) return {};
+        std::string tight;
+        try {
+            tight.reserve(total);
+            tight.resize_and_overwrite(total, [&](char* dst, std::size_t) noexcept {
+                dst[0] = static_cast<char>(count >> 8);
+                dst[1] = static_cast<char>(count & 0xFFU);
+                std::size_t off = 2U;
+                for (std::size_t i = 0; i < count; ++i) {
+                    std::memcpy(dst + off, parts[i].data(), parts[i].size());
+                    off += parts[i].size();
+                }
+                return off;
+            });
+        } catch (const std::bad_alloc&) {
+            return {};
+        }
+        if (tight.capacity() > charge.bytes()) {
+            charge = pool.reserve(tight.capacity());
+            if (!charge) return {};
+        }
+        return CompressedBlocks{std::move(charge), std::move(tight), MediaCodec::Jpeg};
+    }
+
 #endif
 
 }  // namespace
@@ -352,7 +271,6 @@ std::optional<CompressedBlocks> jpeg_compress_rgb24(
 #ifdef XGSHELL_HAVE_JPEG
     if (raw.empty() || encoded_limit == 0) return {};
 
-    std::string out;
     if (regions.empty()) {
         const std::uint32_t stride = full_width * 3U;
         if (static_cast<std::uint64_t>(stride) * full_height != raw.size()) return {};
@@ -362,81 +280,44 @@ std::optional<CompressedBlocks> jpeg_compress_rgb24(
 
         std::array<std::string, max_jpeg_lanes> parts{};
         std::array<bool, max_jpeg_lanes> ok{};
-        pool_workers.run(count, [&](unsigned lane) {
+        pool_workers.run(count, count, [&](unsigned, std::size_t lane) {
             const auto& st = strips[lane];
             const auto* ptr = reinterpret_cast<const unsigned char*>(
                 raw.data() + static_cast<std::size_t>(st.y) * stride);
             ok[lane] = encode_one_rgb24(ptr, full_width, st.h, stride, quality, parts[lane]);
         });
-        std::size_t total = 2U;
         for (unsigned i = 0; i < count; ++i) {
             if (!ok[i]) return {};
-            total += parts[i].size();
         }
-        if (total > encoded_limit || total * 10U >= raw.size() * 8U) return {};
-        auto charge = pool.reserve(std::max(total, std::string{}.capacity()));
-        if (!charge) return {};
-        std::string tight;
-        try {
-            tight.reserve(total);
-            tight.resize_and_overwrite(total, [&](char* dst, std::size_t) noexcept {
-                dst[0] = static_cast<char>(count >> 8);
-                dst[1] = static_cast<char>(count & 0xFFU);
-                std::size_t off = 2U;
-                for (unsigned i = 0; i < count; ++i) {
-                    std::memcpy(dst + off, parts[i].data(), parts[i].size());
-                    off += parts[i].size();
-                }
-                return off;
-            });
-        } catch (const std::bad_alloc&) {
-            return {};
-        }
-        if (tight.capacity() > charge.bytes()) {
-            charge = pool.reserve(tight.capacity());
-            if (!charge) return {};
-        }
-        return CompressedBlocks{std::move(charge), std::move(tight), MediaCodec::Jpeg};
-    } else {
-        const std::size_t count = regions.size();
-        if (count > 64U) return {};
-        out.reserve(std::min<std::size_t>(raw.size() / 2U + 64U, encoded_limit));
-        append(out, static_cast<std::uint16_t>(count));
-        std::string part;
-        std::size_t offset = 0;
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto& r = regions[i];
-            const std::uint64_t bytes = static_cast<std::uint64_t>(r.stride) * r.height;
-            if (bytes == 0 || bytes > raw.size() - offset) return {};
-            if (!encode_one_rgb24(reinterpret_cast<const unsigned char*>(raw.data() + offset),
-                                  r.width, r.height, r.stride, quality, part)) {
-                return {};
-            }
-            out.append(part);
-            offset += static_cast<std::size_t>(bytes);
-            if (out.size() > encoded_limit || out.size() * 10U >= raw.size() * 8U) return {};
-        }
-        if (offset != raw.size()) return {};
+        return pack_parts(parts.data(), count, raw.size(), encoded_limit, pool);
     }
 
-    if (out.empty() || out.size() > encoded_limit) return {};
-    auto charge = pool.reserve(std::max(out.size(), std::string{}.capacity()));
-    if (!charge) return {};
-    std::string tight;
-    try {
-        tight.reserve(out.size());
-        tight.resize_and_overwrite(out.size(), [&](char* dst, std::size_t n) noexcept {
-            std::memcpy(dst, out.data(), n);
-            return n;
-        });
-    } catch (const std::bad_alloc&) {
-        return {};
+    const std::size_t count = regions.size();
+    if (count > 64U) return {};
+    std::array<std::size_t, 64> offsets{};
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& r = regions[i];
+        const std::uint64_t bytes = static_cast<std::uint64_t>(r.stride) * r.height;
+        if (bytes == 0 || bytes > raw.size() - offset) return {};
+        offsets[i] = offset;
+        offset += static_cast<std::size_t>(bytes);
     }
-    if (tight.capacity() > charge.bytes()) {
-        charge = pool.reserve(tight.capacity());
-        if (!charge) return {};
+    if (offset != raw.size()) return {};
+    auto& pool_workers = jpeg_pool();
+    const unsigned lanes = (count >= 2U && raw.size() >= 131072U)
+        ? std::min<unsigned>(static_cast<unsigned>(count), pool_workers.max_lanes()) : 1U;
+    std::vector<std::string> parts(count);
+    std::array<bool, 64> ok{};
+    pool_workers.run(lanes, count, [&](unsigned, std::size_t i) {
+        const auto& r = regions[i];
+        ok[i] = encode_one_rgb24(reinterpret_cast<const unsigned char*>(raw.data() + offsets[i]),
+                                 r.width, r.height, r.stride, quality, parts[i]);
+    });
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!ok[i]) return {};
     }
-    return CompressedBlocks{std::move(charge), std::move(tight), MediaCodec::Jpeg};
+    return pack_parts(parts.data(), count, raw.size(), encoded_limit, pool);
 #else
     (void)raw; (void)full_width; (void)full_height; (void)regions;
     (void)quality; (void)encoded_limit; (void)pool;
@@ -478,7 +359,7 @@ bool jpeg_decompress_rgb24(
         if (!reader.done()) return false;
 
         std::array<bool, max_jpeg_lanes> ok{};
-        jpeg_pool().run(count, [&](unsigned lane) {
+        jpeg_pool().run(count, count, [&](unsigned, std::size_t lane) {
             const auto& st = strips[lane];
             auto* dst = reinterpret_cast<unsigned char*>(
                 decoded.data() + static_cast<std::size_t>(st.y) * stride);
@@ -492,23 +373,36 @@ bool jpeg_decompress_rgb24(
     }
 
     if (count != regions.size() || count > 64U) return false;
+    std::array<std::string_view, 64> chunks{};
+    std::array<std::size_t, 64> dst_offsets{};
     std::size_t dst_offset = 0;
     for (std::size_t i = 0; i < regions.size(); ++i) {
         const auto chunk_len = reader.u32();
         if (chunk_len == 0 || chunk_len > encoded.size()) return false;
-        const auto chunk = reader.take(chunk_len);
-        if (chunk.size() != chunk_len) return false;
+        chunks[i] = reader.take(chunk_len);
+        if (chunks[i].size() != chunk_len) return false;
         const auto& r = regions[i];
         const std::uint64_t bytes = static_cast<std::uint64_t>(r.stride) * r.height;
         if (bytes == 0 || bytes > decoded.size() - dst_offset) return false;
-        if (!decode_one_rgb24(reinterpret_cast<const unsigned char*>(chunk.data()), chunk.size(),
-                              reinterpret_cast<unsigned char*>(decoded.data() + dst_offset),
-                              r.width, r.height, r.stride)) {
-            return false;
-        }
+        dst_offsets[i] = dst_offset;
         dst_offset += static_cast<std::size_t>(bytes);
     }
-    return reader.done() && dst_offset == decoded.size();
+    if (!reader.done() || dst_offset != decoded.size()) return false;
+    auto& pool_workers = jpeg_pool();
+    const unsigned lanes = (count >= 2U && decoded.size() >= 131072U)
+        ? std::min<unsigned>(count, pool_workers.max_lanes()) : 1U;
+    std::array<bool, 64> ok{};
+    pool_workers.run(lanes, count, [&](unsigned, std::size_t i) {
+        const auto& r = regions[i];
+        ok[i] = decode_one_rgb24(reinterpret_cast<const unsigned char*>(chunks[i].data()),
+                                 chunks[i].size(),
+                                 reinterpret_cast<unsigned char*>(decoded.data() + dst_offsets[i]),
+                                 r.width, r.height, r.stride);
+    });
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!ok[i]) return false;
+    }
+    return true;
 #else
     (void)encoded; (void)decoded; (void)full_width; (void)full_height;
     (void)regions; (void)encoded_limit;

@@ -260,6 +260,53 @@ void bench_damage_planner(BenchReport& report) {
         dq.p99 <= 2000.0, dq.p99, 2000.0, "us",
         "p50=" + std::to_string(dq.p50) + "us p95=" + std::to_string(dq.p95) + "us"
     });
+
+    // Measure 60fps 1080p video diff + damage plan (720p active video + 240 scattered UI tiles).
+    std::vector<std::uint8_t> vpatch = shadow;
+    for (unsigned y = 180; y < 900; ++y) {
+        for (unsigned x = 200; x < 1480; ++x) {
+            vpatch[(static_cast<std::size_t>(y) * 1920U + x) * 4U + 2U] = static_cast<std::uint8_t>((x ^ y) & 0xFFU);
+        }
+    }
+    for (unsigned i = 0; i < 60; ++i) {
+        const unsigned bx = 40U + (i % 15U) * 120U;
+        const unsigned by = 24U + (i / 15U) * 32U;
+        for (unsigned dy = 0; dy < 12; ++dy) {
+            for (unsigned dx = 0; dx < 24; ++dx) {
+                vpatch[(static_cast<std::size_t>(by + dy) * 1920U + (bx + dx)) * 4U] = 0xdd;
+            }
+        }
+    }
+    for (int w = 0; w < 3; ++w) {
+        auto r = diff_bgrx32_exact(shadow, vpatch, 1920U * 4U, 1920, 1080, {0, 0, 1920, 1080}, true);
+        DamageMergePolicy vp;
+        vp.max_regions = 12; vp.free_merge_pixels = 4096; vp.max_waste_percent = 15; vp.full_coverage_percent = 80;
+        auto p = plan_damage(r, 1920, 1080, vp);
+        do_not_optimize(p.rects.size());
+    }
+    SampleSeries vdiff_us;
+    vdiff_us.reserve(40);
+    std::size_t video_rects = 0;
+    for (int i = 0; i < 40; ++i) {
+        const auto t0 = Clock::now();
+        auto r = diff_bgrx32_exact(shadow, vpatch, 1920U * 4U, 1920, 1080, {0, 0, 1920, 1080}, true);
+        DamageMergePolicy vp;
+        vp.max_regions = 12; vp.free_merge_pixels = 4096; vp.max_waste_percent = 15; vp.full_coverage_percent = 80;
+        auto p = plan_damage(r, 1920, 1080, vp);
+        video_rects = p.rects.size();
+        do_not_optimize(video_rects);
+        vdiff_us.record(elapsed_us(t0));
+    }
+    const auto vq = vdiff_us.raw_summary();
+    ScenarioResult vsc;
+    vsc.name = "M2_video_dirty_1080p";
+    vsc.profile = "micro";
+    vsc.passed = vq.p99 <= 2500.0 && video_rects > 0 && video_rects <= 12;
+    vsc.raw_latency = vq;
+    vsc.co_latency = vq;
+    vsc.metrics["video_rects"] = static_cast<double>(video_rects);
+    vsc.detail = "1080p 720p-video + 60-UI-fragment diff + coarse plan (us)";
+    report.scenarios.push_back(vsc);
 }
 
 void bench_codecs(BenchReport& report) {
@@ -845,6 +892,40 @@ void bench_audio_and_video(BenchReport& report) {
             "enc=" + std::to_string(eq.p50) + "ms dec=" + std::to_string(dq.p50) +
                 "ms size=" + std::to_string(enc_bytes / 1024.0) + "KiB (" + std::to_string(saved_pct) + "% saved)"
         });
+
+        // Measure 4-strip parallel region JPEG encode+decode for 1080p live video updates.
+        const std::vector<JpegRect> vstrips{
+            {w, 272, w * 3U}, {w, 272, w * 3U}, {w, 272, w * 3U}, {w, 264, w * 3U}
+        };
+        SampleSeries renc_ms, rdec_ms;
+        renc_ms.reserve(15);
+        rdec_ms.reserve(15);
+        std::size_t renc_bytes = 0;
+        for (int i = 0; i < 18; ++i) {
+            const auto t0 = Clock::now();
+            auto c = jpeg_compress_rgb24(raw, w, h, vstrips, 82, reference_profile.encoded, pool);
+            const auto t1 = Clock::now();
+            if (!c) throw std::runtime_error("1080p region JPEG compress failed");
+            renc_bytes = c->bytes.size();
+            const bool ok = jpeg_decompress_rgb24(c->bytes, decoded, w, h, vstrips, reference_profile.encoded);
+            const auto t2 = Clock::now();
+            if (!ok) throw std::runtime_error("1080p region JPEG decompress failed");
+            if (i >= 3) {
+                renc_ms.record(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                rdec_ms.record(std::chrono::duration<double, std::milli>(t2 - t1).count());
+            }
+        }
+        const auto req = renc_ms.raw_summary();
+        const auto rdq = rdec_ms.raw_summary();
+        ScenarioResult rsc;
+        rsc.name = "M6_video_region_jpeg_1080p";
+        rsc.profile = "micro";
+        rsc.passed = req.p50 <= 4.0 && rdq.p50 <= 4.0;
+        rsc.raw_latency = req;
+        rsc.co_latency = rdq;
+        rsc.metrics["encoded_kib"] = static_cast<double>(renc_bytes) / 1024.0;
+        rsc.detail = "1080p 4-strip parallel region JPEG q=82 enc(raw) & dec(co) (ms)";
+        report.scenarios.push_back(rsc);
     }
 }
 

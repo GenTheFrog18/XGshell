@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <poll.h>
@@ -85,6 +86,14 @@ private:
         out.push_back(digits[b & 15U]);
     }
     return out;
+}
+
+template <typename Fn>
+[[nodiscard]] inline bool resolve_symbol(void* handle, const char* name, Fn& out) noexcept {
+    void* sym = ::dlsym(handle, name);
+    if (!sym) return false;
+    std::memcpy(&out, &sym, sizeof(out));
+    return true;
 }
 
 inline void explicit_zero(void* data, std::size_t bytes) noexcept {

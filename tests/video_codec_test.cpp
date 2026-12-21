@@ -71,6 +71,18 @@ void test_jpeg_full_and_regions() {
     std::string multi_dec(multi_raw.size(), '\0');
     check(jpeg_decompress_rgb24(multi_enc->bytes, multi_dec, w, h, rects, reference_profile.encoded),
           "decompress multi-region JPEG");
+
+    // 4-strip parallel 1080p region JPEG roundtrip (live video player fast-path).
+    const unsigned vw = 1280, vh = 720;
+    const auto vraw = make_gradient_rgb24(vw, vh);
+    const std::vector<JpegRect> strips{
+        {vw, 192, vw * 3}, {vw, 192, vw * 3}, {vw, 192, vw * 3}, {vw, 144, vw * 3}
+    };
+    auto venc = jpeg_compress_rgb24(vraw, 1920, 1080, strips, 76, reference_profile.encoded, pool);
+    check(venc.has_value() && venc->bytes.size() * 8U < vraw.size(), "parallel 4-strip video JPEG compress");
+    std::string vdec(vraw.size(), '\0');
+    check(jpeg_decompress_rgb24(venc->bytes, vdec, 1920, 1080, strips, reference_profile.encoded),
+          "parallel 4-strip video JPEG decompress");
 }
 
 void test_quality_config_wire() {

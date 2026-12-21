@@ -198,8 +198,10 @@ void GpuCanvas::clear_frame() {
     update();
 }
 
-void GpuCanvas::set_overlay_painter(std::function<void(QPainter&)> overlay) {
+void GpuCanvas::set_overlay_painter(std::function<void(QPainter&)> overlay,
+                                    std::function<bool()> is_active) {
     overlay_ = std::move(overlay);
+    overlay_active_ = std::move(is_active);
 }
 
 void GpuCanvas::set_fallback_handler(std::function<void()> on_fallback) {
@@ -586,7 +588,7 @@ void GpuCanvas::paintGL() {
     program_->release();
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    if (overlay_) {
+    if (overlay_ && (!overlay_active_ || overlay_active_())) {
         QPainter painter(this);
         overlay_(painter);
     }

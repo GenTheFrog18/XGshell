@@ -86,13 +86,15 @@ public:
     CaptureResult capture(LifetimeId id, std::uint64_t epoch,
                           ReadPreference preference = ReadPreference::PreferSharedMemory);
     CaptureResult capture_changes(LifetimeId id, std::uint64_t epoch);
+    CaptureResult capture_region(LifetimeId id, std::uint64_t epoch, Rect rect);
 
 private:
     struct ShmCache;
     FullCapture(X11WindowObserver& observer, protocol::ReservationPool pool, CaptureLimits limits);
     CaptureStatus current(LifetimeId id, std::uint64_t epoch, WindowRecord& record);
     CaptureStatus redirect(const WindowRecord& record);
-    CaptureResult read(LifetimeId id, std::uint64_t epoch, ReadPreference preference, bool changed_only);
+    CaptureResult read(LifetimeId id, std::uint64_t epoch, ReadPreference preference,
+                       bool changed_only, std::optional<Rect> forced_region = std::nullopt);
 
     struct ShadowFrame {
         std::uint64_t epoch = 0;

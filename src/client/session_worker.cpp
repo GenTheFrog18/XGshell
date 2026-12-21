@@ -222,7 +222,7 @@ public:
         }
         if (!gui_) return;
         const auto now_hud = Clock::now();
-        if (now_hud - last_hud_refresh_ >= 500ms) {
+        if (gui_->hud_visible() && now_hud - last_hud_refresh_ >= 500ms) {
             const auto snap = statistics();
             const double dt = std::max(0.05, std::chrono::duration<double>(now_hud - last_hud_refresh_).count());
             const std::uint64_t total_upd = snap[S::Full] + snap[S::Region];

@@ -96,7 +96,7 @@ add_library(xgshell_protocol
     src/protocol/transfer.cpp
     src/protocol/wire.cpp
 )
-target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
 target_compile_features(xgshell_protocol PUBLIC cxx_std_23)
 target_link_libraries(xgshell_protocol PRIVATE xgshell_warnings Threads::Threads)
 
@@ -174,6 +174,7 @@ if(XGSHELL_SERVER)
         src/server/screen_capture.cpp
         src/server/pixel_diff.cpp
     )
+    target_include_directories(xgshell_server_capture PRIVATE src)
     target_link_libraries(xgshell_server_capture PUBLIC xgshell_server_core xgshell_protocol
         PRIVATE X11::Xcomposite X11::Xdamage X11::Xfixes X11::Xrender X11::Xext Threads::Threads xgshell_warnings)
 

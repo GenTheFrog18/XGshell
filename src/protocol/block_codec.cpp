@@ -1,16 +1,12 @@
 #include "xgshell/protocol/block_codec.hpp"
 #include "bytes.hpp"
+#include "common/work_pool.hpp"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <condition_variable>
 #include <cstring>
 #include <functional>
-#include <memory>
-#include <mutex>
 #include <new>
-#include <thread>
 #include <vector>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -45,117 +41,7 @@ void write_be32(char* dst, std::uint32_t v) noexcept {
     dst[3] = static_cast<char>(v & 0xFFU);
 }
 
-// Dynamic work-stealing pool that never stalls waiting on preempted workers.
-class ParallelPool {
-public:
-    ParallelPool() noexcept {
-        const unsigned hw = std::thread::hardware_concurrency();
-        max_lanes_ = std::clamp(hw ? hw : 1U, 1U, max_codec_lanes);
-    }
-
-    ~ParallelPool() {
-        if (threads_.empty()) return;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-            active_job_.reset();
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (auto& t : threads_) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-    unsigned max_lanes() const noexcept { return max_lanes_; }
-
-    struct WorkItem {
-        std::atomic<std::size_t> next{0};
-        std::atomic<std::size_t> pending{0};
-        std::size_t total = 0;
-        void (*exec)(void*, unsigned, std::size_t) = nullptr;
-        void* ctx = nullptr;
-    };
-
-    template <typename Fn>
-    void run_items(unsigned lanes, std::size_t count, Fn&& fn) {
-        if (lanes <= 1U || count <= 1U) {
-            for (std::size_t i = 0; i < count; ++i) fn(0U, i);
-            return;
-        }
-        const unsigned need_workers = std::min(lanes, max_lanes_) - 1U;
-        ensure_workers(need_workers);
-        auto job = std::make_shared<WorkItem>();
-        job->total = count;
-        job->pending.store(count, std::memory_order_relaxed);
-        job->exec = [](void* ctx, unsigned lane, std::size_t idx) {
-            (*static_cast<Fn*>(ctx))(lane, idx);
-        };
-        job->ctx = &fn;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            active_job_ = job;
-            active_workers_ = need_workers;
-            ++gen_;
-        }
-        cv_.notify_all();
-        drain_job(*job, 0U);
-        if (job->pending.load(std::memory_order_acquire) != 0) {
-            std::unique_lock<std::mutex> lock(done_mutex_);
-            done_cv_.wait(lock, [&] { return job->pending.load(std::memory_order_acquire) == 0; });
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            active_job_.reset();
-        }
-    }
-
-private:
-    void drain_job(WorkItem& job, unsigned lane) {
-        for (;;) {
-            const std::size_t idx = job.next.fetch_add(1U, std::memory_order_acq_rel);
-            if (idx >= job.total) return;
-            job.exec(job.ctx, lane, idx);
-            if (job.pending.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
-                std::lock_guard<std::mutex> lock(done_mutex_);
-                done_cv_.notify_one();
-            }
-        }
-    }
-
-    void ensure_workers(unsigned count) {
-        while (threads_.size() < count) {
-            const unsigned worker_id = static_cast<unsigned>(threads_.size()) + 1U;
-            threads_.emplace_back([this, worker_id] { worker_loop(worker_id); });
-        }
-    }
-
-    void worker_loop(unsigned lane) {
-        std::size_t seen = 0;
-        for (;;) {
-            std::shared_ptr<WorkItem> job;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&] { return gen_ != seen; });
-                seen = gen_;
-                if (stop_) return;
-                if (lane <= active_workers_) job = active_job_;
-            }
-            if (job) drain_job(*job, lane);
-        }
-    }
-
-    std::mutex mutex_;
-    std::mutex done_mutex_;
-    std::condition_variable cv_;
-    std::condition_variable done_cv_;
-    std::vector<std::thread> threads_;
-    std::shared_ptr<WorkItem> active_job_;
-    unsigned active_workers_ = 0;
-    unsigned max_lanes_ = 1;
-    std::size_t gen_ = 0;
-    bool stop_ = false;
-};
+using ParallelPool = common::WorkPool;
 
 std::size_t blocks_for(std::size_t size) noexcept {
     return (size + block_size - 1) / block_size;
@@ -643,7 +529,7 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
 
         const std::size_t rem_blocks = total_blocks - 2U;
         std::atomic<bool> failed{false};
-        state_->workers.run_items(lane_count, rem_blocks, [&](unsigned w, std::size_t idx) {
+        state_->workers.run(lane_count, rem_blocks, [&](unsigned w, std::size_t idx) {
             if (failed.load(std::memory_order_relaxed)) return;
             auto& lane = state_->lanes[w];
             const std::size_t b = 2U + idx;
@@ -908,7 +794,7 @@ bool BlockDecompressor::decompress(std::string_view encoded, std::string& decode
     };
 
     std::atomic<bool> failed{false};
-    state_->workers.run_items(lane_count, count, [&](unsigned w, std::size_t idx) {
+    state_->workers.run(lane_count, count, [&](unsigned w, std::size_t idx) {
         if (failed.load(std::memory_order_relaxed)) return;
         if (!decode_one(state_->lanes[w], spans[idx])) {
             failed.store(true, std::memory_order_relaxed);

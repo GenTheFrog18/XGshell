@@ -15,6 +15,7 @@
 #include <QCloseEvent>
 #include <QImage>
 #include <QPainter>
+#include <QPen>
 #include <QThread>
 #include <QVariant>
 #include <QWidget>
@@ -220,13 +221,14 @@ struct Backing {
     QImage image;
 };
 
-// green flash boxes for --show-damage
+// Lightweight GPU-aware outlines for --damage-overlay with mark deduplication.
 class DamageHighlights {
 public:
-    explicit DamageHighlights(QWidget& widget) {
+    DamageHighlights(QWidget& owner, std::function<void(const QRegion&)> invalidate)
+        : invalidate_(std::move(invalidate)) {
         timer_.setSingleShot(true);
         timer_.setTimerType(Qt::PreciseTimer);
-        QObject::connect(&timer_, &QTimer::timeout, &widget, [this, &widget] {
+        QObject::connect(&timer_, &QTimer::timeout, &owner, [this] {
             const auto now = Clock::now();
             QRegion dirty;
             while (!marks_.empty() && marks_.front().until <= now) {
@@ -235,34 +237,68 @@ public:
             }
             if (!dirty.isEmpty()) {
                 cache_dirty_ = true;
-                widget.update(dirty);
+                if (invalidate_) invalidate_(dirty);
             }
             if (!marks_.empty()) arm();
         });
     }
 
+    [[nodiscard]] bool active() const noexcept { return !marks_.empty(); }
+
     void clear() {
+        const bool had = !marks_.empty();
         timer_.stop();
         marks_.clear();
         fill_cache_ = {};
         border_cache_ = {};
         cache_dirty_ = false;
+        if (had && invalidate_) invalidate_(QRegion());
     }
 
     void add(QRect viewport, QSize image, const std::vector<RegionRect>& regions) {
-        if (regions.empty()) clear(); // A full image starts a new generation.
-        if (viewport.isEmpty()) return;
-        const auto until = Clock::now() + std::chrono::milliseconds(200);
-        if (regions.empty()) marks_.push_back({viewport, until});
-        for (const auto& r : regions) {
-            // Round outward with integer math to avoid floating-point drift when scaled.
-            const auto left = qint64(r.x) * viewport.width() / image.width();
-            const auto top = qint64(r.y) * viewport.height() / image.height();
-            const auto right = (qint64(r.x + r.width) * viewport.width() - 1) / image.width();
-            const auto bottom = (qint64(r.y + r.height) * viewport.height() - 1) / image.height();
-            const QRect area(QPoint(left, top), QPoint(right, bottom));
-            if (marks_.size() == max_marks) marks_.pop_front();
-            marks_.push_back({area.translated(viewport.topLeft()), until});
+        if (regions.empty()) {
+            timer_.stop();
+            marks_.clear();
+            fill_cache_ = {};
+            border_cache_ = {};
+            cache_dirty_ = false;
+        }
+        if (viewport.isEmpty() || image.isEmpty()) return;
+        const auto now = Clock::now();
+        while (!marks_.empty() && marks_.front().until <= now) marks_.pop_front();
+        const auto until = now + lifetime;
+        auto push_mark = [&](const QRect& box) {
+            // Refresh matching rects in place so 60 fps video stays at 1 mark instead of 512.
+            for (auto it = marks_.begin(); it != marks_.end(); ++it) {
+                if (it->area == box) {
+                    marks_.erase(it);
+                    break;
+                }
+            }
+            if (marks_.size() >= max_marks) marks_.pop_front();
+            marks_.push_back({box, until});
+        };
+        if (regions.empty()) {
+            push_mark(viewport);
+        } else {
+            std::vector<QRect> boxes;
+            boxes.reserve(regions.size());
+            for (const auto& r : regions) {
+                const auto left = qint64(r.x) * viewport.width() / image.width();
+                const auto top = qint64(r.y) * viewport.height() / image.height();
+                const auto right = (qint64(r.x + r.width) * viewport.width() - 1) / image.width();
+                const auto bottom = (qint64(r.y + r.height) * viewport.height() - 1) / image.height();
+                const QRect area = QRect(QPoint(static_cast<int>(left), static_cast<int>(top)),
+                                         QPoint(static_cast<int>(right), static_cast<int>(bottom)))
+                                       .translated(viewport.topLeft());
+                if (!boxes.empty() && boxes.back().left() == area.left() &&
+                    boxes.back().right() == area.right() && boxes.back().bottom() + 2 >= area.top()) {
+                    boxes.back() = boxes.back().united(area);
+                } else {
+                    boxes.push_back(area);
+                }
+            }
+            for (const auto& box : boxes) push_mark(box);
         }
         cache_dirty_ = true;
         if (!timer_.isActive()) arm();
@@ -273,24 +309,36 @@ public:
         if (cache_dirty_) {
             fill_cache_ = {};
             for (const auto& mark : marks_) fill_cache_ |= mark.area;
-            const auto inside = fill_cache_.translated(1, 0) & fill_cache_.translated(-1, 0) &
-                                fill_cache_.translated(0, 1) & fill_cache_.translated(0, -1);
-            border_cache_ = fill_cache_ - inside;
+            if (marks_.size() <= 16U) {
+                const auto inside = fill_cache_.translated(1, 0) & fill_cache_.translated(-1, 0) &
+                                    fill_cache_.translated(0, 1) & fill_cache_.translated(0, -1);
+                border_cache_ = fill_cache_ - inside;
+            } else {
+                border_cache_ = {};
+            }
             cache_dirty_ = false;
         }
         painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
         for (const auto& area : fill_cache_) painter.fillRect(area, QColor(0, 255, 0, 76));
-        for (const auto& area : border_cache_) painter.fillRect(area, QColor(0, 255, 0, 120));
+        if (!border_cache_.isEmpty()) {
+            for (const auto& area : border_cache_) painter.fillRect(area, QColor(0, 255, 0, 120));
+        } else {
+            painter.setPen(QPen(QColor(0, 255, 0, 140), 1));
+            painter.setBrush(Qt::NoBrush);
+            for (const auto& mark : marks_) painter.drawRect(mark.area.adjusted(0, 0, -1, -1));
+        }
     }
 
 private:
     using Clock = std::chrono::steady_clock;
-    static constexpr std::size_t max_marks = 512;
+    static constexpr std::chrono::milliseconds lifetime{200};
+    static constexpr std::size_t max_marks = 48;
     struct Mark { QRect area; Clock::time_point until; };
     std::deque<Mark> marks_;
     mutable QRegion fill_cache_;
     mutable QRegion border_cache_;
     mutable bool cache_dirty_ = false;
+    std::function<void(const QRegion&)> invalidate_;
     QTimer timer_;
 
     void arm() {
@@ -305,7 +353,13 @@ public:
                   protocol::Profile profile, std::function<void()> close)
         : QWidget(nullptr, flags(role)), hud_visible_(show_hud), scale_mode_(scale_mode), profile_(profile),
           close_(std::move(close)) {
-        if (show_damage) damage_ = std::make_unique<DamageHighlights>(*this);
+        if (show_damage) {
+            damage_ = std::make_unique<DamageHighlights>(*this, [this](const QRegion& dirty) {
+                if (gpu_active_ && gpu_) gpu_->update();
+                else if (dirty.isEmpty()) update();
+                else update(dirty);
+            });
+        }
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_ShowWithoutActivating);
         if (!ordinary(role)) {
@@ -317,10 +371,12 @@ public:
             if (use_gpu) {
                 gpu_ = new GpuCanvas(this, false);
                 gpu_->setGeometry(rect());
-                gpu_->set_overlay_painter([this](QPainter& painter) {
-                    if (damage_) damage_->paint(painter);
-                    if (hud_visible_) paint_debug_hud(painter, rect(), hud_metrics_);
-                });
+                gpu_->set_overlay_painter(
+                    [this](QPainter& painter) {
+                        if (damage_) damage_->paint(painter);
+                        if (hud_visible_) paint_debug_hud(painter, rect(), hud_metrics_);
+                    },
+                    [this] { return (damage_ && damage_->active()) || hud_visible_; });
                 gpu_->set_fallback_handler([this] {
                     if (gpu_) {
                         gpu_->hide();
@@ -457,7 +513,8 @@ public:
         if (mode == ScaleMode::Auto && ordinary(target_.role) && initial_size_) {
             schedule_remote_resize();
         }
-        update();
+        if (gpu_active_ && gpu_) gpu_->update();
+        else update();
     }
     void set_hud_visible(bool visible) {
         hud_visible_ = visible;
@@ -1047,6 +1104,10 @@ void Presentation::set_scale_mode(ScaleMode mode) {
     for (auto& [_, entry] : state_->entries) {
         if (ordinary(entry.surface.role) && entry.widget) entry.widget->set_scale_mode(mode);
     }
+}
+
+bool Presentation::hud_visible() const {
+    return state_ && state_->show_hud;
 }
 
 void Presentation::set_hud_visible(bool visible) {

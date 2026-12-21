@@ -1,6 +1,7 @@
 #include "xgshell/server/damage_planner.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <limits>
 
@@ -60,6 +61,81 @@ std::uint64_t merge_waste(const std::vector<Box>& boxes, std::size_t i, std::siz
     return u_area > covered ? u_area - covered : 0;
 }
 
+// Fast O(N) spatial tile-grid condensation prevents O(N^3) stalls and whole-screen blasts.
+void coarse_grid_condense(std::vector<Box>& boxes, int max_x, int max_y, int tile) {
+    const unsigned gx = static_cast<unsigned>((max_x + tile - 1) / tile);
+    const unsigned gy = static_cast<unsigned>((max_y + tile - 1) / tile);
+    const unsigned words = (gx + 63U) / 64U;
+    std::vector<std::uint64_t> grid(static_cast<std::size_t>(gy) * words, 0);
+    for (const auto& b : boxes) {
+        const unsigned tx0 = static_cast<unsigned>(b.x0 / tile);
+        const unsigned ty0 = static_cast<unsigned>(b.y0 / tile);
+        const unsigned tx1 = static_cast<unsigned>((b.x1 + tile - 1) / tile);
+        const unsigned ty1 = static_cast<unsigned>((b.y1 + tile - 1) / tile);
+        for (unsigned ty = ty0; ty < ty1; ++ty) {
+            auto* row = grid.data() + static_cast<std::size_t>(ty) * words;
+            for (unsigned tx = tx0; tx < tx1; ++tx) {
+                row[tx >> 6U] |= (std::uint64_t{1} << (tx & 63U));
+            }
+        }
+    }
+
+    struct Span { unsigned x0, x1, y0, y1; };
+    std::vector<Span> finished;
+    std::vector<Span> active;
+    std::vector<Span> next_active;
+    for (unsigned ty = 0; ty < gy; ++ty) {
+        next_active.clear();
+        const auto* row = grid.data() + static_cast<std::size_t>(ty) * words;
+        unsigned tx = 0;
+        while (tx < gx) {
+            const unsigned wi = tx >> 6U;
+            const unsigned bo = tx & 63U;
+            const std::uint64_t rem = row[wi] >> bo;
+            if (rem == 0) {
+                tx = (wi + 1U) << 6U;
+                continue;
+            }
+            tx += static_cast<unsigned>(std::countr_zero(rem));
+            if (tx >= gx) break;
+            const unsigned tx0 = tx;
+            while (tx < gx) {
+                const unsigned wj = tx >> 6U;
+                const unsigned bj = tx & 63U;
+                const unsigned ones = static_cast<unsigned>(std::countr_one(row[wj] >> bj));
+                tx = std::min(gx, tx + ones);
+                if (bj + ones < 64U) break;
+            }
+            bool extended = false;
+            for (auto it = active.begin(); it != active.end(); ++it) {
+                if (it->x0 == tx0 && it->x1 == tx && it->y1 == ty) {
+                    auto sp = *it;
+                    sp.y1 = ty + 1U;
+                    next_active.push_back(sp);
+                    active.erase(it);
+                    extended = true;
+                    break;
+                }
+            }
+            if (!extended) next_active.push_back({tx0, tx, ty, ty + 1U});
+        }
+        finished.insert(finished.end(), active.begin(), active.end());
+        active.swap(next_active);
+    }
+    finished.insert(finished.end(), active.begin(), active.end());
+
+    boxes.clear();
+    boxes.reserve(finished.size());
+    for (const auto& sp : finished) {
+        boxes.push_back({
+            static_cast<int>(sp.x0) * tile,
+            static_cast<int>(sp.y0) * tile,
+            std::min(max_x, static_cast<int>(sp.x1) * tile),
+            std::min(max_y, static_cast<int>(sp.y1) * tile),
+        });
+    }
+}
+
 }  // namespace
 
 DamagePlan plan_damage(std::span<const Rect> raw, unsigned width, unsigned height,
@@ -81,29 +157,31 @@ DamagePlan plan_damage(std::span<const Rect> raw, unsigned width, unsigned heigh
     }
     if (boxes.empty()) return {DamagePlan::Kind::Empty, {}};
 
-    // skip O(N^2) merge on huge rect bursts
-    if (boxes.size() > 512) {
-        Box extent = boxes.front();
-        for (const auto& b : boxes) extent = box_union(extent, b);
-        boxes = {extent};
+    // Condense large bursts on a spatial tile grid instead of collapsing to the full window.
+    if (boxes.size() > 128U) {
+        const int tile = (max_x > 2048 || max_y > 2048) ? 64 : 32;
+        coarse_grid_condense(boxes, max_x, max_y, tile);
     }
 
     for (std::size_t i = 0; i < boxes.size(); ++i) i = absorb_overlaps(boxes, i);
 
-    bool changed = true;
-    while (changed && boxes.size() > 1) {
-        changed = false;
-        for (std::size_t i = 0; i < boxes.size() && !changed; ++i) {
-            for (std::size_t j = i + 1; j < boxes.size(); ++j) {
-                const auto waste = merge_waste(boxes, i, j);
-                const auto combined = box_area(boxes[i]) + box_area(boxes[j]);
-                if (waste <= policy.free_merge_pixels ||
-                    waste * 100 <= combined * policy.max_waste_percent) {
-                    boxes[i] = box_union(boxes[i], boxes[j]);
-                    boxes.erase(boxes.begin() + static_cast<std::ptrdiff_t>(j));
-                    absorb_overlaps(boxes, i);
-                    changed = true;
-                    break;
+    const bool allow_waste_merge = policy.free_merge_pixels > 0 || policy.max_waste_percent > 0;
+    if (allow_waste_merge) {
+        bool changed = true;
+        while (changed && boxes.size() > 1) {
+            changed = false;
+            for (std::size_t i = 0; i < boxes.size() && !changed; ++i) {
+                for (std::size_t j = i + 1; j < boxes.size(); ++j) {
+                    const auto waste = merge_waste(boxes, i, j);
+                    const auto combined = box_area(boxes[i]) + box_area(boxes[j]);
+                    if (waste <= policy.free_merge_pixels ||
+                        waste * 100 <= combined * policy.max_waste_percent) {
+                        boxes[i] = box_union(boxes[i], boxes[j]);
+                        boxes.erase(boxes.begin() + static_cast<std::ptrdiff_t>(j));
+                        absorb_overlaps(boxes, i);
+                        changed = true;
+                        break;
+                    }
                 }
             }
         }

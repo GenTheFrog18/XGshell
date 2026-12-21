@@ -1,4 +1,5 @@
 #include "xgshell/audio/audio_codec.hpp"
+#include "common/posix_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -46,14 +47,6 @@ struct OpusApi {
     bool loaded = false;
 };
 
-template <typename Fn>
-bool resolve_sym(void* handle, const char* name, Fn& out) noexcept {
-    void* sym = ::dlsym(handle, name);
-    if (!sym) return false;
-    std::memcpy(&out, &sym, sizeof(out));
-    return true;
-}
-
 const OpusApi& opus_api() noexcept {
     static OpusApi api;
     static std::once_flag once;
@@ -62,13 +55,13 @@ const OpusApi& opus_api() noexcept {
         api.handle = ::dlopen("libopus.so.0", RTLD_LAZY | RTLD_LOCAL);
         if (!api.handle) return;
         const bool ok =
-            resolve_sym(api.handle, "opus_encoder_create", api.encoder_create) &&
-            resolve_sym(api.handle, "opus_encoder_destroy", api.encoder_destroy) &&
-            resolve_sym(api.handle, "opus_encoder_ctl", api.encoder_ctl) &&
-            resolve_sym(api.handle, "opus_encode", api.encode) &&
-            resolve_sym(api.handle, "opus_decoder_create", api.decoder_create) &&
-            resolve_sym(api.handle, "opus_decoder_destroy", api.decoder_destroy) &&
-            resolve_sym(api.handle, "opus_decode", api.decode);
+            common::resolve_symbol(api.handle, "opus_encoder_create", api.encoder_create) &&
+            common::resolve_symbol(api.handle, "opus_encoder_destroy", api.encoder_destroy) &&
+            common::resolve_symbol(api.handle, "opus_encoder_ctl", api.encoder_ctl) &&
+            common::resolve_symbol(api.handle, "opus_encode", api.encode) &&
+            common::resolve_symbol(api.handle, "opus_decoder_create", api.decoder_create) &&
+            common::resolve_symbol(api.handle, "opus_decoder_destroy", api.decoder_destroy) &&
+            common::resolve_symbol(api.handle, "opus_decode", api.decode);
         if (!ok) {
             ::dlclose(api.handle);
             api.handle = nullptr;

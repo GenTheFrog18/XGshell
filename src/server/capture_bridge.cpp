@@ -41,6 +41,7 @@ using namespace protocol;
 constexpr std::size_t packet_size = 65536;
 constexpr std::size_t large_frame_bytes = 131072;
 constexpr unsigned max_window_small_in_flight = 12;
+constexpr unsigned max_video_in_flight = 3;
 
 bool write_all(std::string_view bytes) {
     while (!bytes.empty()) {
@@ -74,7 +75,8 @@ std::uint8_t role(WindowRole role) {
     }
 }
 
-std::string local_header(const WindowRecord& window, const FullImage& image, std::size_t count) {
+std::string local_header(const WindowRecord& window, const FullImage& image, std::size_t count,
+                         const std::vector<Rect>* override_regions = nullptr) {
     std::string bytes("XGC3");
     append(bytes, image.lifetime());
     append(bytes, image.epoch());
@@ -88,7 +90,7 @@ std::string local_header(const WindowRecord& window, const FullImage& image, std
     append(bytes, static_cast<std::uint8_t>(image.format() == PixelFormat::Rgb24 ? 1 : 2));
     append(bytes, role(window.role));
     append(bytes, static_cast<std::uint8_t>(window.observation.supports_delete));
-    const auto& regions = image.regions();
+    const auto& regions = override_regions ? *override_regions : image.regions();
     append(bytes, static_cast<std::uint16_t>(regions.size()));
     for (const auto& rect : regions) {
         append(bytes, static_cast<std::uint32_t>(rect.x));
@@ -97,6 +99,32 @@ std::string local_header(const WindowRecord& window, const FullImage& image, std
         append(bytes, rect.height);
     }
     return bytes;
+}
+
+Rect union_rect(const Rect& a, const Rect& b) noexcept {
+    const int x0 = std::min(a.x, b.x);
+    const int y0 = std::min(a.y, b.y);
+    const int x1 = std::max(a.x + static_cast<int>(a.width), b.x + static_cast<int>(b.width));
+    const int y1 = std::max(a.y + static_cast<int>(a.height), b.y + static_cast<int>(b.height));
+    return {x0, y0, static_cast<unsigned>(x1 - x0), static_cast<unsigned>(y1 - y0)};
+}
+
+// Splits one large video rect into up to 4 MCU-aligned strips for 4-core parallel JPEG encode/decode.
+void split_video_strips(const Rect& r, std::vector<Rect>& out) {
+    out.clear();
+    const unsigned lanes = std::clamp(std::thread::hardware_concurrency(), 1U, 4U);
+    if (lanes <= 1U || r.height < 480U || static_cast<std::uint64_t>(r.width) * r.height < 307200ULL) {
+        out.push_back(r);
+        return;
+    }
+    const unsigned base = ((r.height / lanes) + 15U) & ~15U;
+    unsigned y = 0;
+    while (y < r.height && out.size() < lanes) {
+        const unsigned h = (out.size() + 1U == lanes) ? (r.height - y) : std::min(base, r.height - y);
+        if (h == 0) break;
+        out.push_back({r.x, r.y + static_cast<int>(y), r.width, h});
+        y += h;
+    }
 }
 
 bool codec_allowed(MediaCodec codec, bool allow_lz4, bool allow_zstd,
@@ -222,6 +250,8 @@ struct MotionState {
     std::chrono::steady_clock::time_point settle_due{};
     unsigned streak = 0;
     bool needs_settle = false;
+    bool settle_ready = false;
+    std::optional<Rect> lossy_bounds;
 };
 
 struct Source {
@@ -229,8 +259,9 @@ struct Source {
     std::uint64_t context = 0;
     bool full = true, presented = false;
     unsigned in_flight = 0;
+    unsigned large_in_flight = 0;
+    std::deque<bool> in_flight_large;
     bool full_in_flight = false;
-    bool large_in_flight = false;
     std::uint64_t in_flight_epoch = 0;
     RecoveryEpisode recovery;
     MotionState motion;
@@ -327,15 +358,14 @@ private:
     }
 
     void check_motion_settle() {
-        // Trigger exact lossless settle directly once fast-motion video pauses.
+        // Sharpen only the lossy video box once motion pauses so unchanged UI never flashes.
         const auto now = std::chrono::steady_clock::now();
         for (auto& [_, src] : sources_) {
-            if (src.motion.needs_settle && now >= src.motion.settle_due) {
+            if (src.motion.needs_settle && !src.motion.settle_ready && now >= src.motion.settle_due) {
                 src.motion.needs_settle = false;
                 src.motion.streak = 0;
-                if (src.window.active && !src.full) {
-                    src.full = true;
-                    src.recovery.trigger(now);
+                if (src.window.active && !src.full && src.motion.lossy_bounds) {
+                    src.motion.settle_ready = true;
                 }
             }
         }
@@ -343,7 +373,7 @@ private:
 
     bool any_settle_pending() const noexcept {
         for (const auto& [_, src] : sources_) {
-            if (src.motion.needs_settle) return true;
+            if (src.motion.needs_settle || src.motion.settle_ready) return true;
         }
         return false;
     }
@@ -418,6 +448,8 @@ private:
                 source.full = true;
                 source.presented = false;
                 source.motion.needs_settle = false;
+                source.motion.settle_ready = false;
+                source.motion.lossy_bounds.reset();
                 if (active) source.recovery.trigger(std::chrono::steady_clock::now());
             }
             window.id = record.lifetime_id;
@@ -476,9 +508,14 @@ private:
             auto& source = entry->second;
             const bool was_full = source.full_in_flight;
             if (source.in_flight > 0) --source.in_flight;
+            if (!source.in_flight_large.empty()) {
+                if (source.in_flight_large.front() && source.large_in_flight > 0) --source.large_in_flight;
+                source.in_flight_large.pop_front();
+            }
             if (source.in_flight == 0) {
                 source.full_in_flight = false;
-                source.large_in_flight = false;
+                source.large_in_flight = 0;
+                source.in_flight_large.clear();
             }
             if (source.window.epoch != source.in_flight_epoch) return true;
             if (!accepted) {
@@ -503,10 +540,13 @@ private:
             for (auto& [_, src] : sources_) {
                 src.in_flight = 0;
                 src.full_in_flight = false;
-                src.large_in_flight = false;
+                src.large_in_flight = 0;
+                src.in_flight_large.clear();
                 src.full = true;
                 src.presented = false;
                 src.motion.needs_settle = false;
+                src.motion.settle_ready = false;
+                src.motion.lossy_bounds.reset();
                 src.recovery.trigger(std::chrono::steady_clock::now());
                 if (!publish(Opcode::WindowCreate, window_created(src.window))) return false;
                 if (src.window.active && !publish(Opcode::WindowGeometry, window_geometry(src.window))) return false;
@@ -624,16 +664,22 @@ private:
             if (source.in_flight > 0) {
                 const auto window_slots = std::min<std::uint32_t>(slots, max_window_small_in_flight);
                 const bool can_pipeline = codecs_.allow_pipelined && source.presented &&
-                    !source.full && !source.full_in_flight && !source.large_in_flight &&
+                    !source.full && !source.full_in_flight &&
+                    source.large_in_flight < max_video_in_flight &&
                     source.in_flight < window_slots;
                 if (!can_pipeline) continue;
             }
             if (source.full && capture_.track_damage(window.id, window.epoch) != CaptureStatus::Captured) continue;
+            const bool doing_settle = !source.full && source.motion.settle_ready && source.motion.lossy_bounds;
             auto result = source.full ? capture_.capture(window.id, window.epoch)
-                                      : capture_.capture_changes(window.id, window.epoch);
+                : doing_settle ? capture_.capture_region(window.id, window.epoch, *source.motion.lossy_bounds)
+                : capture_.capture_changes(window.id, window.epoch);
             if (!result.image) {
-                if (result.status != CaptureStatus::Unchanged &&
-                    result.status != CaptureStatus::Busy) {
+                if (doing_settle) {
+                    source.motion.settle_ready = false;
+                    source.motion.lossy_bounds.reset();
+                } else if (result.status != CaptureStatus::Unchanged &&
+                           result.status != CaptureStatus::Busy) {
                     source.full = true;
                     source.recovery.trigger(now);
                 }
@@ -651,13 +697,14 @@ private:
             const std::string_view raw_view(reinterpret_cast<const char*>(raw_pixels.data()), raw_pixels.size());
             MediaCodec chosen_codec = MediaCodec::Raw;
             std::optional<CompressedBlocks> encoded;
+            std::vector<Rect> strip_regions;
             const bool any_codec = codecs_.allow_lz4 || codecs_.allow_zstd ||
                                    codecs_.allow_zstd_delta || codecs_.allow_jpeg;
             if (any_codec) {
                 const std::size_t motion_min_bytes = (quality_cfg_.mode == 2) ? 32768U : large_frame_bytes;
                 bool fast_motion = false;
                 bool use_jpeg = false;
-                if (raw_view.size() >= motion_min_bytes) {
+                if (!doing_settle && raw_view.size() >= motion_min_bytes) {
                     if (source.motion.last_large != std::chrono::steady_clock::time_point{} &&
                         (now - source.motion.last_large) <= 180ms) {
                         source.motion.streak = std::min(source.motion.streak + 1U, 100U);
@@ -669,21 +716,39 @@ private:
                     if (codecs_.allow_jpeg && quality_cfg_.mode != 1 &&
                         result.image->format() == PixelFormat::Rgb24 && window.refresh == 0) {
                         use_jpeg = (quality_cfg_.mode == 2 && source.motion.streak >= 1U) ||
-                                   (quality_cfg_.mode == 0 && source.motion.streak >= 3U);
+                                   (quality_cfg_.mode == 0 && source.motion.streak >= 2U);
                     }
                 }
                 if (use_jpeg) {
+                    // Trim JPEG quality slightly when 2+ video frames are in flight so 60 fps never stalls.
+                    const int base_q = static_cast<int>(quality_cfg_.jpeg_quality);
+                    const int eff_q = source.large_in_flight >= 2U ? std::max(50, base_q - 16)
+                        : source.large_in_flight == 1U ? std::max(58, base_q - 6) : base_q;
+                    const auto& img_regions = result.image->regions();
+                    if (!sent_full && img_regions.size() == 1U) {
+                        split_video_strips(img_regions.front(), strip_regions);
+                    }
+                    const auto& active_rects = strip_regions.empty() ? img_regions : strip_regions;
                     std::vector<JpegRect> rects;
-                    rects.reserve(result.image->regions().size());
-                    for (const auto& r : result.image->regions()) {
+                    rects.reserve(active_rects.size());
+                    for (const auto& r : active_rects) {
                         rects.push_back({r.width, r.height, r.width * 3U});
                     }
                     encoded = jpeg_compress_rgb24(raw_view, result.image->width(), result.image->height(),
-                                                  rects, quality_cfg_.jpeg_quality, profile_.encoded, pool_);
+                                                  rects, eff_q, profile_.encoded, pool_);
                     if (encoded) {
                         chosen_codec = encoded->codec;
                         source.motion.needs_settle = true;
+                        source.motion.settle_ready = false;
                         source.motion.settle_due = now + std::chrono::milliseconds(quality_cfg_.settle_ms);
+                        const auto add_lossy = [&](const Rect& r) {
+                            source.motion.lossy_bounds = source.motion.lossy_bounds
+                                ? union_rect(*source.motion.lossy_bounds, r) : r;
+                        };
+                        if (sent_full) add_lossy({0, 0, result.image->width(), result.image->height()});
+                        else for (const auto& r : img_regions) add_lossy(r);
+                    } else {
+                        strip_regions.clear();
                     }
                 }
                 if (!encoded) {
@@ -692,12 +757,17 @@ private:
                         raw_view, profile_.encoded, pool_, codecs_.allow_lz4, codecs_.allow_zstd,
                         codecs_.allow_zstd_delta, ch, fast_motion);
                     if (encoded) chosen_codec = encoded->codec;
-                    if (sent_full) source.motion.needs_settle = false;
+                    if (sent_full || doing_settle) {
+                        source.motion.needs_settle = false;
+                        source.motion.settle_ready = false;
+                        source.motion.lossy_bounds.reset();
+                    }
                 }
             }
 
             const std::string_view send_view = encoded ? std::string_view(encoded->bytes) : raw_view;
-            auto header = local_header(*record, *result.image, managed_);
+            auto header = local_header(*record, *result.image, managed_,
+                                       strip_regions.empty() ? nullptr : &strip_regions);
             append(header, window.generation);
             append(header, window.sequence);
             append(header, window.refresh);
@@ -705,11 +775,13 @@ private:
             append(header, static_cast<std::uint32_t>(send_view.size()));
             if (!send_frame_packet(header, send_view)) return false;
             last_ = window.id;
+            const bool is_large = raw_pixels.size() >= large_frame_bytes;
             ++source.in_flight;
             ++total_in_flight_;
+            source.in_flight_large.push_back(is_large);
+            if (is_large) ++source.large_in_flight;
             source.in_flight_epoch = window.epoch;
             if (sent_full) source.full_in_flight = true;
-            if (raw_pixels.size() >= large_frame_bytes) source.large_in_flight = true;
             window.refresh = 0;
             source.full = false;
             emitted = true;

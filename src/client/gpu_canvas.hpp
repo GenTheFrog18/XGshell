@@ -31,7 +31,8 @@ public:
 
     void set_frame(const QImage* image, bool full_upload, const std::vector<RegionRect>& regions);
     void clear_frame();
-    void set_overlay_painter(std::function<void(QPainter&)> overlay);
+    void set_overlay_painter(std::function<void(QPainter&)> overlay,
+                             std::function<bool()> is_active = {});
     void set_fallback_handler(std::function<void()> on_fallback);
     [[nodiscard]] bool failed() const noexcept { return failed_; }
 
@@ -62,6 +63,7 @@ private:
     QSize tex_size_;
     std::vector<RegionRect> pending_rects_;
     std::function<void(QPainter&)> overlay_;
+    std::function<bool()> overlay_active_;
     std::function<void()> on_fallback_;
 
     GLuint texture_ = 0;

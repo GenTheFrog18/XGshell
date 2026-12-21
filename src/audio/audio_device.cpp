@@ -6,14 +6,12 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
 
 namespace xgshell::audio {
@@ -31,6 +29,7 @@ constexpr int pa_stream_terminated = 4;
 constexpr std::uint32_t pa_stream_adjust_latency = 0x2000U;
 constexpr std::uint32_t pa_invalid_index = 0xFFFFFFFFU;
 constexpr int pa_seek_relative = 0;
+constexpr unsigned max_plc_frames = 3;
 
 struct PaSampleSpec {
     int format;
@@ -87,22 +86,18 @@ struct PulseAsyncApi {
     void (*stream_set_state_cb)(PaStream*, PaStreamNotifyCb, void*) = nullptr;
     int (*stream_get_state)(const PaStream*) = nullptr;
     void (*stream_set_read_cb)(PaStream*, PaStreamRequestCb, void*) = nullptr;
+    void (*stream_set_write_cb)(PaStream*, PaStreamRequestCb, void*) = nullptr;
     int (*stream_connect_playback)(PaStream*, const char*, const PaBufferAttr*, std::uint32_t,
                                    const void*, PaStream*) = nullptr;
     int (*stream_connect_record)(PaStream*, const char*, const PaBufferAttr*, std::uint32_t) = nullptr;
     int (*stream_peek)(PaStream*, const void**, std::size_t*) = nullptr;
     int (*stream_drop)(PaStream*) = nullptr;
+    int (*stream_begin_write)(PaStream*, void**, std::size_t*) = nullptr;
+    int (*stream_cancel_write)(PaStream*) = nullptr;
+    std::size_t (*stream_writable_size)(const PaStream*) = nullptr;
     int (*stream_write)(PaStream*, const void*, std::size_t, PaFreeCb, std::int64_t, int) = nullptr;
     bool loaded = false;
 };
-
-template <typename Fn>
-bool resolve_sym(void* handle, const char* name, Fn& out) noexcept {
-    void* sym = ::dlsym(handle, name);
-    if (!sym) return false;
-    std::memcpy(&out, &sym, sizeof(out));
-    return true;
-}
 
 const PulseAsyncApi& pulse_api() noexcept {
     static PulseAsyncApi api;
@@ -111,35 +106,39 @@ const PulseAsyncApi& pulse_api() noexcept {
         api.handle = ::dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
         if (!api.handle) return;
         const bool ok =
-            resolve_sym(api.handle, "pa_threaded_mainloop_new", api.ml_new) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_start", api.ml_start) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_stop", api.ml_stop) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_free", api.ml_free) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_lock", api.ml_lock) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_unlock", api.ml_unlock) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_wait", api.ml_wait) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_signal", api.ml_signal) &&
-            resolve_sym(api.handle, "pa_threaded_mainloop_get_api", api.ml_get_api) &&
-            resolve_sym(api.handle, "pa_context_new", api.ctx_new) &&
-            resolve_sym(api.handle, "pa_context_connect", api.ctx_connect) &&
-            resolve_sym(api.handle, "pa_context_disconnect", api.ctx_disconnect) &&
-            resolve_sym(api.handle, "pa_context_unref", api.ctx_unref) &&
-            resolve_sym(api.handle, "pa_context_set_state_callback", api.ctx_set_state_cb) &&
-            resolve_sym(api.handle, "pa_context_get_state", api.ctx_get_state) &&
-            resolve_sym(api.handle, "pa_context_load_module", api.ctx_load_module) &&
-            resolve_sym(api.handle, "pa_context_unload_module", api.ctx_unload_module) &&
-            resolve_sym(api.handle, "pa_operation_unref", api.op_unref) &&
-            resolve_sym(api.handle, "pa_stream_new", api.stream_new) &&
-            resolve_sym(api.handle, "pa_stream_unref", api.stream_unref) &&
-            resolve_sym(api.handle, "pa_stream_disconnect", api.stream_disconnect) &&
-            resolve_sym(api.handle, "pa_stream_set_state_callback", api.stream_set_state_cb) &&
-            resolve_sym(api.handle, "pa_stream_get_state", api.stream_get_state) &&
-            resolve_sym(api.handle, "pa_stream_set_read_callback", api.stream_set_read_cb) &&
-            resolve_sym(api.handle, "pa_stream_connect_playback", api.stream_connect_playback) &&
-            resolve_sym(api.handle, "pa_stream_connect_record", api.stream_connect_record) &&
-            resolve_sym(api.handle, "pa_stream_peek", api.stream_peek) &&
-            resolve_sym(api.handle, "pa_stream_drop", api.stream_drop) &&
-            resolve_sym(api.handle, "pa_stream_write", api.stream_write);
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_new", api.ml_new) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_start", api.ml_start) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_stop", api.ml_stop) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_free", api.ml_free) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_lock", api.ml_lock) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_unlock", api.ml_unlock) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_wait", api.ml_wait) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_signal", api.ml_signal) &&
+            common::resolve_symbol(api.handle, "pa_threaded_mainloop_get_api", api.ml_get_api) &&
+            common::resolve_symbol(api.handle, "pa_context_new", api.ctx_new) &&
+            common::resolve_symbol(api.handle, "pa_context_connect", api.ctx_connect) &&
+            common::resolve_symbol(api.handle, "pa_context_disconnect", api.ctx_disconnect) &&
+            common::resolve_symbol(api.handle, "pa_context_unref", api.ctx_unref) &&
+            common::resolve_symbol(api.handle, "pa_context_set_state_callback", api.ctx_set_state_cb) &&
+            common::resolve_symbol(api.handle, "pa_context_get_state", api.ctx_get_state) &&
+            common::resolve_symbol(api.handle, "pa_context_load_module", api.ctx_load_module) &&
+            common::resolve_symbol(api.handle, "pa_context_unload_module", api.ctx_unload_module) &&
+            common::resolve_symbol(api.handle, "pa_operation_unref", api.op_unref) &&
+            common::resolve_symbol(api.handle, "pa_stream_new", api.stream_new) &&
+            common::resolve_symbol(api.handle, "pa_stream_unref", api.stream_unref) &&
+            common::resolve_symbol(api.handle, "pa_stream_disconnect", api.stream_disconnect) &&
+            common::resolve_symbol(api.handle, "pa_stream_set_state_callback", api.stream_set_state_cb) &&
+            common::resolve_symbol(api.handle, "pa_stream_get_state", api.stream_get_state) &&
+            common::resolve_symbol(api.handle, "pa_stream_set_read_callback", api.stream_set_read_cb) &&
+            common::resolve_symbol(api.handle, "pa_stream_set_write_callback", api.stream_set_write_cb) &&
+            common::resolve_symbol(api.handle, "pa_stream_connect_playback", api.stream_connect_playback) &&
+            common::resolve_symbol(api.handle, "pa_stream_connect_record", api.stream_connect_record) &&
+            common::resolve_symbol(api.handle, "pa_stream_peek", api.stream_peek) &&
+            common::resolve_symbol(api.handle, "pa_stream_drop", api.stream_drop) &&
+            common::resolve_symbol(api.handle, "pa_stream_begin_write", api.stream_begin_write) &&
+            common::resolve_symbol(api.handle, "pa_stream_cancel_write", api.stream_cancel_write) &&
+            common::resolve_symbol(api.handle, "pa_stream_writable_size", api.stream_writable_size) &&
+            common::resolve_symbol(api.handle, "pa_stream_write", api.stream_write);
         if (!ok) {
             ::dlclose(api.handle);
             api.handle = nullptr;
@@ -215,7 +214,7 @@ public:
                 api.ctx_disconnect(ctx_);
             }
             api.ml_unlock(ml_);
-            // Always call pa_threaded_mainloop_stop without holding the lock to prevent deadlock.
+            // Call pa_threaded_mainloop_stop unlocked to avoid self-deadlock.
             api.ml_stop(ml_);
             started_ = false;
         }
@@ -230,7 +229,6 @@ public:
     void lock() { pulse_api().ml_lock(ml_); }
     void unlock() { pulse_api().ml_unlock(ml_); }
     void wait() { pulse_api().ml_wait(ml_); }
-    void signal() { pulse_api().ml_signal(ml_, 0); }
     PaThreadedMainloop* mainloop() const noexcept { return ml_; }
     PaContext* context() const noexcept { return ctx_; }
     bool active() const noexcept { return ml_ && ctx_ && started_; }
@@ -279,6 +277,7 @@ public:
         if (active()) lock();
         api.stream_set_state_cb(stream, nullptr, nullptr);
         api.stream_set_read_cb(stream, nullptr, nullptr);
+        api.stream_set_write_cb(stream, nullptr, nullptr);
         (void)api.stream_disconnect(stream);
         api.stream_unref(stream);
         stream = nullptr;
@@ -310,6 +309,36 @@ bool wait_stream_ready(PulseSession& pulse, PaStream* stream) {
     }
 }
 
+struct ByteAccum {
+    std::vector<std::uint8_t> data;
+    std::size_t head = 0;
+
+    std::size_t size() const noexcept { return data.size() - head; }
+    const std::uint8_t* ptr() const noexcept { return data.data() + head; }
+
+    void append(const void* src, std::size_t n) {
+        if (src) {
+            const auto* b = static_cast<const std::uint8_t*>(src);
+            data.insert(data.end(), b, b + n);
+        } else {
+            data.insert(data.end(), n, 0);
+        }
+    }
+
+    void consume(std::size_t n) {
+        head += n;
+        if (head >= data.size()) {
+            data.clear();
+            head = 0;
+        } else if (head >= 16384U) {
+            const std::size_t rem = data.size() - head;
+            std::memmove(data.data(), data.data() + head, rem);
+            data.resize(rem);
+            head = 0;
+        }
+    }
+};
+
 }  // namespace
 
 bool pulse_runtime_available() noexcept {
@@ -324,28 +353,96 @@ struct LocalAudioEngine::Impl {
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> playback_muted{false};
     std::atomic<bool> mic_muted{false};
+    std::atomic<bool> pb_open{false};
 
+    // Lock order is always pulse.lock() before pb_mutex to prevent AB-BA deadlocks.
     PulseSession pulse;
     PaStream* pb_stream = nullptr;
     PaStream* mic_stream = nullptr;
 
     std::mutex pb_mutex;
-    std::condition_variable pb_cv;
     AudioDecoder pb_decoder{default_sample_rate, 2};
     AudioJitterBuffer pb_jitter{2, default_frame_samples};
+    std::vector<std::int16_t> pb_stash;
+    std::size_t pb_stash_bytes = 0;
     std::uint32_t pb_last_seq = 0;
+    unsigned pb_conceal_streak = 0;
     bool pb_have_seq = false;
+    bool pb_played_any = false;
     bool pb_idle = true;
 
     std::mutex mic_mutex;
     std::deque<OutgoingAudioFrame> mic_out;
     std::unique_ptr<AudioEncoder> mic_encoder;
     SilenceGate mic_gate{50};
-    std::vector<std::uint8_t> mic_accum;
+    ByteAccum mic_accum;
     std::uint32_t mic_seq = 0;
     std::uint32_t mic_ts = 0;
 
-    std::thread pb_thread;
+    // Must be called with pulse.lock() held (from write callback or receive_playback).
+    void drain_to_pulse_locked(PaStream* s, std::size_t max_bytes, bool allow_underrun_fill) {
+        if (!s || stop_flag.load(std::memory_order_acquire) || max_bytes < 4U) return;
+        const auto& api = pulse_api();
+        if (api.stream_get_state(s) != pa_stream_ready) return;
+        const std::size_t frame_bytes = static_cast<std::size_t>(default_frame_samples) * 2U * sizeof(std::int16_t);
+        const bool muted = playback_muted.load(std::memory_order_acquire);
+        std::size_t rem = max_bytes & ~std::size_t{3U};
+        while (rem >= 4U && !stop_flag.load(std::memory_order_acquire)) {
+            void* dst_void = nullptr;
+            std::size_t chunk = rem;
+            if (api.stream_begin_write(s, &dst_void, &chunk) < 0 || !dst_void || chunk < 4U) break;
+            chunk &= ~std::size_t{3U};
+            auto* dst = static_cast<std::uint8_t*>(dst_void);
+            std::size_t filled = 0;
+            {
+                std::lock_guard<std::mutex> lock(pb_mutex);
+                while (filled < chunk) {
+                    const std::size_t stash_total = pb_stash.size() * sizeof(std::int16_t);
+                    if (pb_stash_bytes >= stash_total) {
+                        pb_stash.clear();
+                        pb_stash_bytes = 0;
+                        if (pb_jitter.pop(pb_stash)) {
+                            pb_conceal_streak = 0;
+                            pb_played_any = true;
+                        } else if (filled == 0 && allow_underrun_fill && pb_played_any && !pb_idle &&
+                                   pb_conceal_streak < max_plc_frames &&
+                                   pb_decoder.conceal_loss(default_frame_samples, pb_stash)) {
+                            // Conceal only one 10 ms frame at a time so late packets resume cleanly.
+                            ++pb_conceal_streak;
+                            chunk = std::min(chunk, frame_bytes);
+                        } else {
+                            break;
+                        }
+                    }
+                    const std::size_t avail = pb_stash.size() * sizeof(std::int16_t) - pb_stash_bytes;
+                    const std::size_t take = std::min(chunk - filled, avail) & ~std::size_t{3U};
+                    if (take == 0) break;
+                    const auto* src = reinterpret_cast<const std::uint8_t*>(pb_stash.data()) + pb_stash_bytes;
+                    if (muted) std::memset(dst + filled, 0, take);
+                    else std::memcpy(dst + filled, src, take);
+                    pb_stash_bytes += take;
+                    filled += take;
+                }
+            }
+            if (filled == 0) {
+                (void)api.stream_cancel_write(s);
+                break;
+            }
+            if (api.stream_write(s, dst_void, filled, nullptr, 0, pa_seek_relative) < 0) {
+                (void)api.stream_cancel_write(s);
+                break;
+            }
+            rem = (filled <= rem) ? (rem - filled) : 0;
+            if (filled < chunk) break;
+        }
+    }
+
+    static void on_pb_write(PaStream* s, std::size_t requested_bytes, void* ud) {
+        auto* self = static_cast<Impl*>(ud);
+        const std::size_t frame_bytes = static_cast<std::size_t>(default_frame_samples) * 2U * sizeof(std::int16_t);
+        const bool near_empty = requested_bytes >= frame_bytes * 4U;
+        self->drain_to_pulse_locked(s, requested_bytes, near_empty);
+    }
 
     static void on_mic_read(PaStream* s, std::size_t, void* ud) {
         auto* self = static_cast<Impl*>(ud);
@@ -356,18 +453,12 @@ struct LocalAudioEngine::Impl {
             const void* data = nullptr;
             std::size_t nbytes = 0;
             if (api.stream_peek(s, &data, &nbytes) < 0 || nbytes == 0) break;
-            if (data) {
-                const auto* bytes = static_cast<const std::uint8_t*>(data);
-                self->mic_accum.insert(self->mic_accum.end(), bytes, bytes + nbytes);
-            } else {
-                self->mic_accum.insert(self->mic_accum.end(), nbytes, 0);
-            }
+            self->mic_accum.append(data, nbytes);
             (void)api.stream_drop(s);
             while (self->mic_accum.size() >= frame_bytes && !self->stop_flag.load(std::memory_order_acquire)) {
                 std::vector<std::int16_t> pcm(default_frame_samples);
-                std::memcpy(pcm.data(), self->mic_accum.data(), frame_bytes);
-                self->mic_accum.erase(self->mic_accum.begin(),
-                                      self->mic_accum.begin() + static_cast<std::ptrdiff_t>(frame_bytes));
+                std::memcpy(pcm.data(), self->mic_accum.ptr(), frame_bytes);
+                self->mic_accum.consume(frame_bytes);
                 if (self->mic_muted.load(std::memory_order_acquire)) {
                     std::fill(pcm.begin(), pcm.end(), std::int16_t{0});
                 }
@@ -399,63 +490,37 @@ struct LocalAudioEngine::Impl {
     }
 
     bool ensure_playback_stream() {
-        if (pb_stream) return true;
-        if (!pulse.active()) return false;
+        if (pb_open.load(std::memory_order_acquire) || !pulse.active()) return pb_open.load(std::memory_order_acquire);
         const auto& api = pulse_api();
         const std::uint32_t frame_bytes = default_frame_samples * 2U * sizeof(std::int16_t);
         const PaSampleSpec spec{pa_sample_s16le, default_sample_rate, 2};
-        const PaBufferAttr attr{frame_bytes * 8U, frame_bytes * 3U, frame_bytes * 2U, frame_bytes, 0xFFFFFFFFU};
+        // 40 ms target buffer with 20 ms prebuf keeps PipeWire and PulseAudio glitch-free.
+        const PaBufferAttr attr{frame_bytes * 12U, frame_bytes * 4U, frame_bytes * 2U, frame_bytes, 0xFFFFFFFFU};
         pulse.lock();
+        if (pb_stream) {
+            pulse.unlock();
+            return true;
+        }
         PaStream* s = api.stream_new(pulse.context(), "XGshell App Audio", &spec, nullptr);
         if (!s) {
             pulse.unlock();
             return false;
         }
         api.stream_set_state_cb(s, &on_stream_state, pulse.mainloop());
+        api.stream_set_write_cb(s, &on_pb_write, this);
         if (api.stream_connect_playback(s, nullptr, &attr, pa_stream_adjust_latency, nullptr, nullptr) < 0 ||
             !wait_stream_ready(pulse, s)) {
             api.stream_set_state_cb(s, nullptr, nullptr);
+            api.stream_set_write_cb(s, nullptr, nullptr);
             (void)api.stream_disconnect(s);
             api.stream_unref(s);
             pulse.unlock();
             return false;
         }
         pb_stream = s;
+        pb_open.store(true, std::memory_order_release);
         pulse.unlock();
         return true;
-    }
-
-    void playback_loop() {
-        const auto& api = pulse_api();
-        std::vector<std::int16_t> pcm;
-        while (!stop_flag.load(std::memory_order_acquire)) {
-            bool have_audio = false;
-            {
-                std::unique_lock<std::mutex> lock(pb_mutex);
-                pb_cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
-                    return stop_flag.load(std::memory_order_acquire) || !pb_idle || pb_jitter.stats().queued_frames > 0;
-                });
-                if (stop_flag.load(std::memory_order_acquire)) break;
-                if (pb_jitter.stats().queued_frames == 0 && pb_idle) {
-                    if (pb_stream) pulse.stop_stream(pb_stream);
-                    continue;
-                }
-                have_audio = pb_jitter.pop(pcm);
-                if (!have_audio && !pb_idle) (void)pb_decoder.conceal_loss(default_frame_samples, pcm);
-            }
-            if (pcm.empty() || stop_flag.load(std::memory_order_acquire)) continue;
-            if (playback_muted.load(std::memory_order_acquire)) {
-                std::fill(pcm.begin(), pcm.end(), std::int16_t{0});
-            }
-            if (!ensure_playback_stream()) continue;
-            pulse.lock();
-            const bool ok = pb_stream && api.stream_get_state(pb_stream) == pa_stream_ready &&
-                api.stream_write(pb_stream, pcm.data(), pcm.size() * sizeof(std::int16_t),
-                                 nullptr, 0, pa_seek_relative) == 0;
-            pulse.unlock();
-            if (!ok) pulse.stop_stream(pb_stream);
-        }
-        pulse.stop_stream(pb_stream);
     }
 
     void start_mic() {
@@ -495,12 +560,7 @@ LocalAudioEngine::LocalAudioEngine(bool enable_playback, bool enable_mic, bool l
     impl_->lossless = lossless;
     impl_->wake_io = std::move(wake_io);
     if ((!enable_playback && !enable_mic) || !impl_->pulse.open("xgshell")) return;
-    if (enable_playback) {
-        impl_->pb_thread = std::thread([this] { impl_->playback_loop(); });
-    }
-    if (enable_mic) {
-        impl_->start_mic();
-    }
+    if (enable_mic) impl_->start_mic();
 }
 
 LocalAudioEngine::~LocalAudioEngine() { stop(); }
@@ -517,6 +577,9 @@ void LocalAudioEngine::configure_playback(const protocol::ParsedAudioConfig& cfg
     if (!impl_ || cfg.stream != 1) return;
     std::lock_guard<std::mutex> lock(impl_->pb_mutex);
     impl_->pb_jitter.clear();
+    impl_->pb_stash.clear();
+    impl_->pb_stash_bytes = 0;
+    impl_->pb_conceal_streak = 0;
     impl_->pb_have_seq = false;
     impl_->pb_idle = true;
 }
@@ -525,28 +588,45 @@ void LocalAudioEngine::receive_playback(const protocol::ParsedAudioFrame& frame)
     if (!impl_ || !impl_->enable_playback || frame.stream != 1) return;
     const auto codec = static_cast<CodecId>(frame.codec);
     const auto arrival = now_us();
-    std::lock_guard<std::mutex> lock(impl_->pb_mutex);
-    if (codec == CodecId::Silence) {
-        impl_->pb_idle = true;
-        impl_->pb_cv.notify_one();
-        return;
-    }
-    if (impl_->pb_have_seq && frame.sequence > impl_->pb_last_seq + 1U &&
-        frame.sequence - impl_->pb_last_seq <= 4U) {
-        for (std::uint32_t gap = impl_->pb_last_seq + 1U; gap < frame.sequence; ++gap) {
-            std::vector<std::int16_t> concealed;
-            if (impl_->pb_decoder.conceal_loss(frame.samples, concealed)) {
-                impl_->pb_jitter.push(std::move(concealed), arrival);
+    bool need_stream = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->pb_mutex);
+        if (codec == CodecId::Silence) {
+            impl_->pb_idle = true;
+            return;
+        }
+        if (impl_->pb_have_seq && frame.sequence > impl_->pb_last_seq + 1U &&
+            frame.sequence - impl_->pb_last_seq <= 4U) {
+            for (std::uint32_t gap = impl_->pb_last_seq + 1U; gap < frame.sequence; ++gap) {
+                std::vector<std::int16_t> concealed;
+                if (impl_->pb_decoder.conceal_loss(frame.samples, concealed)) {
+                    impl_->pb_jitter.push(std::move(concealed), arrival);
+                }
             }
         }
+        std::vector<std::int16_t> pcm;
+        if (!impl_->pb_decoder.decode(codec, frame.payload, frame.samples, pcm)) return;
+        impl_->pb_last_seq = frame.sequence;
+        impl_->pb_have_seq = true;
+        impl_->pb_idle = false;
+        impl_->pb_conceal_streak = 0;
+        impl_->pb_jitter.push(std::move(pcm), arrival);
+        need_stream = !impl_->pb_open.load(std::memory_order_acquire);
     }
-    std::vector<std::int16_t> pcm;
-    if (!impl_->pb_decoder.decode(codec, frame.payload, frame.samples, pcm)) return;
-    impl_->pb_last_seq = frame.sequence;
-    impl_->pb_have_seq = true;
-    impl_->pb_idle = false;
-    impl_->pb_jitter.push(std::move(pcm), arrival);
-    impl_->pb_cv.notify_one();
+    if (need_stream) {
+        (void)impl_->ensure_playback_stream();
+    }
+    if (impl_->pb_open.load(std::memory_order_acquire) && impl_->pulse.active()) {
+        const auto& api = pulse_api();
+        impl_->pulse.lock();
+        if (impl_->pb_stream && api.stream_get_state(impl_->pb_stream) == pa_stream_ready) {
+            const std::size_t writable = api.stream_writable_size(impl_->pb_stream);
+            if (writable >= 4U && writable != static_cast<std::size_t>(-1)) {
+                impl_->drain_to_pulse_locked(impl_->pb_stream, writable, false);
+            }
+        }
+        impl_->pulse.unlock();
+    }
 }
 
 bool LocalAudioEngine::pop_mic_frame(OutgoingAudioFrame& out) {
@@ -561,8 +641,7 @@ bool LocalAudioEngine::pop_mic_frame(OutgoingAudioFrame& out) {
 void LocalAudioEngine::stop() {
     if (!impl_) return;
     impl_->stop_flag.store(true, std::memory_order_release);
-    impl_->pb_cv.notify_all();
-    if (impl_->pb_thread.joinable()) impl_->pb_thread.join();
+    impl_->pb_open.store(false, std::memory_order_release);
     impl_->pulse.stop_stream(impl_->mic_stream);
     impl_->pulse.stop_stream(impl_->pb_stream);
     impl_->pulse.close();
@@ -594,7 +673,7 @@ struct RemoteAudioEngine::Impl {
     std::unique_ptr<AudioEncoder> encoder;
     bool cur_lossless = false;
     SilenceGate gate{50};
-    std::vector<std::uint8_t> accum;
+    ByteAccum accum;
     std::uint32_t seq = 0;
     std::uint32_t ts = 0;
 
@@ -607,18 +686,12 @@ struct RemoteAudioEngine::Impl {
             const void* data = nullptr;
             std::size_t nbytes = 0;
             if (api.stream_peek(s, &data, &nbytes) < 0 || nbytes == 0) break;
-            if (data) {
-                const auto* bytes = static_cast<const std::uint8_t*>(data);
-                self->accum.insert(self->accum.end(), bytes, bytes + nbytes);
-            } else {
-                self->accum.insert(self->accum.end(), nbytes, 0);
-            }
+            self->accum.append(data, nbytes);
             (void)api.stream_drop(s);
             while (self->accum.size() >= frame_bytes && !self->stop_flag.load(std::memory_order_acquire)) {
                 std::vector<std::int16_t> pcm(static_cast<std::size_t>(default_frame_samples) * 2U);
-                std::memcpy(pcm.data(), self->accum.data(), frame_bytes);
-                self->accum.erase(self->accum.begin(),
-                                  self->accum.begin() + static_cast<std::ptrdiff_t>(frame_bytes));
+                std::memcpy(pcm.data(), self->accum.ptr(), frame_bytes);
+                self->accum.consume(frame_bytes);
                 const bool want_ll = self->lossless.load(std::memory_order_acquire);
                 if (want_ll != self->cur_lossless || !self->encoder) {
                     self->cur_lossless = want_ll;

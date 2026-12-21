@@ -525,6 +525,12 @@ void copy_bgr32_rect_to_shadow(std::uint8_t* shadow, unsigned frame_w, const Rec
                                int src_origin_x, int src_origin_y) noexcept {
     const std::size_t shadow_stride = static_cast<std::size_t>(frame_w) * 4U;
     const std::size_t row_bytes = static_cast<std::size_t>(dst_rect.width) * 4U;
+    if (dst_rect.x == 0 && src_origin_x == 0 && dst_rect.width == frame_w && src_stride == shadow_stride) {
+        const auto dy = static_cast<std::size_t>(dst_rect.y);
+        const auto sy = static_cast<std::size_t>(dst_rect.y - src_origin_y);
+        std::memcpy(shadow + dy * shadow_stride, src_base + sy * src_stride, row_bytes * dst_rect.height);
+        return;
+    }
     const std::size_t dst_x = static_cast<std::size_t>(dst_rect.x) * 4U;
     const std::size_t src_x = static_cast<std::size_t>(dst_rect.x - src_origin_x) * 4U;
     for (unsigned row = 0; row < dst_rect.height; ++row) {
@@ -912,8 +918,12 @@ CaptureResult FullCapture::capture_changes(LifetimeId id, std::uint64_t epoch) {
     return read(id, epoch, ReadPreference::PreferSharedMemory, true);
 }
 
+CaptureResult FullCapture::capture_region(LifetimeId id, std::uint64_t epoch, Rect rect) {
+    return read(id, epoch, ReadPreference::PreferSharedMemory, false, rect);
+}
+
 CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreference preference,
-                                bool changed_only) try {
+                                bool changed_only, std::optional<Rect> forced_region) try {
     WindowRecord record;
     auto state = current(id, epoch, record);
     if (state != CaptureStatus::Captured) return {state, {}};
@@ -927,8 +937,9 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
     XWindowAttributes attr{};
     Status got = 0;
     std::vector<Rect> raw_rects;
-    const bool clear_damage = tracked != redirected_.end() && tracked->second.damage;
-    const bool have_cached_pixmap = changed_only && tracked != redirected_.end() &&
+    const bool region_settle = forced_region.has_value();
+    const bool clear_damage = tracked != redirected_.end() && tracked->second.damage && !region_settle;
+    const bool have_cached_pixmap = (changed_only || region_settle) && tracked != redirected_.end() &&
         tracked->second.cached_pixmap.pixmap != 0 &&
         tracked->second.cached_pixmap.epoch == epoch &&
         tracked->second.cached_pixmap.width == geometry.width &&
@@ -945,6 +956,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
                 attr.width <= 0 || attr.height <= 0 || geometry.width != static_cast<unsigned>(attr.width) ||
                 geometry.height != static_cast<unsigned>(attr.height) || attr.border_width < 0) return;
         }
+        if (!changed_only) return;
         tracked->second.changed = false;
         const auto region = shm_cache_->damage_region;
         XDamageSubtract(d, tracked->second.damage, 0, region);
@@ -972,7 +984,14 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
     }
 
     std::vector<Rect> areas;
-    if (changed_only) {
+    if (region_settle) {
+        const int x0 = std::max(0, forced_region->x);
+        const int y0 = std::max(0, forced_region->y);
+        const int x1 = std::min<int>(static_cast<int>(geometry.width), forced_region->x + static_cast<int>(forced_region->width));
+        const int y1 = std::min<int>(static_cast<int>(geometry.height), forced_region->y + static_cast<int>(forced_region->height));
+        if (x0 >= x1 || y0 >= y1) return {CaptureStatus::Unchanged, {}};
+        areas.push_back({x0, y0, static_cast<unsigned>(x1 - x0), static_cast<unsigned>(y1 - y0)});
+    } else if (changed_only) {
         DamageMergePolicy policy;
         policy.max_regions = limits_.max_regions;
         const auto plan = plan_damage(raw_rects, geometry.width, geometry.height, policy);
@@ -1130,7 +1149,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
                         std::uint8_t* shadow_dst = nullptr;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
                         static const bool has_avx2 = __builtin_cpu_supports("avx2");
-                        if (has_avx2 && !changed_only && fast_bgr32_layout && layout->channels == 3 &&
+                        if (has_avx2 && !changed_only && !region_settle && fast_bgr32_layout && layout->channels == 3 &&
                             areas.size() == 1) {
                             if (const auto live = redirected_.find(id); live != redirected_.end()) {
                                 shadow_dst = prepare_shadow_buffer(live->second, raw_stride * area.height);
@@ -1241,13 +1260,20 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
             if (state != CaptureStatus::Captured) return {state, {}};
             return {CaptureStatus::Unchanged, {}};
         }
-        // Never inflate exact changed rects with non-moving neighbor pixels.
-        DamageMergePolicy tight_policy;
-        tight_policy.max_regions = limits_.max_regions;
-        tight_policy.free_merge_pixels = 0;
-        tight_policy.max_waste_percent = 0;
-        tight_policy.full_coverage_percent = 100;
-        const auto plan = plan_damage(exact_rects, geometry.width, geometry.height, tight_policy);
+        DamageMergePolicy merge_policy;
+        if (exact_rects.size() > 16U) {
+            // Coarse speed-first merging keeps 60 fps motion smooth with compact boxes.
+            merge_policy.max_regions = std::min(limits_.max_regions, 12U);
+            merge_policy.free_merge_pixels = 4096;
+            merge_policy.max_waste_percent = 15;
+            merge_policy.full_coverage_percent = 80;
+        } else {
+            merge_policy.max_regions = limits_.max_regions;
+            merge_policy.free_merge_pixels = 0;
+            merge_policy.max_waste_percent = 0;
+            merge_policy.full_coverage_percent = 100;
+        }
+        const auto plan = plan_damage(exact_rects, geometry.width, geometry.height, merge_policy);
         if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};
         final_areas = plan.rects;
 
@@ -1302,7 +1328,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
     if (latest.observation.xid != xid || latest.observation.geometry != geometry) return {CaptureStatus::Stale, {}};
 
     if (const auto live = redirected_.find(id); live != redirected_.end()) {
-        if (!changed_only) {
+        if (!changed_only && !region_settle) {
             if (fused_shadow_filled && live->second.shadow.pixels) {
                 live->second.shadow.epoch = epoch;
                 live->second.shadow.width = geometry.width;
@@ -1342,7 +1368,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
     image->width_ = geometry.width;
     image->height_ = geometry.height;
     image->stride_ = final_areas.size() == 1 ? final_areas.front().width * layout->channels : 0;
-    if (changed_only) image->regions_ = std::move(final_areas);
+    if (changed_only || region_settle) image->regions_ = std::move(final_areas);
     image->format_ = expected_format;
     image->method_ = used_shm && !fell_back ? ReadMethod::SharedMemory : ReadMethod::GetImage;
     image->fallback_ = fell_back;
