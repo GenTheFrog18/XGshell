@@ -69,6 +69,31 @@ void test_opus_low_latency() {
 
     std::vector<std::int16_t> plc;
     check(dec.conceal_loss(default_frame_samples, plc) && plc.size() == default_frame_samples * 2U, "Opus PLC");
+
+    // 20 ms high-fidelity 192 kbps Opus roundtrip via zero-allocation decode_into.
+    AudioEncoder hi_enc(default_sample_rate, 2, false, hifi_stereo_bitrate);
+    AudioDecoder hi_dec(default_sample_rate, 2);
+    double hi_energy = 0.0;
+    std::vector<std::int16_t> stack_out(static_cast<std::size_t>(hifi_frame_samples) * 2U);
+    for (std::uint32_t f = 0; f < 6; ++f) {
+        const auto pcm = sine_stereo(hifi_frame_samples, 440.0, 659.25, f * hifi_frame_samples);
+        EncodedAudio pkt;
+        check(hi_enc.encode(pcm.data(), hifi_frame_samples, pkt), "20 ms Opus encode");
+        check(pkt.codec == CodecId::Opus && pkt.bytes.size() < 1200, "compact 20 ms Opus frame");
+        check(hi_dec.decode_into(CodecId::Opus, pkt.bytes, hifi_frame_samples, stack_out.data(), stack_out.size()),
+              "20 ms zero-alloc Opus decode_into");
+        if (f >= 2) {
+            for (const auto s : stack_out) hi_energy += static_cast<double>(s) * s;
+        }
+    }
+    check(hi_energy > 1e8, "20 ms Opus signal preserves energy");
+
+    // Quiet-floor (-72 dBFS) gate suppresses +/-3 LSB dither noise while passing real tones.
+    std::vector<std::int16_t> dither(static_cast<std::size_t>(hifi_frame_samples) * 2U, 3);
+    check(is_quiet_audio(dither.data(), dither.size(), quiet_floor_pcm), "dither below -72 dBFS is quiet");
+    SilenceGate qgate(3, quiet_floor_pcm);
+    bool idle_edge = false;
+    check(!qgate.observe(dither.data(), dither.size(), idle_edge) && !idle_edge, "quiet gate ignores dither");
 }
 
 void test_silence_gate_and_jitter() {

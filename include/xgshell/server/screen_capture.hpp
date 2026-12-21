@@ -17,6 +17,7 @@ enum class CaptureStatus {
 enum class PixelFormat { Rgb24, PremultipliedRgba32 };
 enum class ReadMethod { SharedMemory, GetImage };
 enum class ReadPreference { PreferSharedMemory, GetImageOnly };
+enum class CaptureHint { Exact, VideoMotion };
 
 struct CaptureLimits {
     unsigned axis = 4096;
@@ -49,6 +50,7 @@ public:
     PixelFormat format() const { return format_; }
     ReadMethod method() const { return method_; }
     bool fell_back() const { return fallback_; }
+    bool is_raw_bgrx32() const noexcept { return raw_bgrx32_; }
     std::span<const std::uint8_t> pixels() const noexcept { return {pixels_.get(), pixel_bytes_}; }
 
 private:
@@ -62,6 +64,7 @@ private:
     PixelFormat format_ = PixelFormat::Rgb24;
     ReadMethod method_ = ReadMethod::GetImage;
     bool fallback_ = false;
+    bool raw_bgrx32_ = false;
     std::vector<Rect> regions_;
 };
 
@@ -85,7 +88,8 @@ public:
     void forget(LifetimeId id);
     CaptureResult capture(LifetimeId id, std::uint64_t epoch,
                           ReadPreference preference = ReadPreference::PreferSharedMemory);
-    CaptureResult capture_changes(LifetimeId id, std::uint64_t epoch);
+    CaptureResult capture_changes(LifetimeId id, std::uint64_t epoch,
+                                  CaptureHint hint = CaptureHint::Exact);
     CaptureResult capture_region(LifetimeId id, std::uint64_t epoch, Rect rect);
 
 private:
@@ -94,7 +98,8 @@ private:
     CaptureStatus current(LifetimeId id, std::uint64_t epoch, WindowRecord& record);
     CaptureStatus redirect(const WindowRecord& record);
     CaptureResult read(LifetimeId id, std::uint64_t epoch, ReadPreference preference,
-                       bool changed_only, std::optional<Rect> forced_region = std::nullopt);
+                       bool changed_only, std::optional<Rect> forced_region = std::nullopt,
+                       CaptureHint hint = CaptureHint::Exact);
 
     struct ShadowFrame {
         std::uint64_t epoch = 0;
@@ -115,6 +120,7 @@ private:
         unsigned inset = 0;
         unsigned depth = 0;
         unsigned long visual_id = 0;
+        unsigned long colormap = 0;
         void* visual = nullptr;
     };
 

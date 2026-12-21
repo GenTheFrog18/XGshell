@@ -83,6 +83,32 @@ void test_jpeg_full_and_regions() {
     std::string vdec(vraw.size(), '\0');
     check(jpeg_decompress_rgb24(venc->bytes, vdec, 1920, 1080, strips, reference_profile.encoded),
           "parallel 4-strip video JPEG decompress");
+
+    // Direct BGRX32 4-strip crisp (q=88, 4:2:2) JPEG roundtrip without RGB24 conversion.
+    std::string bgrx(static_cast<std::size_t>(vw) * vh * 4U, '\0');
+    for (std::size_t i = 0, n = static_cast<std::size_t>(vw) * vh; i < n; ++i) {
+        bgrx[i * 4U + 0U] = vraw[i * 3U + 2U];
+        bgrx[i * 4U + 1U] = vraw[i * 3U + 1U];
+        bgrx[i * 4U + 2U] = vraw[i * 3U + 0U];
+        bgrx[i * 4U + 3U] = static_cast<char>(0xFF);
+    }
+    const std::vector<JpegRect> bgrx_strips{
+        {vw, 192, vw * 4}, {vw, 192, vw * 4}, {vw, 192, vw * 4}, {vw, 144, vw * 4}
+    };
+    auto benc = jpeg_compress_bgrx32(bgrx, 1920, 1080, bgrx_strips, 88, reference_profile.encoded, pool);
+    check(benc.has_value() && benc->bytes.size() * 8U < vraw.size(), "direct BGRX32 4-strip crisp JPEG");
+    std::string bdec(vraw.size(), '\0');
+    check(jpeg_decompress_rgb24(benc->bytes, bdec, 1920, 1080, strips, reference_profile.encoded),
+          "decompress direct BGRX32 JPEG into standard RGB24");
+    double bmse = 0.0;
+    for (std::size_t i = 0; i < vraw.size(); ++i) {
+        const double d = static_cast<double>(static_cast<unsigned char>(vraw[i])) -
+                         static_cast<double>(static_cast<unsigned char>(bdec[i]));
+        bmse += d * d;
+    }
+    bmse /= static_cast<double>(vraw.size());
+    const double bpsnr = bmse > 0.0 ? 10.0 * std::log10((255.0 * 255.0) / bmse) : 99.0;
+    check(bpsnr > 38.0, "direct BGRX32 crisp JPEG PSNR > 38 dB");
 }
 
 void test_quality_config_wire() {

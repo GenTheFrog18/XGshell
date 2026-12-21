@@ -26,10 +26,12 @@ constexpr int pa_context_terminated = 6;
 constexpr int pa_stream_ready = 2;
 constexpr int pa_stream_failed = 3;
 constexpr int pa_stream_terminated = 4;
+constexpr std::uint32_t pa_stream_variable_rate = 0x0080U;
 constexpr std::uint32_t pa_stream_adjust_latency = 0x2000U;
 constexpr std::uint32_t pa_invalid_index = 0xFFFFFFFFU;
 constexpr int pa_seek_relative = 0;
-constexpr unsigned max_plc_frames = 3;
+constexpr std::size_t spsc_ring_frames = 32768U; // 682 ms at 48 kHz (power of 2)
+constexpr std::size_t spsc_ring_mask = spsc_ring_frames - 1U;
 
 struct PaSampleSpec {
     int format;
@@ -96,6 +98,7 @@ struct PulseAsyncApi {
     int (*stream_cancel_write)(PaStream*) = nullptr;
     std::size_t (*stream_writable_size)(const PaStream*) = nullptr;
     int (*stream_write)(PaStream*, const void*, std::size_t, PaFreeCb, std::int64_t, int) = nullptr;
+    PaOperation* (*stream_update_sample_rate)(PaStream*, std::uint32_t, PaContextSuccessCb, void*) = nullptr;
     bool loaded = false;
 };
 
@@ -144,6 +147,7 @@ const PulseAsyncApi& pulse_api() noexcept {
             api.handle = nullptr;
             return;
         }
+        (void)common::resolve_symbol(api.handle, "pa_stream_update_sample_rate", api.stream_update_sample_rate);
         api.loaded = true;
     });
     return api;
@@ -339,6 +343,66 @@ struct ByteAccum {
     }
 };
 
+// Lock-free single-producer single-consumer stereo PCM ring buffer with zero runtime heap allocations.
+class SpscStereoRing {
+public:
+    std::size_t available() const noexcept {
+        return write_pos_.load(std::memory_order_acquire) - read_pos_.load(std::memory_order_acquire);
+    }
+
+    void reset() noexcept {
+        read_pos_.store(0, std::memory_order_relaxed);
+        write_pos_.store(0, std::memory_order_release);
+    }
+
+    std::size_t push(const std::int16_t* stereo, std::size_t frames) noexcept {
+        const std::size_t w = write_pos_.load(std::memory_order_relaxed);
+        const std::size_t r = read_pos_.load(std::memory_order_acquire);
+        const std::size_t free_frames = spsc_ring_frames - (w - r);
+        const std::size_t take = std::min(frames, free_frames);
+        if (take == 0) return 0;
+        const std::size_t idx = w & spsc_ring_mask;
+        const std::size_t first = std::min(take, spsc_ring_frames - idx);
+        std::memcpy(buf_.data() + idx * 2U, stereo, first * 2U * sizeof(std::int16_t));
+        if (take > first) {
+            std::memcpy(buf_.data(), stereo + first * 2U, (take - first) * 2U * sizeof(std::int16_t));
+        }
+        write_pos_.store(w + take, std::memory_order_release);
+        return take;
+    }
+
+    std::size_t pop(std::int16_t* dst, std::size_t frames, bool muted) noexcept {
+        const std::size_t r = read_pos_.load(std::memory_order_relaxed);
+        const std::size_t w = write_pos_.load(std::memory_order_acquire);
+        const std::size_t avail = w - r;
+        const std::size_t take = std::min(frames, avail);
+        if (take == 0) return 0;
+        if (muted) {
+            std::memset(dst, 0, take * 2U * sizeof(std::int16_t));
+        } else {
+            const std::size_t idx = r & spsc_ring_mask;
+            const std::size_t first = std::min(take, spsc_ring_frames - idx);
+            std::memcpy(dst, buf_.data() + idx * 2U, first * 2U * sizeof(std::int16_t));
+            if (take > first) {
+                std::memcpy(dst + first * 2U, buf_.data(), (take - first) * 2U * sizeof(std::int16_t));
+            }
+        }
+        read_pos_.store(r + take, std::memory_order_release);
+        return take;
+    }
+
+    void skip(std::size_t frames) noexcept {
+        const std::size_t r = read_pos_.load(std::memory_order_relaxed);
+        const std::size_t w = write_pos_.load(std::memory_order_acquire);
+        read_pos_.store(r + std::min(frames, w - r), std::memory_order_release);
+    }
+
+private:
+    alignas(64) std::atomic<std::size_t> write_pos_{0};
+    alignas(64) std::atomic<std::size_t> read_pos_{0};
+    std::array<std::int16_t, spsc_ring_frames * 2U> buf_{};
+};
+
 }  // namespace
 
 bool pulse_runtime_available() noexcept {
@@ -354,101 +418,146 @@ struct LocalAudioEngine::Impl {
     std::atomic<bool> playback_muted{false};
     std::atomic<bool> mic_muted{false};
     std::atomic<bool> pb_open{false};
+    std::atomic<bool> pb_starved{true};
+    std::atomic<bool> pb_primed{false};
+    std::atomic<std::uint16_t> pb_frame_samples{hifi_frame_samples};
 
-    // Lock order is always pulse.lock() before pb_mutex to prevent AB-BA deadlocks.
     PulseSession pulse;
     PaStream* pb_stream = nullptr;
     PaStream* mic_stream = nullptr;
 
-    std::mutex pb_mutex;
+    // Producer-only playback decode state (touched only on SSH I/O thread).
     AudioDecoder pb_decoder{default_sample_rate, 2};
-    AudioJitterBuffer pb_jitter{2, default_frame_samples};
-    std::vector<std::int16_t> pb_stash;
-    std::size_t pb_stash_bytes = 0;
     std::uint32_t pb_last_seq = 0;
-    unsigned pb_conceal_streak = 0;
     bool pb_have_seq = false;
-    bool pb_played_any = false;
-    bool pb_idle = true;
+
+    SpscStereoRing pb_ring;
+
+    // Consumer-only drift control state (touched only inside PulseAudio mainloop lock).
+    double pb_ema_fill = 0.0;
+    unsigned pb_drift_ticks = 0;
+    std::uint32_t pb_cur_rate = default_sample_rate;
+    std::array<std::int16_t, 2> pb_last_sample{0, 0};
+    bool pb_need_fade_out = false;
 
     std::mutex mic_mutex;
     std::deque<OutgoingAudioFrame> mic_out;
     std::unique_ptr<AudioEncoder> mic_encoder;
-    SilenceGate mic_gate{50};
+    SilenceGate mic_gate{50, quiet_floor_pcm};
     ByteAccum mic_accum;
     std::uint32_t mic_seq = 0;
     std::uint32_t mic_ts = 0;
 
-    // Must be called with pulse.lock() held (from write callback or receive_playback).
-    void drain_to_pulse_locked(PaStream* s, std::size_t max_bytes, bool allow_underrun_fill) {
-        if (!s || stop_flag.load(std::memory_order_acquire) || max_bytes < 4U) return;
+    void adjust_clock_drift_locked(PaStream* s, std::size_t avail_frames, std::size_t frame_samples) {
         const auto& api = pulse_api();
-        if (api.stream_get_state(s) != pa_stream_ready) return;
-        const std::size_t frame_bytes = static_cast<std::size_t>(default_frame_samples) * 2U * sizeof(std::int16_t);
-        const bool muted = playback_muted.load(std::memory_order_acquire);
-        std::size_t rem = max_bytes & ~std::size_t{3U};
-        while (rem >= 4U && !stop_flag.load(std::memory_order_acquire)) {
-            void* dst_void = nullptr;
-            std::size_t chunk = rem;
-            if (api.stream_begin_write(s, &dst_void, &chunk) < 0 || !dst_void || chunk < 4U) break;
-            chunk &= ~std::size_t{3U};
-            auto* dst = static_cast<std::uint8_t*>(dst_void);
-            std::size_t filled = 0;
-            {
-                std::lock_guard<std::mutex> lock(pb_mutex);
-                while (filled < chunk) {
-                    const std::size_t stash_total = pb_stash.size() * sizeof(std::int16_t);
-                    if (pb_stash_bytes >= stash_total) {
-                        pb_stash.clear();
-                        pb_stash_bytes = 0;
-                        if (pb_jitter.pop(pb_stash)) {
-                            pb_conceal_streak = 0;
-                            pb_played_any = true;
-                        } else if (filled == 0 && allow_underrun_fill && pb_played_any && !pb_idle &&
-                                   pb_conceal_streak < max_plc_frames &&
-                                   pb_decoder.conceal_loss(default_frame_samples, pb_stash)) {
-                            // Conceal only one 10 ms frame at a time so late packets resume cleanly.
-                            ++pb_conceal_streak;
-                            chunk = std::min(chunk, frame_bytes);
-                        } else {
-                            break;
-                        }
-                    }
-                    const std::size_t avail = pb_stash.size() * sizeof(std::int16_t) - pb_stash_bytes;
-                    const std::size_t take = std::min(chunk - filled, avail) & ~std::size_t{3U};
-                    if (take == 0) break;
-                    const auto* src = reinterpret_cast<const std::uint8_t*>(pb_stash.data()) + pb_stash_bytes;
-                    if (muted) std::memset(dst + filled, 0, take);
-                    else std::memcpy(dst + filled, src, take);
-                    pb_stash_bytes += take;
-                    filled += take;
-                }
-            }
-            if (filled == 0) {
-                (void)api.stream_cancel_write(s);
-                break;
-            }
-            if (api.stream_write(s, dst_void, filled, nullptr, 0, pa_seek_relative) < 0) {
-                (void)api.stream_cancel_write(s);
-                break;
-            }
-            rem = (filled <= rem) ? (rem - filled) : 0;
-            if (filled < chunk) break;
+        if (!api.stream_update_sample_rate) return;
+        const double target = static_cast<double>(frame_samples) * 1.5;
+        if (pb_ema_fill <= 0.0) pb_ema_fill = static_cast<double>(avail_frames);
+        else pb_ema_fill = pb_ema_fill * 0.90 + static_cast<double>(avail_frames) * 0.10;
+        if (++pb_drift_ticks < 10U) return;
+        pb_drift_ticks = 0;
+        const double err = pb_ema_fill - target;
+        const double deadband = static_cast<double>(frame_samples) * 0.45;
+        std::uint32_t desired = default_sample_rate;
+        if (err > deadband || err < -deadband) {
+            const double delta = std::clamp((err / static_cast<double>(default_sample_rate)) * 320.0, -240.0, 240.0);
+            desired = static_cast<std::uint32_t>(static_cast<double>(default_sample_rate) + delta);
+        }
+        if (desired != pb_cur_rate &&
+            (desired > pb_cur_rate ? desired - pb_cur_rate : pb_cur_rate - desired) >= 12U) {
+            PaOperation* op = api.stream_update_sample_rate(s, desired, nullptr, nullptr);
+            if (op) api.op_unref(op);
+            pb_cur_rate = desired;
         }
     }
 
+    // Must be called with pulse.lock() held (from write callback or starve-kick).
+    void drain_to_pulse_locked(PaStream* s, std::size_t max_bytes) {
+        if (!s || stop_flag.load(std::memory_order_acquire) || max_bytes < 4U) return;
+        const auto& api = pulse_api();
+        if (api.stream_get_state(s) != pa_stream_ready) return;
+        const std::size_t frame_samples = pb_frame_samples.load(std::memory_order_acquire);
+        const std::size_t prebuf_frames = std::max<std::size_t>(frame_samples, 960U);
+        const std::size_t max_backlog = default_sample_rate / 4U; // 250 ms hard lip-sync cap
+        std::size_t avail = pb_ring.available();
+        if (!pb_primed.load(std::memory_order_acquire)) {
+            if (avail < prebuf_frames) {
+                pb_starved.store(true, std::memory_order_release);
+                return;
+            }
+            pb_primed.store(true, std::memory_order_release);
+        }
+        // Trim severe network-burst lag cleanly back to target fill on the consumer side.
+        if (avail > max_backlog) {
+            const std::size_t target = std::max<std::size_t>(frame_samples * 2U, 1440U);
+            if (avail > target) {
+                pb_ring.skip(avail - target);
+                avail = pb_ring.available();
+                pb_ema_fill = static_cast<double>(avail);
+            }
+        }
+        if (avail == 0) {
+            if (pb_need_fade_out) {
+                // Write a short 5 ms fade-to-zero ramp so underruns never pop or hiss.
+                constexpr std::size_t fade_frames = 240U;
+                std::size_t chunk = std::min(max_bytes & ~std::size_t{3U}, fade_frames * 4U);
+                void* dst_void = nullptr;
+                if (chunk >= 4U && api.stream_begin_write(s, &dst_void, &chunk) == 0 && dst_void && chunk >= 4U) {
+                    const std::size_t n = std::min(chunk / 4U, fade_frames);
+                    auto* out = static_cast<std::int16_t*>(dst_void);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const float g = 1.0f - static_cast<float>(i + 1U) / static_cast<float>(n);
+                        out[i * 2U] = static_cast<std::int16_t>(static_cast<float>(pb_last_sample[0]) * g);
+                        out[i * 2U + 1U] = static_cast<std::int16_t>(static_cast<float>(pb_last_sample[1]) * g);
+                    }
+                    if (api.stream_write(s, dst_void, n * 4U, nullptr, 0, pa_seek_relative) < 0) {
+                        (void)api.stream_cancel_write(s);
+                    }
+                }
+                pb_need_fade_out = false;
+                pb_last_sample = {0, 0};
+            }
+            pb_primed.store(false, std::memory_order_release);
+            pb_starved.store(true, std::memory_order_release);
+            return;
+        }
+
+        adjust_clock_drift_locked(s, avail, frame_samples);
+        const bool muted = playback_muted.load(std::memory_order_acquire);
+        std::size_t rem_frames = std::min(max_bytes / 4U, avail);
+        while (rem_frames > 0 && !stop_flag.load(std::memory_order_acquire)) {
+            void* dst_void = nullptr;
+            std::size_t chunk_bytes = rem_frames * 4U;
+            if (api.stream_begin_write(s, &dst_void, &chunk_bytes) < 0 || !dst_void || chunk_bytes < 4U) break;
+            const std::size_t want_frames = std::min(rem_frames, chunk_bytes / 4U);
+            auto* dst = static_cast<std::int16_t*>(dst_void);
+            const std::size_t got = pb_ring.pop(dst, want_frames, muted);
+            if (got == 0) {
+                (void)api.stream_cancel_write(s);
+                break;
+            }
+            pb_last_sample[0] = dst[(got - 1U) * 2U];
+            pb_last_sample[1] = dst[(got - 1U) * 2U + 1U];
+            pb_need_fade_out = !muted;
+            if (api.stream_write(s, dst_void, got * 4U, nullptr, 0, pa_seek_relative) < 0) {
+                (void)api.stream_cancel_write(s);
+                break;
+            }
+            rem_frames -= got;
+        }
+        pb_starved.store(false, std::memory_order_release);
+    }
+
     static void on_pb_write(PaStream* s, std::size_t requested_bytes, void* ud) {
-        auto* self = static_cast<Impl*>(ud);
-        const std::size_t frame_bytes = static_cast<std::size_t>(default_frame_samples) * 2U * sizeof(std::int16_t);
-        const bool near_empty = requested_bytes >= frame_bytes * 4U;
-        self->drain_to_pulse_locked(s, requested_bytes, near_empty);
+        static_cast<Impl*>(ud)->drain_to_pulse_locked(s, requested_bytes);
     }
 
     static void on_mic_read(PaStream* s, std::size_t, void* ud) {
         auto* self = static_cast<Impl*>(ud);
         if (self->stop_flag.load(std::memory_order_acquire)) return;
         const auto& api = pulse_api();
-        const std::size_t frame_bytes = static_cast<std::size_t>(default_frame_samples) * sizeof(std::int16_t);
+        constexpr std::size_t frame_bytes = static_cast<std::size_t>(default_frame_samples) * sizeof(std::int16_t);
+        std::array<std::int16_t, default_frame_samples> pcm{};
         for (;;) {
             const void* data = nullptr;
             std::size_t nbytes = 0;
@@ -456,12 +565,9 @@ struct LocalAudioEngine::Impl {
             self->mic_accum.append(data, nbytes);
             (void)api.stream_drop(s);
             while (self->mic_accum.size() >= frame_bytes && !self->stop_flag.load(std::memory_order_acquire)) {
-                std::vector<std::int16_t> pcm(default_frame_samples);
                 std::memcpy(pcm.data(), self->mic_accum.ptr(), frame_bytes);
                 self->mic_accum.consume(frame_bytes);
-                if (self->mic_muted.load(std::memory_order_acquire)) {
-                    std::fill(pcm.begin(), pcm.end(), std::int16_t{0});
-                }
+                if (self->mic_muted.load(std::memory_order_acquire)) pcm.fill(0);
                 bool entered_idle = false;
                 const bool send = self->mic_gate.observe(pcm.data(), pcm.size(), entered_idle);
                 self->mic_ts += default_frame_samples;
@@ -492,10 +598,10 @@ struct LocalAudioEngine::Impl {
     bool ensure_playback_stream() {
         if (pb_open.load(std::memory_order_acquire) || !pulse.active()) return pb_open.load(std::memory_order_acquire);
         const auto& api = pulse_api();
-        const std::uint32_t frame_bytes = default_frame_samples * 2U * sizeof(std::int16_t);
+        const std::uint32_t frame_bytes =
+            static_cast<std::uint32_t>(pb_frame_samples.load(std::memory_order_acquire)) * 2U * sizeof(std::int16_t);
         const PaSampleSpec spec{pa_sample_s16le, default_sample_rate, 2};
-        // 40 ms target buffer with 20 ms prebuf keeps PipeWire and PulseAudio glitch-free.
-        const PaBufferAttr attr{frame_bytes * 12U, frame_bytes * 4U, frame_bytes * 2U, frame_bytes, 0xFFFFFFFFU};
+        const PaBufferAttr attr{frame_bytes * 8U, frame_bytes * 3U, frame_bytes, frame_bytes / 2U, 0xFFFFFFFFU};
         pulse.lock();
         if (pb_stream) {
             pulse.unlock();
@@ -508,7 +614,8 @@ struct LocalAudioEngine::Impl {
         }
         api.stream_set_state_cb(s, &on_stream_state, pulse.mainloop());
         api.stream_set_write_cb(s, &on_pb_write, this);
-        if (api.stream_connect_playback(s, nullptr, &attr, pa_stream_adjust_latency, nullptr, nullptr) < 0 ||
+        const std::uint32_t flags = pa_stream_adjust_latency | pa_stream_variable_rate;
+        if (api.stream_connect_playback(s, nullptr, &attr, flags, nullptr, nullptr) < 0 ||
             !wait_stream_ready(pulse, s)) {
             api.stream_set_state_cb(s, nullptr, nullptr);
             api.stream_set_write_cb(s, nullptr, nullptr);
@@ -518,6 +625,7 @@ struct LocalAudioEngine::Impl {
             return false;
         }
         pb_stream = s;
+        pb_cur_rate = default_sample_rate;
         pb_open.store(true, std::memory_order_release);
         pulse.unlock();
         return true;
@@ -575,54 +683,59 @@ void LocalAudioEngine::set_mic_muted(bool muted) noexcept {
 
 void LocalAudioEngine::configure_playback(const protocol::ParsedAudioConfig& cfg) {
     if (!impl_ || cfg.stream != 1) return;
-    std::lock_guard<std::mutex> lock(impl_->pb_mutex);
-    impl_->pb_jitter.clear();
-    impl_->pb_stash.clear();
-    impl_->pb_stash_bytes = 0;
-    impl_->pb_conceal_streak = 0;
+    const std::uint16_t fs = (cfg.frame_samples == default_frame_samples || cfg.frame_samples == hifi_frame_samples)
+        ? cfg.frame_samples : hifi_frame_samples;
+    impl_->pb_frame_samples.store(fs, std::memory_order_release);
+    if (impl_->pulse.active()) impl_->pulse.lock();
+    impl_->pb_ring.reset();
+    impl_->pb_ema_fill = 0.0;
+    impl_->pb_drift_ticks = 0;
+    impl_->pb_need_fade_out = false;
+    impl_->pb_last_sample = {0, 0};
+    impl_->pb_primed.store(false, std::memory_order_release);
+    impl_->pb_starved.store(true, std::memory_order_release);
+    if (impl_->pulse.active()) impl_->pulse.unlock();
     impl_->pb_have_seq = false;
-    impl_->pb_idle = true;
 }
 
 void LocalAudioEngine::receive_playback(const protocol::ParsedAudioFrame& frame) {
     if (!impl_ || !impl_->enable_playback || frame.stream != 1) return;
     const auto codec = static_cast<CodecId>(frame.codec);
-    const auto arrival = now_us();
-    bool need_stream = false;
-    {
-        std::lock_guard<std::mutex> lock(impl_->pb_mutex);
-        if (codec == CodecId::Silence) {
-            impl_->pb_idle = true;
-            return;
-        }
-        if (impl_->pb_have_seq && frame.sequence > impl_->pb_last_seq + 1U &&
-            frame.sequence - impl_->pb_last_seq <= 4U) {
-            for (std::uint32_t gap = impl_->pb_last_seq + 1U; gap < frame.sequence; ++gap) {
-                std::vector<std::int16_t> concealed;
-                if (impl_->pb_decoder.conceal_loss(frame.samples, concealed)) {
-                    impl_->pb_jitter.push(std::move(concealed), arrival);
-                }
+    if (codec == CodecId::Silence) return;
+    if (frame.samples == 0 || frame.samples > hifi_frame_samples) return;
+    if (frame.samples == default_frame_samples || frame.samples == hifi_frame_samples) {
+        impl_->pb_frame_samples.store(frame.samples, std::memory_order_release);
+    }
+
+    // Zero-allocation decode on stack straight into the lock-free SPSC PCM ring.
+    std::array<std::int16_t, hifi_frame_samples * 2U> pcm{};
+    if (impl_->pb_have_seq && frame.sequence > impl_->pb_last_seq + 1U &&
+        frame.sequence - impl_->pb_last_seq <= 3U) {
+        for (std::uint32_t gap = impl_->pb_last_seq + 1U; gap < frame.sequence; ++gap) {
+            if (impl_->pb_decoder.conceal_loss_into(frame.samples, pcm.data(), pcm.size())) {
+                (void)impl_->pb_ring.push(pcm.data(), frame.samples);
             }
         }
-        std::vector<std::int16_t> pcm;
-        if (!impl_->pb_decoder.decode(codec, frame.payload, frame.samples, pcm)) return;
-        impl_->pb_last_seq = frame.sequence;
-        impl_->pb_have_seq = true;
-        impl_->pb_idle = false;
-        impl_->pb_conceal_streak = 0;
-        impl_->pb_jitter.push(std::move(pcm), arrival);
-        need_stream = !impl_->pb_open.load(std::memory_order_acquire);
     }
-    if (need_stream) {
+    if (!impl_->pb_decoder.decode_into(codec, frame.payload, frame.samples, pcm.data(), pcm.size())) return;
+    impl_->pb_last_seq = frame.sequence;
+    impl_->pb_have_seq = true;
+    (void)impl_->pb_ring.push(pcm.data(), frame.samples);
+
+    if (!impl_->pb_open.load(std::memory_order_acquire)) {
         (void)impl_->ensure_playback_stream();
     }
-    if (impl_->pb_open.load(std::memory_order_acquire) && impl_->pulse.active()) {
+    // Kick PulseAudio only when recovering from silence/starvation so steady playback is 100% lock-free.
+    const std::size_t prebuf = std::max<std::size_t>(frame.samples, 960U);
+    if (impl_->pb_starved.load(std::memory_order_acquire) &&
+        impl_->pb_ring.available() >= prebuf &&
+        impl_->pb_open.load(std::memory_order_acquire) && impl_->pulse.active()) {
         const auto& api = pulse_api();
         impl_->pulse.lock();
         if (impl_->pb_stream && api.stream_get_state(impl_->pb_stream) == pa_stream_ready) {
             const std::size_t writable = api.stream_writable_size(impl_->pb_stream);
             if (writable >= 4U && writable != static_cast<std::size_t>(-1)) {
-                impl_->drain_to_pulse_locked(impl_->pb_stream, writable, false);
+                impl_->drain_to_pulse_locked(impl_->pb_stream, writable);
             }
         }
         impl_->pulse.unlock();
@@ -652,6 +765,8 @@ struct RemoteAudioEngine::Impl {
     bool want_playback = false;
     bool want_mic = false;
     std::atomic<bool> lossless{false};
+    std::atomic<std::uint16_t> frame_samples{hifi_frame_samples};
+    std::atomic<std::uint32_t> bitrate{hifi_stereo_bitrate};
     std::function<void()> wake_io;
     std::atomic<bool> stop_flag{false};
 
@@ -672,7 +787,8 @@ struct RemoteAudioEngine::Impl {
 
     std::unique_ptr<AudioEncoder> encoder;
     bool cur_lossless = false;
-    SilenceGate gate{50};
+    std::uint32_t cur_bitrate = hifi_stereo_bitrate;
+    SilenceGate gate{25, quiet_floor_pcm};
     ByteAccum accum;
     std::uint32_t seq = 0;
     std::uint32_t ts = 0;
@@ -681,37 +797,42 @@ struct RemoteAudioEngine::Impl {
         auto* self = static_cast<Impl*>(ud);
         if (self->stop_flag.load(std::memory_order_acquire)) return;
         const auto& api = pulse_api();
-        const std::size_t frame_bytes = static_cast<std::size_t>(default_frame_samples) * 2U * sizeof(std::int16_t);
+        std::array<std::int16_t, hifi_frame_samples * 2U> pcm{};
         for (;;) {
             const void* data = nullptr;
             std::size_t nbytes = 0;
             if (api.stream_peek(s, &data, &nbytes) < 0 || nbytes == 0) break;
             self->accum.append(data, nbytes);
             (void)api.stream_drop(s);
+            const std::uint16_t fs = self->frame_samples.load(std::memory_order_acquire);
+            const std::size_t sample_count = static_cast<std::size_t>(fs) * 2U;
+            const std::size_t frame_bytes = sample_count * sizeof(std::int16_t);
+            self->gate.set_holdover(fs >= hifi_frame_samples ? 25U : 50U);
             while (self->accum.size() >= frame_bytes && !self->stop_flag.load(std::memory_order_acquire)) {
-                std::vector<std::int16_t> pcm(static_cast<std::size_t>(default_frame_samples) * 2U);
                 std::memcpy(pcm.data(), self->accum.ptr(), frame_bytes);
                 self->accum.consume(frame_bytes);
                 const bool want_ll = self->lossless.load(std::memory_order_acquire);
-                if (want_ll != self->cur_lossless || !self->encoder) {
+                const std::uint32_t want_br = self->bitrate.load(std::memory_order_acquire);
+                if (want_ll != self->cur_lossless || want_br != self->cur_bitrate || !self->encoder) {
                     self->cur_lossless = want_ll;
+                    self->cur_bitrate = want_br;
                     self->encoder = std::make_unique<AudioEncoder>(
-                        default_sample_rate, 2, self->cur_lossless, default_stereo_bitrate);
+                        default_sample_rate, 2, self->cur_lossless, self->cur_bitrate);
                 }
                 bool entered_idle = false;
-                const bool send = self->gate.observe(pcm.data(), pcm.size(), entered_idle);
-                self->ts += default_frame_samples;
+                const bool send = self->gate.observe(pcm.data(), sample_count, entered_idle);
+                self->ts += fs;
                 if (!send && !entered_idle) continue;
                 OutgoingAudioFrame out;
                 out.stream = 1;
                 out.sequence = ++self->seq;
                 out.timestamp = self->ts;
-                out.samples = default_frame_samples;
+                out.samples = fs;
                 if (entered_idle) {
                     out.codec = CodecId::Silence;
                 } else {
                     EncodedAudio enc;
-                    if (!self->encoder->encode(pcm.data(), default_frame_samples, enc)) continue;
+                    if (!self->encoder->encode(pcm.data(), fs, enc)) continue;
                     out.codec = enc.codec;
                     out.payload = std::move(enc.bytes);
                 }
@@ -729,8 +850,10 @@ struct RemoteAudioEngine::Impl {
         if (!pulse.active()) return false;
         const auto& api = pulse_api();
         cur_lossless = lossless.load(std::memory_order_acquire);
-        encoder = std::make_unique<AudioEncoder>(default_sample_rate, 2, cur_lossless, default_stereo_bitrate);
-        const std::uint32_t frame_bytes = default_frame_samples * 2U * sizeof(std::int16_t);
+        cur_bitrate = bitrate.load(std::memory_order_acquire);
+        const std::uint16_t fs = frame_samples.load(std::memory_order_acquire);
+        encoder = std::make_unique<AudioEncoder>(default_sample_rate, 2, cur_lossless, cur_bitrate);
+        const std::uint32_t frame_bytes = static_cast<std::uint32_t>(fs) * 2U * sizeof(std::int16_t);
         const PaSampleSpec spec{pa_sample_s16le, default_sample_rate, 2};
         const PaBufferAttr attr{frame_bytes * 6U, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, frame_bytes};
         pulse.lock();
@@ -763,6 +886,8 @@ RemoteAudioEngine::RemoteAudioEngine(const std::string& runtime_dir, bool enable
     impl_->want_playback = enable_playback;
     impl_->want_mic = enable_mic;
     impl_->lossless.store(lossless, std::memory_order_release);
+    impl_->frame_samples.store(enable_mic ? default_frame_samples : hifi_frame_samples, std::memory_order_release);
+    impl_->bitrate.store(enable_mic ? default_stereo_bitrate : hifi_stereo_bitrate, std::memory_order_release);
     impl_->wake_io = std::move(wake_io);
 }
 
@@ -825,6 +950,12 @@ bool RemoteAudioEngine::active_mic() const noexcept {
 void RemoteAudioEngine::configure(const protocol::ParsedAudioConfig& cfg) {
     if (!impl_ || cfg.stream != 1) return;
     impl_->lossless.store(cfg.mode == 2, std::memory_order_release);
+    if (cfg.frame_samples == default_frame_samples || cfg.frame_samples == hifi_frame_samples) {
+        impl_->frame_samples.store(cfg.frame_samples, std::memory_order_release);
+    }
+    if (cfg.bitrate >= 16000U && cfg.bitrate <= 510000U) {
+        impl_->bitrate.store(cfg.bitrate, std::memory_order_release);
+    }
 }
 
 void RemoteAudioEngine::receive_mic(const protocol::ParsedAudioFrame& frame) {

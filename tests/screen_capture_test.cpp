@@ -374,6 +374,82 @@ void capture_alpha(X11WindowObserver& observer, FullCapture& capturer, Display* 
     XSync(draw, False);
 }
 
+void capture_direct_color_and_unpremul_alpha(X11WindowObserver& observer, FullCapture& capturer, Display* draw) {
+    const auto root = DefaultRootWindow(draw);
+    XVisualInfo dc{};
+    if (XMatchVisualInfo(draw, DefaultScreen(draw), 24, DirectColor, &dc)) {
+        XSetWindowAttributes attrs{};
+        attrs.override_redirect = True;
+        attrs.colormap = XCreateColormap(draw, root, dc.visual, AllocAll);
+        std::array<XColor, 256> ramp{};
+        const auto* rfmt = XRenderFindVisualFormat(draw, dc.visual);
+        check(rfmt && rfmt->type == PictTypeDirect, "DirectColor visual has direct XRender format");
+        for (unsigned i = 0; i < 256U; ++i) {
+            ramp[i].pixel = (static_cast<unsigned long>(i) << rfmt->direct.red) |
+                            (static_cast<unsigned long>(i) << rfmt->direct.green) |
+                            (static_cast<unsigned long>(i) << rfmt->direct.blue);
+            ramp[i].red = ramp[i].green = ramp[i].blue = static_cast<unsigned short>(i * 257U);
+            ramp[i].flags = DoRed | DoGreen | DoBlue;
+        }
+        XStoreColors(draw, attrs.colormap, ramp.data(), 256);
+        attrs.border_pixel = 0;
+        attrs.background_pixel = 0;
+        const auto win = XCreateWindow(draw, root, 20, 20, 24, 16, 0, 24, InputOutput, dc.visual,
+            CWOverrideRedirect | CWColormap | CWBorderPixel | CWBackPixel, &attrs);
+        const auto type = XInternAtom(draw, "_NET_WM_WINDOW_TYPE", False);
+        const auto popup_type = XInternAtom(draw, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+        XChangeProperty(draw, win, type, XA_ATOM, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(&popup_type), 1);
+        XMapRaised(draw, win);
+        XSync(draw, False);
+        const auto record = wait_window(observer, win, [](const WindowRecord& entry) {
+            return entry.role == WindowRole::Popup && entry.observation.mapped;
+        });
+        check(capturer.track(record.lifetime_id, record.geometry_epoch) == CaptureStatus::Captured, "track DirectColor");
+        const auto c1 = (180UL << rfmt->direct.red) | (40UL << rfmt->direct.green) | (90UL << rfmt->direct.blue);
+        const auto c2 = (10UL << rfmt->direct.red) | (200UL << rfmt->direct.green) | (30UL << rfmt->direct.blue);
+        Painter(draw).blocks(win, 24, 16, c1, c2);
+        const auto frame = take(capturer, record);
+        check(frame.image && frame.image->format() == PixelFormat::Rgb24, "DirectColor window captured as RGB24");
+        verify_pixels(*frame.image, {180, 40, 90}, {10, 200, 30}, 3);
+        XDestroyWindow(draw, win);
+        XFreeColormap(draw, attrs.colormap);
+        XSync(draw, False);
+    }
+
+    // Verify 32-bit OpenGL/video windows with zero alpha repair into legal opaque premultiplied RGBA.
+    XVisualInfo v32{};
+    if (XMatchVisualInfo(draw, DefaultScreen(draw), 32, TrueColor, &v32)) {
+        const auto* rfmt = XRenderFindVisualFormat(draw, v32.visual);
+        check(rfmt && rfmt->direct.alphaMask == 255, "32-bit format for alpha repair");
+        XSetWindowAttributes attrs{};
+        attrs.override_redirect = True;
+        attrs.colormap = XCreateColormap(draw, root, v32.visual, AllocNone);
+        attrs.border_pixel = 0;
+        attrs.background_pixel = 0;
+        const auto win = XCreateWindow(draw, root, 40, 40, 20, 14, 0, 32, InputOutput, v32.visual,
+            CWOverrideRedirect | CWColormap | CWBorderPixel | CWBackPixel, &attrs);
+        const auto type = XInternAtom(draw, "_NET_WM_WINDOW_TYPE", False);
+        const auto popup_type = XInternAtom(draw, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+        XChangeProperty(draw, win, type, XA_ATOM, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(&popup_type), 1);
+        XMapRaised(draw, win);
+        XSync(draw, False);
+        const auto record = wait_window(observer, win, [](const WindowRecord& entry) {
+            return entry.role == WindowRole::Popup && entry.observation.mapped;
+        });
+        check(capturer.track(record.lifetime_id, record.geometry_epoch) == CaptureStatus::Captured, "track 32-bit zero-alpha");
+        const auto zero_a_px = (200UL << rfmt->direct.red) | (120UL << rfmt->direct.green) | (40UL << rfmt->direct.blue);
+        Painter(draw).blocks(win, 20, 14, 0, zero_a_px);
+        const auto frame = take(capturer, record);
+        check(frame.image && frame.image->format() == PixelFormat::PremultipliedRgba32, "repaired 32-bit capture succeeds");
+        verify_pixels(*frame.image, {0, 0, 0, 0}, {200, 120, 40, 255}, 4);
+        XDestroyWindow(draw, win);
+        XFreeColormap(draw, attrs.colormap);
+        XSync(draw, False);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -408,6 +484,7 @@ int main(int argc, char** argv) {
                 check(static_cast<bool>(draw), "open fixture application connection");
                 capture_pixels(*observer, *capturer, pool, draw.get(), mode == "no-shm" || fail_attach);
                 capture_alpha(*observer, *capturer, draw.get());
+                capture_direct_color_and_unpremul_alpha(*observer, *capturer, draw.get());
                 check(pool.used() == 0, "release all capture charges");
                 check(!fail_attach || refused_attaches > 0, "the SHM failure fixture did not exercise attach");
             }

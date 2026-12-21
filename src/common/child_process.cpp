@@ -222,7 +222,10 @@ bool spawn_child(OwnedProcess& child, const std::vector<std::string>& argv,
         }
         if (!overridden) env.emplace_back(value);
     }
-    for (const auto& [name, value] : environment) env.push_back(name + "=" + value);
+    // Empty override values unset inherited variables (such as WAYLAND_DISPLAY).
+    for (const auto& [name, value] : environment) {
+        if (!value.empty()) env.push_back(name + "=" + value);
+    }
     auto env_ptr = pointers(env);
     pid_t pid = -1;
     result = posix_spawnp(&pid, args_ptr.front(), &file, &attr, args_ptr.data(), env_ptr.data());

@@ -1111,7 +1111,7 @@ private:
                     const auto now = Clock::now();
                     if (!quality_sent && peer->selection() && peer->stage() >= 4 && !peer->stopping()) {
                         if (peer->selection()->enabled & video_jpeg_capability) {
-                            const std::uint8_t q = launch.quality == QualityMode::Video ? 76U : 82U;
+                            const std::uint8_t q = launch.quality == QualityMode::Video ? 84U : 88U;
                             const ParsedQualityConfig qcfg{static_cast<std::uint8_t>(launch.quality), q, 200};
                             (void)peer->send_optional(Opcode::QualityConfig, payload_for(qcfg));
                         }
@@ -1124,10 +1124,14 @@ private:
                         if (want_pb || want_mic) {
                             const bool lossless = launch.audio == AudioMode::Lossless;
                             if (want_pb) {
+                                // Use 20 ms 192 kbps Opus for playback efficiency, or 10 ms when live mic is enabled.
+                                const std::uint16_t pb_samples = want_mic
+                                    ? audio::default_frame_samples : audio::hifi_frame_samples;
+                                const std::uint32_t pb_bitrate = lossless ? 0U
+                                    : (want_mic ? audio::default_stereo_bitrate : audio::hifi_stereo_bitrate);
                                 ParsedAudioConfig cfg{
                                     1, static_cast<std::uint8_t>(lossless ? 2 : 1),
-                                    audio::default_sample_rate, 2, audio::default_frame_samples,
-                                    lossless ? 0U : audio::default_stereo_bitrate};
+                                    audio::default_sample_rate, 2, pb_samples, pb_bitrate};
                                 (void)peer->send_optional(Opcode::AudioConfig, payload_for(cfg));
                             }
                             auto eng = std::make_unique<audio::LocalAudioEngine>(

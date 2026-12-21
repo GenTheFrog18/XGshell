@@ -671,9 +671,15 @@ private:
             }
             if (source.full && capture_.track_damage(window.id, window.epoch) != CaptureStatus::Captured) continue;
             const bool doing_settle = !source.full && source.motion.settle_ready && source.motion.lossy_bounds;
+            const bool video_motion_hint = !source.full && !doing_settle && codecs_.allow_jpeg &&
+                quality_cfg_.mode != 1 && window.refresh == 0 &&
+                ((quality_cfg_.mode == 2 && source.motion.streak >= 1U) || source.motion.streak >= 2U) &&
+                source.motion.last_large != std::chrono::steady_clock::time_point{} &&
+                (now - source.motion.last_large) <= 220ms;
             auto result = source.full ? capture_.capture(window.id, window.epoch)
                 : doing_settle ? capture_.capture_region(window.id, window.epoch, *source.motion.lossy_bounds)
-                : capture_.capture_changes(window.id, window.epoch);
+                : capture_.capture_changes(window.id, window.epoch,
+                                           video_motion_hint ? CaptureHint::VideoMotion : CaptureHint::Exact);
             if (!result.image) {
                 if (doing_settle) {
                     source.motion.settle_ready = false;
@@ -694,7 +700,10 @@ private:
             } else ++window.sequence;
 
             const auto& raw_pixels = result.image->pixels();
+            const bool raw_is_bgrx = result.image->is_raw_bgrx32();
+            const std::size_t logical_raw_bytes = raw_is_bgrx ? (raw_pixels.size() / 4U) * 3U : raw_pixels.size();
             const std::string_view raw_view(reinterpret_cast<const char*>(raw_pixels.data()), raw_pixels.size());
+            std::string converted_rgb24;
             MediaCodec chosen_codec = MediaCodec::Raw;
             std::optional<CompressedBlocks> encoded;
             std::vector<Rect> strip_regions;
@@ -704,9 +713,9 @@ private:
                 const std::size_t motion_min_bytes = (quality_cfg_.mode == 2) ? 32768U : large_frame_bytes;
                 bool fast_motion = false;
                 bool use_jpeg = false;
-                if (!doing_settle && raw_view.size() >= motion_min_bytes) {
+                if (!doing_settle && logical_raw_bytes >= motion_min_bytes) {
                     if (source.motion.last_large != std::chrono::steady_clock::time_point{} &&
-                        (now - source.motion.last_large) <= 180ms) {
+                        (now - source.motion.last_large) <= 220ms) {
                         source.motion.streak = std::min(source.motion.streak + 1U, 100U);
                         fast_motion = true;
                     } else {
@@ -715,27 +724,32 @@ private:
                     source.motion.last_large = now;
                     if (codecs_.allow_jpeg && quality_cfg_.mode != 1 &&
                         result.image->format() == PixelFormat::Rgb24 && window.refresh == 0) {
-                        use_jpeg = (quality_cfg_.mode == 2 && source.motion.streak >= 1U) ||
+                        use_jpeg = raw_is_bgrx ||
+                                   (quality_cfg_.mode == 2 && source.motion.streak >= 1U) ||
                                    (quality_cfg_.mode == 0 && source.motion.streak >= 2U);
                     }
                 }
                 if (use_jpeg) {
-                    // Trim JPEG quality slightly when 2+ video frames are in flight so 60 fps never stalls.
+                    // Keep video sharp (firm q>=78 floor) and rely on frame coalescing under congestion.
                     const int base_q = static_cast<int>(quality_cfg_.jpeg_quality);
-                    const int eff_q = source.large_in_flight >= 2U ? std::max(50, base_q - 16)
-                        : source.large_in_flight == 1U ? std::max(58, base_q - 6) : base_q;
+                    const int eff_q = source.large_in_flight >= 2U ? std::max(78, base_q - 8)
+                        : source.large_in_flight == 1U ? std::max(82, base_q - 4) : base_q;
                     const auto& img_regions = result.image->regions();
                     if (!sent_full && img_regions.size() == 1U) {
                         split_video_strips(img_regions.front(), strip_regions);
                     }
                     const auto& active_rects = strip_regions.empty() ? img_regions : strip_regions;
+                    const std::uint32_t bpp = raw_is_bgrx ? 4U : 3U;
                     std::vector<JpegRect> rects;
                     rects.reserve(active_rects.size());
                     for (const auto& r : active_rects) {
-                        rects.push_back({r.width, r.height, r.width * 3U});
+                        rects.push_back({r.width, r.height, r.width * bpp});
                     }
-                    encoded = jpeg_compress_rgb24(raw_view, result.image->width(), result.image->height(),
-                                                  rects, eff_q, profile_.encoded, pool_);
+                    encoded = raw_is_bgrx
+                        ? jpeg_compress_bgrx32(raw_view, result.image->width(), result.image->height(),
+                                               rects, eff_q, profile_.encoded, pool_)
+                        : jpeg_compress_rgb24(raw_view, result.image->width(), result.image->height(),
+                                              rects, eff_q, profile_.encoded, pool_);
                     if (encoded) {
                         chosen_codec = encoded->codec;
                         source.motion.needs_settle = true;
@@ -752,9 +766,22 @@ private:
                     }
                 }
                 if (!encoded) {
+                    std::string_view lossless_view = raw_view;
+                    if (raw_is_bgrx) {
+                        converted_rgb24.resize(logical_raw_bytes);
+                        const auto* s = raw_pixels.data();
+                        auto* d = reinterpret_cast<std::uint8_t*>(converted_rgb24.data());
+                        const std::size_t px_count = raw_pixels.size() / 4U;
+                        for (std::size_t i = 0; i < px_count; ++i, s += 4, d += 3) {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                        }
+                        lossless_view = converted_rgb24;
+                    }
                     const unsigned ch = result.image->format() == PixelFormat::Rgb24 ? 3U : 4U;
                     encoded = compressor_.compress_auto(
-                        raw_view, profile_.encoded, pool_, codecs_.allow_lz4, codecs_.allow_zstd,
+                        lossless_view, profile_.encoded, pool_, codecs_.allow_lz4, codecs_.allow_zstd,
                         codecs_.allow_zstd_delta, ch, fast_motion);
                     if (encoded) chosen_codec = encoded->codec;
                     if (sent_full || doing_settle) {
@@ -765,7 +792,8 @@ private:
                 }
             }
 
-            const std::string_view send_view = encoded ? std::string_view(encoded->bytes) : raw_view;
+            const std::string_view send_view = encoded ? std::string_view(encoded->bytes)
+                : (!converted_rgb24.empty() ? std::string_view(converted_rgb24) : raw_view);
             auto header = local_header(*record, *result.image, managed_,
                                        strip_regions.empty() ? nullptr : &strip_regions);
             append(header, window.generation);
@@ -775,7 +803,7 @@ private:
             append(header, static_cast<std::uint32_t>(send_view.size()));
             if (!send_frame_packet(header, send_view)) return false;
             last_ = window.id;
-            const bool is_large = raw_pixels.size() >= large_frame_bytes;
+            const bool is_large = logical_raw_bytes >= large_frame_bytes;
             ++source.in_flight;
             ++total_in_flight_;
             source.in_flight_large.push_back(is_large);
@@ -797,7 +825,7 @@ private:
     DisplayInput input_;
     Profile profile_;
     HelperCodecs codecs_;
-    ParsedQualityConfig quality_cfg_{0, 82, 200};
+    ParsedQualityConfig quality_cfg_{0, 88, 200};
     std::map<std::uint64_t, Source> sources_;
     std::uint64_t event_ = 0, last_ = 0;
     unsigned total_in_flight_ = 0;

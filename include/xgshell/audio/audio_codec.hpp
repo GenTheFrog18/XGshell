@@ -11,9 +11,12 @@
 namespace xgshell::audio {
 
 constexpr std::uint32_t default_sample_rate = 48000;
-constexpr std::uint16_t default_frame_samples = 480; // 10 ms at 48 kHz
+constexpr std::uint16_t default_frame_samples = 480; // 10 ms at 48 kHz (low-latency / mic mode)
+constexpr std::uint16_t hifi_frame_samples = 960;    // 20 ms at 48 kHz (high-fidelity playback mode)
 constexpr std::uint32_t default_stereo_bitrate = 160000;
+constexpr std::uint32_t hifi_stereo_bitrate = 192000;
 constexpr std::uint32_t default_mic_bitrate = 64000;
+constexpr std::int16_t quiet_floor_pcm = 8;          // -72 dBFS gate catches digital dither noise
 
 enum class CodecId : std::uint8_t {
     Opus = 1,
@@ -29,20 +32,28 @@ struct EncodedAudio {
 
 [[nodiscard]] bool opus_runtime_available() noexcept;
 [[nodiscard]] bool is_digital_silence(const std::int16_t* pcm, std::size_t sample_count) noexcept;
+[[nodiscard]] bool is_quiet_audio(const std::int16_t* pcm, std::size_t sample_count,
+                                  std::int16_t threshold = quiet_floor_pcm) noexcept;
 
-// Keeps reverb and music tails intact for 500 ms before pausing wire traffic on pure silence.
+// Keeps reverb and music tails intact for 500 ms before pausing wire traffic on quiet audio.
 class SilenceGate {
 public:
-    explicit SilenceGate(unsigned holdover_frames = 50) noexcept : holdover_(holdover_frames) {}
+    explicit SilenceGate(unsigned holdover_frames = 50, std::int16_t floor_threshold = 0) noexcept
+        : holdover_(holdover_frames), silent_run_(holdover_frames), floor_(floor_threshold) {}
 
     // Returns true when the frame should be sent and marks idle transitions.
     [[nodiscard]] bool observe(const std::int16_t* pcm, std::size_t sample_count, bool& entered_idle) noexcept;
+    void set_holdover(unsigned holdover_frames) noexcept {
+        holdover_ = holdover_frames;
+        if (idle_) silent_run_ = holdover_;
+    }
     void reset() noexcept { silent_run_ = holdover_; idle_ = true; }
     [[nodiscard]] bool idle() const noexcept { return idle_; }
 
 private:
     unsigned holdover_ = 50;
     unsigned silent_run_ = 50;
+    std::int16_t floor_ = 0;
     bool idle_ = true;
 };
 
@@ -70,7 +81,10 @@ public:
 
     [[nodiscard]] bool decode(CodecId codec, std::string_view payload, std::uint16_t frame_samples,
                               std::vector<std::int16_t>& pcm);
+    [[nodiscard]] bool decode_into(CodecId codec, std::string_view payload, std::uint16_t frame_samples,
+                                   std::int16_t* dst, std::size_t dst_samples);
     [[nodiscard]] bool conceal_loss(std::uint16_t frame_samples, std::vector<std::int16_t>& pcm);
+    [[nodiscard]] bool conceal_loss_into(std::uint16_t frame_samples, std::int16_t* dst, std::size_t dst_samples);
 
 private:
     struct State;

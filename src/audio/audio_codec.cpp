@@ -86,6 +86,23 @@ bool is_silence_avx2(const std::int16_t* pcm, std::size_t count) noexcept {
     }
     return true;
 }
+
+__attribute__((target("avx2")))
+bool is_quiet_avx2(const std::int16_t* pcm, std::size_t count, std::int16_t threshold) noexcept {
+    const __m256i lim = _mm256_set1_epi16(threshold);
+    std::size_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        __m256i v;
+        std::memcpy(&v, pcm + i, 32);
+        const __m256i av = _mm256_abs_epi16(v);
+        if (_mm256_movemask_epi8(_mm256_cmpgt_epi16(av, lim)) != 0) return false;
+    }
+    for (; i < count; ++i) {
+        const int s = pcm[i];
+        if (s > threshold || s < -threshold) return false;
+    }
+    return true;
+}
 #endif
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -199,11 +216,10 @@ void lpc2_encode_planes(const std::int16_t* pcm, std::uint16_t frame_samples, st
 }
 
 bool lpc2_decode_planes(const unsigned char* planes, std::size_t len, std::uint16_t frame_samples,
-                        std::uint8_t channels, std::vector<std::int16_t>& pcm) {
+                        std::uint8_t channels, std::int16_t* pcm) noexcept {
     const std::size_t total = static_cast<std::size_t>(frame_samples) * channels;
-    if (len != 1U + total * 2U || planes[0] > 1U) return false;
+    if (!pcm || len != 1U + total * 2U || planes[0] > 1U) return false;
     const bool use_ms = planes[0] == 1U && channels == 2;
-    pcm.resize(total);
     const unsigned char* hi = planes + 1U;
     const unsigned char* lo = hi + total;
     const unsigned head = std::min<unsigned>(frame_samples, 3U);
@@ -327,9 +343,25 @@ bool is_digital_silence(const std::int16_t* pcm, std::size_t sample_count) noexc
     return true;
 }
 
+bool is_quiet_audio(const std::int16_t* pcm, std::size_t sample_count, std::int16_t threshold) noexcept {
+    if (!pcm || sample_count == 0) return true;
+    if (threshold <= 0) return is_digital_silence(pcm, sample_count);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2) return is_quiet_avx2(pcm, sample_count, threshold);
+#endif
+    for (std::size_t i = 0; i < sample_count; ++i) {
+        const int s = pcm[i];
+        if (s > threshold || s < -threshold) return false;
+    }
+    return true;
+}
+
 bool SilenceGate::observe(const std::int16_t* pcm, std::size_t sample_count, bool& entered_idle) noexcept {
     entered_idle = false;
-    if (!is_digital_silence(pcm, sample_count)) {
+    const bool quiet = floor_ > 0 ? is_quiet_audio(pcm, sample_count, floor_)
+                                  : is_digital_silence(pcm, sample_count);
+    if (!quiet) {
         silent_run_ = 0;
         idle_ = false;
         return true;
@@ -385,9 +417,10 @@ AudioEncoder::AudioEncoder(std::uint32_t sample_rate, std::uint8_t channels, boo
             opus_api().encoder_ctl(state_->opus, opus_set_bitrate_req, static_cast<std::int32_t>(clamped_br));
             opus_api().encoder_ctl(state_->opus, opus_set_vbr_req, 1);
             opus_api().encoder_ctl(state_->opus, opus_set_bandwidth_req, opus_bandwidth_fullband);
-            opus_api().encoder_ctl(state_->opus, opus_set_complexity_req, 4);
-            opus_api().encoder_ctl(state_->opus, opus_set_inband_fec_req, 1);
-            opus_api().encoder_ctl(state_->opus, opus_set_packet_loss_req, 5);
+            // SSH runs over reliable TCP, so skip in-band FEC overhead and put all bits into music fidelity.
+            opus_api().encoder_ctl(state_->opus, opus_set_complexity_req, state_->channels == 2 ? 6 : 4);
+            opus_api().encoder_ctl(state_->opus, opus_set_inband_fec_req, 0);
+            opus_api().encoder_ctl(state_->opus, opus_set_packet_loss_req, 0);
             opus_api().encoder_ctl(state_->opus, opus_set_dtx_req, 0);
             if (state_->channels == 2) {
                 opus_api().encoder_ctl(state_->opus, opus_set_signal_req, opus_signal_music);
@@ -490,20 +523,20 @@ AudioDecoder::AudioDecoder(std::uint32_t sample_rate, std::uint8_t channels)
 
 AudioDecoder::~AudioDecoder() = default;
 
-bool AudioDecoder::decode(CodecId codec, std::string_view payload, std::uint16_t frame_samples,
-                          std::vector<std::int16_t>& pcm) {
-    if (!state_ || frame_samples == 0 || frame_samples > 960) return false;
+bool AudioDecoder::decode_into(CodecId codec, std::string_view payload, std::uint16_t frame_samples,
+                               std::int16_t* dst, std::size_t dst_samples) {
+    if (!state_ || !dst || frame_samples == 0 || frame_samples > 960) return false;
     const std::size_t total_samples = static_cast<std::size_t>(frame_samples) * state_->channels;
+    if (dst_samples < total_samples) return false;
     if (codec == CodecId::Silence) {
-        pcm.assign(total_samples, 0);
+        std::memset(dst, 0, total_samples * sizeof(std::int16_t));
         return true;
     }
     if (codec == CodecId::Opus) {
         if (!state_->opus || payload.empty() || payload.size() > 8192) return false;
-        pcm.resize(total_samples);
         const int decoded = opus_api().decode(
             state_->opus, reinterpret_cast<const unsigned char*>(payload.data()),
-            static_cast<std::int32_t>(payload.size()), pcm.data(), static_cast<int>(frame_samples), 0);
+            static_cast<std::int32_t>(payload.size()), dst, static_cast<int>(frame_samples), 0);
         return decoded == static_cast<int>(frame_samples);
     }
     if (codec == CodecId::ZstdDeltaPcm) {
@@ -514,7 +547,7 @@ bool AudioDecoder::decode(CodecId codec, std::string_view payload, std::uint16_t
         const std::size_t n = ZSTD_decompressDCtx(
             state_->zstd, state_->planes.data(), expected, payload.data(), payload.size());
         if (ZSTD_isError(n) || n != expected) return false;
-        return lpc2_decode_planes(state_->planes.data(), n, frame_samples, state_->channels, pcm);
+        return lpc2_decode_planes(state_->planes.data(), n, frame_samples, state_->channels, dst);
 #else
         return false;
 #endif
@@ -522,24 +555,37 @@ bool AudioDecoder::decode(CodecId codec, std::string_view payload, std::uint16_t
     if (codec == CodecId::Pcm16) {
         const std::size_t expected = total_samples * sizeof(std::int16_t);
         if (payload.size() != expected) return false;
-        pcm.resize(total_samples);
-        std::memcpy(pcm.data(), payload.data(), expected);
+        std::memcpy(dst, payload.data(), expected);
         return true;
     }
     return false;
 }
 
+bool AudioDecoder::decode(CodecId codec, std::string_view payload, std::uint16_t frame_samples,
+                          std::vector<std::int16_t>& pcm) {
+    if (!state_ || frame_samples == 0 || frame_samples > 960) return false;
+    const std::size_t total_samples = static_cast<std::size_t>(frame_samples) * state_->channels;
+    pcm.resize(total_samples);
+    return decode_into(codec, payload, frame_samples, pcm.data(), total_samples);
+}
+
+bool AudioDecoder::conceal_loss_into(std::uint16_t frame_samples, std::int16_t* dst, std::size_t dst_samples) {
+    if (!state_ || !dst || frame_samples == 0 || frame_samples > 960) return false;
+    const std::size_t total_samples = static_cast<std::size_t>(frame_samples) * state_->channels;
+    if (dst_samples < total_samples) return false;
+    if (state_->opus) {
+        const int decoded = opus_api().decode(state_->opus, nullptr, 0, dst, static_cast<int>(frame_samples), 0);
+        if (decoded == static_cast<int>(frame_samples)) return true;
+    }
+    std::memset(dst, 0, total_samples * sizeof(std::int16_t));
+    return true;
+}
+
 bool AudioDecoder::conceal_loss(std::uint16_t frame_samples, std::vector<std::int16_t>& pcm) {
     if (!state_ || frame_samples == 0 || frame_samples > 960) return false;
     const std::size_t total_samples = static_cast<std::size_t>(frame_samples) * state_->channels;
-    if (state_->opus) {
-        pcm.resize(total_samples);
-        const int decoded = opus_api().decode(state_->opus, nullptr, 0, pcm.data(),
-                                              static_cast<int>(frame_samples), 0);
-        if (decoded == static_cast<int>(frame_samples)) return true;
-    }
-    pcm.assign(total_samples, 0);
-    return true;
+    pcm.resize(total_samples);
+    return conceal_loss_into(frame_samples, pcm.data(), total_samples);
 }
 
 AudioJitterBuffer::AudioJitterBuffer(std::uint8_t channels, std::uint16_t frame_samples,

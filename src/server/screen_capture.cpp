@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <sys/shm.h>
+#include <tuple>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -75,6 +76,10 @@ struct Layout {
     unsigned channels = 3;
     unsigned bpp = 0;
     unsigned scanline_pad = 32;
+    bool has_lut = false;
+    std::array<std::uint8_t, 256> lut_r{};
+    std::array<std::uint8_t, 256> lut_g{};
+    std::array<std::uint8_t, 256> lut_b{};
 };
 
 std::size_t stride_for(const Layout& layout, unsigned width) noexcept {
@@ -91,7 +96,8 @@ struct PixmapFormat {
 
 std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr,
                                  const std::vector<PixmapFormat>& formats) {
-    if (!attr.visual || attr.visual->c_class != TrueColor || (attr.depth != 24 && attr.depth != 32)) return {};
+    if (!attr.visual || (attr.depth != 24 && attr.depth != 32)) return {};
+    if (attr.visual->c_class != TrueColor && attr.visual->c_class != DirectColor) return {};
     const auto* format = XRenderFindVisualFormat(display, attr.visual);
     if (!format || format->type != PictTypeDirect || format->depth != attr.depth) return {};
     const auto& direct = format->direct;
@@ -113,6 +119,25 @@ std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr
     if ((255UL << layout.shifts[0]) != attr.visual->red_mask ||
         (255UL << layout.shifts[1]) != attr.visual->green_mask ||
         (255UL << layout.shifts[2]) != attr.visual->blue_mask) return {};
+    // Read DirectColor colormap once and keep the fast path for identity ramps.
+    if (attr.visual->c_class == DirectColor && attr.colormap != None) {
+        std::array<XColor, 256> entries{};
+        for (unsigned i = 0; i < 256U; ++i) {
+            entries[i].pixel = (static_cast<unsigned long>(i) << layout.shifts[0]) |
+                               (static_cast<unsigned long>(i) << layout.shifts[1]) |
+                               (static_cast<unsigned long>(i) << layout.shifts[2]);
+        }
+        if (XQueryColors(display, attr.colormap, entries.data(), 256)) {
+            bool non_identity = false;
+            for (unsigned i = 0; i < 256U; ++i) {
+                layout.lut_r[i] = static_cast<std::uint8_t>(entries[i].red >> 8);
+                layout.lut_g[i] = static_cast<std::uint8_t>(entries[i].green >> 8);
+                layout.lut_b[i] = static_cast<std::uint8_t>(entries[i].blue >> 8);
+                if (layout.lut_r[i] != i || layout.lut_g[i] != i || layout.lut_b[i] != i) non_identity = true;
+            }
+            layout.has_lut = non_identity;
+        }
+    }
     for (const auto& candidate : formats) {
         if (candidate.depth != attr.depth) continue;
         if (candidate.bpp == 24 && occupied > 0xffffffU) return {};
@@ -121,6 +146,13 @@ std::optional<Layout> layout_for(Display* display, const XWindowAttributes& attr
         return layout;
     }
     return {};
+}
+
+// Repairs non-premultiplied 32-bit pixels (such as OpenGL/video windows with zero alpha) into legal premultiplied RGBA.
+inline std::uint8_t sanitize_premul_alpha(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) noexcept {
+    const std::uint8_t peak = std::max({r, g, b});
+    if (peak <= a) return a;
+    return a == 0U ? std::uint8_t{255} : peak;
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -262,16 +294,20 @@ bool bgra32_to_rgba32_avx2(const std::uint8_t* src_base, std::size_t raw_stride,
             const __m256i rgba = _mm256_shuffle_epi8(v, swap_mask);
             const __m256i alphas = _mm256_shuffle_epi8(rgba, alpha_mask);
             const __m256i mx = _mm256_max_epu8(rgba, alphas);
-            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(mx, alphas)) != -1) return false;
             std::memcpy(dst, &rgba, 32);
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(mx, alphas)) != -1) {
+                for (unsigned k = 0; k < 8U; ++k) {
+                    dst[k * 4U + 3U] = sanitize_premul_alpha(
+                        dst[k * 4U], dst[k * 4U + 1U], dst[k * 4U + 2U], dst[k * 4U + 3U]);
+                }
+            }
         }
         for (; x < width; ++x, src += 4, dst += 4) {
-            const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
-            if (std::max({r, g, b}) > a) return false;
+            const std::uint8_t r = src[2], g = src[1], b = src[0];
             dst[0] = r;
             dst[1] = g;
             dst[2] = b;
-            dst[3] = a;
+            dst[3] = sanitize_premul_alpha(r, g, b, src[3]);
         }
     }
     return true;
@@ -326,16 +362,20 @@ bool bgra32_to_rgba32_ssse3(const std::uint8_t* src_base, std::size_t raw_stride
             const __m128i rgba = _mm_shuffle_epi8(v, swap_mask);
             const __m128i alphas = _mm_shuffle_epi8(rgba, alpha_mask);
             const __m128i mx = _mm_max_epu8(rgba, alphas);
-            if (_mm_movemask_epi8(_mm_cmpeq_epi8(mx, alphas)) != 0xFFFF) return false;
             std::memcpy(dst, &rgba, 16);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(mx, alphas)) != 0xFFFF) {
+                for (unsigned k = 0; k < 4U; ++k) {
+                    dst[k * 4U + 3U] = sanitize_premul_alpha(
+                        dst[k * 4U], dst[k * 4U + 1U], dst[k * 4U + 2U], dst[k * 4U + 3U]);
+                }
+            }
         }
         for (; x < width; ++x, src += 4, dst += 4) {
-            const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
-            if (std::max({r, g, b}) > a) return false;
+            const std::uint8_t r = src[2], g = src[1], b = src[0];
             dst[0] = r;
             dst[1] = g;
             dst[2] = b;
-            dst[3] = a;
+            dst[3] = sanitize_premul_alpha(r, g, b, src[3]);
         }
     }
     return true;
@@ -349,8 +389,8 @@ bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, uns
         raw.bytes_per_line != static_cast<int>(raw_stride) ||
         (raw.byte_order != LSBFirst && raw.byte_order != MSBFirst)) return false;
 
-    // Fast path for native little-endian BGRX32/BGRA32 used by standard Xvfb visuals.
-    const bool fast_bgr32 = raw.byte_order == LSBFirst && layout.bpp == 32 &&
+    // Fast path for native little-endian BGRX32/BGRA32 used by standard Xvfb TrueColor and identity DirectColor visuals.
+    const bool fast_bgr32 = !layout.has_lut && raw.byte_order == LSBFirst && layout.bpp == 32 &&
         layout.shifts[0] == 16 && layout.shifts[1] == 8 && layout.shifts[2] == 0 &&
         (layout.channels == 3 || layout.shifts[3] == 24);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -389,12 +429,11 @@ bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, uns
         for (unsigned y = 0; y < height; ++y) {
             const auto* src = reinterpret_cast<const std::uint8_t*>(raw.data) + y * raw_stride;
             for (unsigned x = 0; x < width; ++x, src += 4, dst += 4) {
-                const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
-                if (std::max({r, g, b}) > a) return false;
+                const std::uint8_t r = src[2], g = src[1], b = src[0];
                 dst[0] = r;
                 dst[1] = g;
                 dst[2] = b;
-                dst[3] = a;
+                dst[3] = sanitize_premul_alpha(r, g, b, src[3]);
             }
         }
         return true;
@@ -412,8 +451,14 @@ bool normalize_into(const XImage& raw, const Layout& layout, unsigned width, uns
             for (unsigned c = 0; c < layout.channels; ++c) {
                 dst[c] = static_cast<std::uint8_t>(pixel >> layout.shifts[c]);
             }
-            if (layout.channels == 4 &&
-                std::max({dst[0], dst[1], dst[2]}) > dst[3]) return false;
+            if (layout.has_lut) {
+                dst[0] = layout.lut_r[dst[0]];
+                dst[1] = layout.lut_g[dst[1]];
+                dst[2] = layout.lut_b[dst[2]];
+            }
+            if (layout.channels == 4) {
+                dst[3] = sanitize_premul_alpha(dst[0], dst[1], dst[2], dst[3]);
+            }
         }
     }
     return true;
@@ -509,12 +554,11 @@ bool normalize_bgr32_rect(const std::uint8_t* src_base, std::size_t raw_stride,
     for (unsigned y = 0; y < height; ++y) {
         const auto* src = src_base + y * raw_stride;
         for (unsigned x = 0; x < width; ++x, src += 4, dst += 4) {
-            const std::uint8_t r = src[2], g = src[1], b = src[0], a = src[3];
-            if (std::max({r, g, b}) > a) return false;
+            const std::uint8_t r = src[2], g = src[1], b = src[0];
             dst[0] = r;
             dst[1] = g;
             dst[2] = b;
-            dst[3] = a;
+            dst[3] = sanitize_premul_alpha(r, g, b, src[3]);
         }
     }
     return true;
@@ -619,7 +663,7 @@ struct FullCapture::ShmCache {
     bool removed = false;
     XserverRegion damage_region = 0;
     std::vector<PixmapFormat> formats;
-    std::map<std::pair<VisualID, int>, std::optional<Layout>> layouts;
+    std::map<std::tuple<VisualID, int, Colormap>, std::optional<Layout>> layouts;
     std::unique_ptr<std::uint8_t[]> norm_scratch;
     std::size_t norm_capacity = 0;
     XImage* shm_image = nullptr;
@@ -911,19 +955,20 @@ CaptureStatus FullCapture::track_damage(LifetimeId id, std::uint64_t epoch) {
 }
 
 CaptureResult FullCapture::capture(LifetimeId id, std::uint64_t epoch, ReadPreference preference) {
-    return read(id, epoch, preference, false);
+    return read(id, epoch, preference, false, std::nullopt, CaptureHint::Exact);
 }
 
-CaptureResult FullCapture::capture_changes(LifetimeId id, std::uint64_t epoch) {
-    return read(id, epoch, ReadPreference::PreferSharedMemory, true);
+CaptureResult FullCapture::capture_changes(LifetimeId id, std::uint64_t epoch, CaptureHint hint) {
+    return read(id, epoch, ReadPreference::PreferSharedMemory, true, std::nullopt, hint);
 }
 
 CaptureResult FullCapture::capture_region(LifetimeId id, std::uint64_t epoch, Rect rect) {
-    return read(id, epoch, ReadPreference::PreferSharedMemory, false, rect);
+    return read(id, epoch, ReadPreference::PreferSharedMemory, false, rect, CaptureHint::Exact);
 }
 
 CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreference preference,
-                                bool changed_only, std::optional<Rect> forced_region) try {
+                                bool changed_only, std::optional<Rect> forced_region,
+                                CaptureHint hint) try {
     WindowRecord record;
     auto state = current(id, epoch, record);
     if (state != CaptureStatus::Captured) return {state, {}};
@@ -993,7 +1038,14 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
         areas.push_back({x0, y0, static_cast<unsigned>(x1 - x0), static_cast<unsigned>(y1 - y0)});
     } else if (changed_only) {
         DamageMergePolicy policy;
-        policy.max_regions = limits_.max_regions;
+        if (hint == CaptureHint::VideoMotion) {
+            policy.max_regions = std::min(limits_.max_regions, 12U);
+            policy.free_merge_pixels = 4096;
+            policy.max_waste_percent = 15;
+            policy.full_coverage_percent = 80;
+        } else {
+            policy.max_regions = limits_.max_regions;
+        }
         const auto plan = plan_damage(raw_rects, geometry.width, geometry.height, policy);
         if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};
         areas = plan.rects;
@@ -1003,12 +1055,14 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
 
     std::optional<Layout> layout;
     Visual* active_visual = have_cached_pixmap ? static_cast<Visual*>(tracked->second.cached_pixmap.visual) : attr.visual;
-    const unsigned active_depth = have_cached_pixmap ? tracked->second.cached_pixmap.depth : static_cast<unsigned>(attr.depth);
-    const unsigned inset = have_cached_pixmap ? tracked->second.cached_pixmap.inset : static_cast<unsigned>(attr.border_width);
+    unsigned active_depth = have_cached_pixmap ? tracked->second.cached_pixmap.depth : static_cast<unsigned>(attr.depth);
+    unsigned inset = have_cached_pixmap ? tracked->second.cached_pixmap.inset : static_cast<unsigned>(attr.border_width);
     if (!active_visual) return {CaptureStatus::Unsupported, {}};
     const VisualID visual_id = have_cached_pixmap ? static_cast<VisualID>(tracked->second.cached_pixmap.visual_id)
                                                   : attr.visual->visualid;
-    const auto key = std::make_pair(visual_id, static_cast<int>(active_depth));
+    const Colormap active_cmap = have_cached_pixmap ? static_cast<Colormap>(tracked->second.cached_pixmap.colormap)
+                                                    : attr.colormap;
+    const auto key = std::make_tuple(visual_id, static_cast<int>(active_depth), active_cmap);
     if (const auto cached = shm_cache_->layouts.find(key); cached != shm_cache_->layouts.end()) {
         layout = cached->second;
     } else {
@@ -1019,14 +1073,38 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
         if (request != X11Request::Complete) return {status_for(request), {}};
         if (shm_cache_->layouts.size() < 32) shm_cache_->layouts.emplace(key, layout);
     }
-    if (!layout) return {CaptureStatus::Unsupported, {}};
+
+    // Fall back to server-side XRender conversion for exotic visuals (such as 16-bit or PseudoColor).
+    bool xrender_convert = false;
+    Visual* convert_visual = nullptr;
+    unsigned convert_depth = 0;
+    if (!layout) {
+        XWindowAttributes root_attr{};
+        request = observer_.checked_request(0, [&](Display* d) {
+            if (XGetWindowAttributes(d, static_cast<Window>(observer_.root()), &root_attr)) {
+                layout = layout_for(d, root_attr, shm_cache_->formats);
+            }
+        });
+        if (request != X11Request::Complete) return {status_for(request), {}};
+        if (!layout) return {CaptureStatus::Unsupported, {}};
+        xrender_convert = true;
+        convert_visual = root_attr.visual;
+        convert_depth = static_cast<unsigned>(root_attr.depth);
+    }
 
     const auto expected_format = layout->channels == 4 ? PixelFormat::PremultipliedRgba32 : PixelFormat::Rgb24;
-    const bool fast_bgr32_layout = ImageByteOrder(observer_.display()) == LSBFirst &&
+    const bool fast_bgr32_layout = !layout->has_lut && ImageByteOrder(observer_.display()) == LSBFirst &&
         layout->bpp == 32 && layout->shifts[0] == 16 && layout->shifts[1] == 8 && layout->shifts[2] == 0 &&
         (layout->channels == 3 || layout->shifts[3] == 24) &&
         stride_for(*layout, geometry.width) == static_cast<std::size_t>(geometry.width) * 4U;
-    const bool use_shadow_diff = changed_only && tracked != redirected_.end() &&
+
+    std::uint64_t damaged_pixels = 0;
+    for (const auto& area : areas) damaged_pixels += static_cast<std::uint64_t>(area.width) * area.height;
+    // Skip shadow diff and RGB24 shuffle during steady video so JPEG reads BGRX32 directly.
+    const bool motion_bypass_bgrx = changed_only && hint == CaptureHint::VideoMotion &&
+        !xrender_convert && fast_bgr32_layout && layout->channels == 3 && damaged_pixels >= 153600ULL;
+
+    const bool use_shadow_diff = changed_only && !motion_bypass_bgrx && tracked != redirected_.end() &&
         tracked->second.shadow.pixels &&
         tracked->second.shadow.epoch == epoch &&
         tracked->second.shadow.width == geometry.width &&
@@ -1038,8 +1116,9 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
     std::uint64_t total_bytes = 0;
     std::uint64_t total_raw_bytes = 0;
     std::uint64_t max_scratch = 0;
+    const unsigned output_bpp = motion_bypass_bgrx ? 4U : layout->channels;
     for (const auto& area : areas) {
-        const auto area_bytes = static_cast<std::uint64_t>(area.width) * area.height * layout->channels;
+        const auto area_bytes = static_cast<std::uint64_t>(area.width) * area.height * output_bpp;
         const auto rect_scratch = static_cast<std::uint64_t>(stride_for(*layout, area.width)) * area.height;
         total_bytes += area_bytes;
         total_raw_bytes += rect_scratch;
@@ -1094,10 +1173,40 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
             live->second.cached_pixmap = {
                 static_cast<unsigned long>(transient_pixmap.value), epoch,
                 geometry.width, geometry.height, inset, active_depth,
-                static_cast<unsigned long>(visual_id), active_visual,
+                static_cast<unsigned long>(visual_id), static_cast<unsigned long>(active_cmap), active_visual,
             };
             transient_pixmap.value = 0;
         }
+    }
+
+    PixmapOwner converted_pixmap{observer_};
+    if (xrender_convert) {
+        bool converted = false;
+        request = observer_.checked_request(active_pixmap, [&](Display* d) {
+            const auto* src_fmt = XRenderFindVisualFormat(d, active_visual);
+            const auto* dst_fmt = XRenderFindVisualFormat(d, convert_visual);
+            if (!src_fmt || !dst_fmt) return;
+            converted_pixmap.value = XCreatePixmap(d, static_cast<Window>(observer_.root()),
+                                                   geometry.width, geometry.height, convert_depth);
+            if (!converted_pixmap.value) return;
+            const Picture src_pic = XRenderCreatePicture(d, active_pixmap, src_fmt, 0, nullptr);
+            const Picture dst_pic = XRenderCreatePicture(d, converted_pixmap.value, dst_fmt, 0, nullptr);
+            if (src_pic && dst_pic) {
+                XRenderComposite(d, PictOpSrc, src_pic, None, dst_pic,
+                                 static_cast<int>(inset), static_cast<int>(inset),
+                                 0, 0, 0, 0, geometry.width, geometry.height);
+                converted = true;
+            }
+            if (src_pic) XRenderFreePicture(d, src_pic);
+            if (dst_pic) XRenderFreePicture(d, dst_pic);
+        }, false);
+        if (request != X11Request::Complete || !converted) {
+            return {request == X11Request::Complete ? CaptureStatus::Unsupported : status_for(request), {}};
+        }
+        active_pixmap = converted_pixmap.value;
+        active_visual = convert_visual;
+        active_depth = convert_depth;
+        inset = 0;
     }
 
     std::shared_ptr<FullImage> image;
@@ -1143,7 +1252,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
                     if (single_raw_fast) {
                         single_raw_ptr = reinterpret_cast<const std::uint8_t*>(shm_cache_->segment.shmaddr);
                         single_raw_stride = raw_stride;
-                    } else if (use_raw_shadow) {
+                    } else if (use_raw_shadow || motion_bypass_bgrx) {
                         std::memcpy(dst, shm_cache_->segment.shmaddr, raw_stride * area.height);
                     } else {
                         std::uint8_t* shadow_dst = nullptr;
@@ -1193,7 +1302,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
                 single_raw_stride = raw_stride;
                 single_raw_owner.value = raw.value;
                 raw.value = nullptr;
-            } else if (use_raw_shadow) {
+            } else if (use_raw_shadow || motion_bypass_bgrx) {
                 std::memcpy(dst, raw.value->data, raw_stride * area.height);
             } else if (!normalize_into(*raw.value, *layout, area.width, area.height, raw_stride, dst)) {
                 return {CaptureStatus::Unsupported, {}};
@@ -1201,7 +1310,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
             if (prefer_shm) fell_back = true;
         }
         if (use_shadow_diff && !single_raw_fast) patches.push_back({area, write_offset});
-        write_offset += use_raw_shadow
+        write_offset += (use_raw_shadow || motion_bypass_bgrx)
             ? raw_stride * area.height
             : static_cast<std::size_t>(area.width) * area.height * layout->channels;
     }
@@ -1328,7 +1437,10 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
     if (latest.observation.xid != xid || latest.observation.geometry != geometry) return {CaptureStatus::Stale, {}};
 
     if (const auto live = redirected_.find(id); live != redirected_.end()) {
-        if (!changed_only && !region_settle) {
+        if (motion_bypass_bgrx) {
+            // Invalidate shadow epoch during video motion so the first post-motion frame re-syncs cleanly.
+            live->second.shadow.epoch = 0;
+        } else if (!changed_only && !region_settle) {
             if (fused_shadow_filled && live->second.shadow.pixels) {
                 live->second.shadow.epoch = epoch;
                 live->second.shadow.width = geometry.width;
@@ -1344,6 +1456,23 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
                 store_shadow(live->second, epoch, geometry.width, geometry.height, expected_format, false,
                              image->pixels());
             }
+        } else if (region_settle && live->second.shadow.pixels &&
+                   live->second.shadow.width == geometry.width && live->second.shadow.height == geometry.height &&
+                   live->second.shadow.format == expected_format) {
+            if (live->second.shadow.raw_bgr32 && fast_bgr32_layout && used_shm && !fell_back &&
+                final_areas.size() == 1U) {
+                const auto& r = final_areas.front();
+                copy_bgr32_rect_to_shadow(
+                    live->second.shadow.pixels.get(), geometry.width, r,
+                    reinterpret_cast<const std::uint8_t*>(shm_cache_->segment.shmaddr),
+                    stride_for(*layout, r.width), r.x, r.y);
+                live->second.shadow.epoch = epoch;
+            } else if (!live->second.shadow.raw_bgr32) {
+                apply_packed_to_shadow(live->second.shadow.pixels.get(), geometry.width, layout->channels,
+                                       final_areas, image->pixels());
+                live->second.shadow.epoch = epoch;
+            }
+            live->second.shadow.last_used = ++shadow_tick_;
         } else if (use_shadow_diff && live->second.shadow.pixels) {
             if (single_raw_fast) {
                 const auto& area = areas.front();
@@ -1372,6 +1501,7 @@ CaptureResult FullCapture::read(LifetimeId id, std::uint64_t epoch, ReadPreferen
     image->format_ = expected_format;
     image->method_ = used_shm && !fell_back ? ReadMethod::SharedMemory : ReadMethod::GetImage;
     image->fallback_ = fell_back;
+    image->raw_bgrx32_ = motion_bypass_bgrx;
     return {CaptureStatus::Captured, std::move(image)};
 } catch (const std::bad_alloc&) {
     return {CaptureStatus::ResourceLimit, {}};

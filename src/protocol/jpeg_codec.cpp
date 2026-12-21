@@ -92,9 +92,10 @@ struct ThreadDecompress {
     }
 };
 
-bool encode_one_rgb24(const unsigned char* src, std::uint32_t w, std::uint32_t h,
-                      std::uint32_t stride, int quality, std::string& out) {
-    if (!src || !w || !h || stride < w * 3U) return false;
+bool encode_one_pixels(const unsigned char* src, std::uint32_t w, std::uint32_t h,
+                       std::uint32_t stride, int quality, bool bgrx32, std::string& out) {
+    const std::uint32_t min_stride = w * (bgrx32 ? 4U : 3U);
+    if (!src || !w || !h || stride < min_stride) return false;
     thread_local ThreadCompress tls;
     if (!tls.ensure()) return false;
 
@@ -110,13 +111,20 @@ bool encode_one_rgb24(const unsigned char* src, std::uint32_t w, std::uint32_t h
     jpeg_mem_dest(&tls.cinfo, &mem_buf, &mem_size);
     tls.cinfo.image_width = w;
     tls.cinfo.image_height = h;
-    tls.cinfo.input_components = 3;
-    tls.cinfo.in_color_space = JCS_RGB;
+    if (bgrx32) {
+        tls.cinfo.input_components = 4;
+        tls.cinfo.in_color_space = JCS_EXT_BGRX;
+    } else {
+        tls.cinfo.input_components = 3;
+        tls.cinfo.in_color_space = JCS_RGB;
+    }
     jpeg_set_defaults(&tls.cinfo);
-    tls.cinfo.dct_method = JDCT_IFAST;
-    jpeg_set_quality(&tls.cinfo, std::clamp(quality, 40, 95), TRUE);
+    // Use accurate integer DCT and 4:2:2 chroma at high quality to keep colored edges sharp.
+    tls.cinfo.dct_method = JDCT_ISLOW;
+    const int clamped_q = std::clamp(quality, 40, 95);
+    jpeg_set_quality(&tls.cinfo, clamped_q, TRUE);
     tls.cinfo.comp_info[0].h_samp_factor = 2;
-    tls.cinfo.comp_info[0].v_samp_factor = 2;
+    tls.cinfo.comp_info[0].v_samp_factor = clamped_q >= 84 ? 1 : 2;
     tls.cinfo.comp_info[1].h_samp_factor = 1;
     tls.cinfo.comp_info[1].v_samp_factor = 1;
     tls.cinfo.comp_info[2].h_samp_factor = 1;
@@ -172,7 +180,7 @@ bool decode_one_rgb24(const unsigned char* src, std::size_t len, unsigned char* 
         return false;
     }
     tls.dinfo.out_color_space = JCS_RGB;
-    tls.dinfo.dct_method = JDCT_IFAST;
+    tls.dinfo.dct_method = JDCT_ISLOW;
     tls.dinfo.do_fancy_upsampling = FALSE;
     jpeg_start_decompress(&tls.dinfo);
 
@@ -250,29 +258,22 @@ unsigned plan_strips(std::uint32_t full_height, unsigned lanes, std::array<Strip
 
 #endif
 
-}  // namespace
-
-bool jpeg_available() noexcept {
-#ifdef XGSHELL_HAVE_JPEG
-    return true;
-#else
-    return false;
-#endif
-}
-
-std::optional<CompressedBlocks> jpeg_compress_rgb24(
+std::optional<CompressedBlocks> jpeg_compress_impl(
     std::string_view raw,
     std::uint32_t full_width,
     std::uint32_t full_height,
     const std::vector<JpegRect>& regions,
     int quality,
     std::size_t encoded_limit,
-    const ReservationPool& pool) {
+    const ReservationPool& pool,
+    bool bgrx32) {
 #ifdef XGSHELL_HAVE_JPEG
     if (raw.empty() || encoded_limit == 0) return {};
+    const std::uint32_t bpp = bgrx32 ? 4U : 3U;
+    const std::size_t rgb24_equiv = bgrx32 ? (raw.size() / 4U) * 3U : raw.size();
 
     if (regions.empty()) {
-        const std::uint32_t stride = full_width * 3U;
+        const std::uint32_t stride = full_width * bpp;
         if (static_cast<std::uint64_t>(stride) * full_height != raw.size()) return {};
         auto& pool_workers = jpeg_pool();
         std::array<StripPlan, max_jpeg_lanes> strips{};
@@ -284,12 +285,12 @@ std::optional<CompressedBlocks> jpeg_compress_rgb24(
             const auto& st = strips[lane];
             const auto* ptr = reinterpret_cast<const unsigned char*>(
                 raw.data() + static_cast<std::size_t>(st.y) * stride);
-            ok[lane] = encode_one_rgb24(ptr, full_width, st.h, stride, quality, parts[lane]);
+            ok[lane] = encode_one_pixels(ptr, full_width, st.h, stride, quality, bgrx32, parts[lane]);
         });
         for (unsigned i = 0; i < count; ++i) {
             if (!ok[i]) return {};
         }
-        return pack_parts(parts.data(), count, raw.size(), encoded_limit, pool);
+        return pack_parts(parts.data(), count, rgb24_equiv, encoded_limit, pool);
     }
 
     const std::size_t count = regions.size();
@@ -311,18 +312,50 @@ std::optional<CompressedBlocks> jpeg_compress_rgb24(
     std::array<bool, 64> ok{};
     pool_workers.run(lanes, count, [&](unsigned, std::size_t i) {
         const auto& r = regions[i];
-        ok[i] = encode_one_rgb24(reinterpret_cast<const unsigned char*>(raw.data() + offsets[i]),
-                                 r.width, r.height, r.stride, quality, parts[i]);
+        ok[i] = encode_one_pixels(reinterpret_cast<const unsigned char*>(raw.data() + offsets[i]),
+                                  r.width, r.height, r.stride, quality, bgrx32, parts[i]);
     });
     for (std::size_t i = 0; i < count; ++i) {
         if (!ok[i]) return {};
     }
-    return pack_parts(parts.data(), count, raw.size(), encoded_limit, pool);
+    return pack_parts(parts.data(), count, rgb24_equiv, encoded_limit, pool);
 #else
     (void)raw; (void)full_width; (void)full_height; (void)regions;
-    (void)quality; (void)encoded_limit; (void)pool;
+    (void)quality; (void)encoded_limit; (void)pool; (void)bgrx32;
     return {};
 #endif
+}
+
+}  // namespace
+
+bool jpeg_available() noexcept {
+#ifdef XGSHELL_HAVE_JPEG
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::optional<CompressedBlocks> jpeg_compress_rgb24(
+    std::string_view raw,
+    std::uint32_t full_width,
+    std::uint32_t full_height,
+    const std::vector<JpegRect>& regions,
+    int quality,
+    std::size_t encoded_limit,
+    const ReservationPool& pool) {
+    return jpeg_compress_impl(raw, full_width, full_height, regions, quality, encoded_limit, pool, false);
+}
+
+std::optional<CompressedBlocks> jpeg_compress_bgrx32(
+    std::string_view raw,
+    std::uint32_t full_width,
+    std::uint32_t full_height,
+    const std::vector<JpegRect>& regions,
+    int quality,
+    std::size_t encoded_limit,
+    const ReservationPool& pool) {
+    return jpeg_compress_impl(raw, full_width, full_height, regions, quality, encoded_limit, pool, true);
 }
 
 bool jpeg_decompress_rgb24(

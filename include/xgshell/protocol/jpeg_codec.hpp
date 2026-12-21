@@ -30,6 +30,16 @@ struct JpegRect {
     std::size_t encoded_limit,
     const ReservationPool& pool);
 
+// Encodes packed little-endian BGRX32 directly via libjpeg-turbo SIMD without an RGB24 copy.
+[[nodiscard]] std::optional<CompressedBlocks> jpeg_compress_bgrx32(
+    std::string_view raw,
+    std::uint32_t full_width,
+    std::uint32_t full_height,
+    const std::vector<JpegRect>& regions,
+    int quality,
+    std::size_t encoded_limit,
+    const ReservationPool& pool);
+
 // Decodes MediaCodec::Jpeg payload strictly matching expected RGB24 dimensions.
 [[nodiscard]] bool jpeg_decompress_rgb24(
     std::string_view encoded,

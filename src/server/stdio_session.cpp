@@ -128,7 +128,7 @@ public:
     }
     void configure_audio(const protocol::ParsedAudioConfig& cfg) {
         std::lock_guard<std::mutex> lock(audio_mutex_);
-        pending_audio_lossless_ = (cfg.mode == 2);
+        pending_audio_cfg_ = cfg;
         if (audio_) audio_->configure(cfg);
     }
     void receive_mic(const protocol::ParsedAudioFrame& frame) {
@@ -163,14 +163,16 @@ private:
         }
         std::vector<std::pair<std::string, std::string>> extra_env;
         if (graphics_ && (allow_audio_pb || allow_audio_mic)) {
-            bool lossless = false;
+            std::optional<protocol::ParsedAudioConfig> cfg;
             {
                 std::lock_guard<std::mutex> lock(audio_mutex_);
-                lossless = pending_audio_lossless_;
+                cfg = pending_audio_cfg_;
             }
+            const bool lossless = cfg && cfg->mode == 2;
             auto eng = std::make_unique<audio::RemoteAudioEngine>(
                 supervisor.resources().runtime_directory, allow_audio_pb, allow_audio_mic, lossless,
                 [this] { capture_.notify_ready_wake(); });
+            if (cfg) eng->configure(*cfg);
             if (eng->start()) {
                 extra_env = eng->app_env();
                 std::lock_guard<std::mutex> lock(audio_mutex_);
@@ -283,7 +285,7 @@ private:
     std::optional<HostQuota> quota_;
     CaptureBridge capture_;
     std::mutex audio_mutex_;
-    bool pending_audio_lossless_ = false;
+    std::optional<protocol::ParsedAudioConfig> pending_audio_cfg_;
     std::unique_ptr<audio::RemoteAudioEngine> audio_;
     std::thread worker_;
 };

@@ -394,8 +394,19 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
     }
     const int log_fd = runtime_->log_descriptor(resources_.application_log);
 
+    // Keep remote apps inside private Xvfb instead of probing Wayland, DRI3, or host DRM monitors.
     std::vector<std::pair<std::string, std::string>> env{
-        {"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority},
+        {"DISPLAY", resources_.display},
+        {"XAUTHORITY", resources_.xauthority},
+        {"WAYLAND_DISPLAY", ""},
+        {"WAYLAND_SOCKET", ""},
+        {"XDG_SESSION_TYPE", "x11"},
+        {"SDL_VIDEODRIVER", "x11"},
+        {"SDL_RENDER_DRIVER", "software"},
+        {"GDK_BACKEND", "x11"},
+        {"QT_QPA_PLATFORM", "xcb"},
+        {"EGL_PLATFORM", "x11"},
+        {"LIBGL_DRI3_DISABLE", "1"},
     };
     env.insert(env.end(), extra_env.begin(), extra_env.end());
     OwnedProcess child{-1, -1, 0, ProcessKind::ApplicationGroup, "application"};
