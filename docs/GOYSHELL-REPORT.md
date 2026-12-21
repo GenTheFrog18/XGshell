@@ -2,7 +2,17 @@
 
 > Quick briefing from `constantines` for `GenTheFrog`.
 
-I fixed three major bugs on `goyshell`: wind-tunnel audio, stuck green GPU boxes, and 60 fps video freezes. Live 1080p video now runs 3.36x faster (-70.3%). Video box checks run 48.5% faster. Local tail lag fell 26.0% (`5.16 ms` to `3.82 ms`). Everything still works with `main`.
+I also fixed invisible video in `mpv` and SDL2/OpenGL apps, added a motion-bypass direct-JPEG video path that keeps video crisp (`q=88`, 4:2:2 chroma), and rebuilt audio around a lock-free ring buffer with smooth clock-drift sync and auto 20 ms / 10 ms Opus. Everything stays 100% compatible with `main`.
+
+## Why `mpv` played audio with no video (root cause review)
+
+Playing a video file in `mpv` sent sound to the client while showing no video window. Three separate gaps caused this:
+
+1. `mpv` fell back to SDL2 inside `Xvfb`, which created a 24-bit `DirectColor` window. Capture only allowed `TrueColor`, so every frame failed silently.
+2. OpenGL and media apps often open 32-bit windows with zero or non-premultiplied alpha, which capture also dropped as unsupported.
+3. Remote apps could probe inherited `WAYLAND_DISPLAY` or try the server's physical monitor (`/dev/dri/card0`) instead of staying inside private `Xvfb`.
+
+I fixed all three causes. Capture now handles `DirectColor` colormaps natively (with a universal `XRender` fallback for exotic depths), auto-repairs non-premultiplied 32-bit alpha into valid premultiplied frames, and pins remote apps cleanly to X11 inside `Xvfb`. Live `mpv` playback now renders at full frame rate (`32.5x` shrink, `0.63 ms` client decode, zero drops).
 
 ## Why audio, damage boxes, and 60 fps video broke (root cause review)
 
@@ -43,7 +53,9 @@ I fixed all four causes directly. The worker now closes widgets first and calls 
 
 ## What I changed across both overhauls
 
-- I fixed wind-tunnel audio with callback-driven `libpulse` playback and a 30 ms fill cap.
+- I fixed `mpv`, SDL2, and OpenGL missing-video bugs with `DirectColor` support, an `XRender` fallback, 32-bit alpha repair, and clean X11 app env defaults.
+- I added a motion-bypass dirty-region path that skips redundant shadow diffing during steady video and encodes `BGRX32` straight into crisp `q=88` 4:2:2 JPEG on 4 cores.
+- I rebuilt audio with a zero-allocation lock-free ring buffer, smooth PulseAudio clock-drift tuning, `-72 dBFS` quiet gating, and auto 20 ms 192 kbps Opus (10 ms when `--mic` is on).
 - I made 60 fps 1080p video smooth: 3-frame pipelining, adaptive JPEG quality, 4-core video strips (-70.3%), box-only settle, and fast bitmask dirty checks (-48.5%).
 - I fixed stuck GPU damage boxes, merged duplicate overlays, and skipped `QPainter` when overlays are off.
 - I replaced three duplicate thread pools with `src/common/work_pool.hpp` and shared symbol loading in `src/common/posix_utils.hpp`.

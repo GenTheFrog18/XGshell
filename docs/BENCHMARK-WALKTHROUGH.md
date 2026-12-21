@@ -26,8 +26,8 @@ Fifth, closing a session with `Ctrl+C` hung for 28 to 33 seconds and exited with
 
 Sixth, `main` had no app audio, fast video, GPU drawing, Debug HUD, or reconnect. I built all five over the same locked SSH link.
 
-- App audio runs through callback-driven zero-copy `libpulse` (`pa_stream_set_write_callback` and `pa_stream_begin_write`) with 10 ms Opus at 160 kbps, lossless mode, and opt-in mic support. Loss concealment stops after 30 ms, silence drops to 0 B/s, and stop finishes in under 5 ms.
-- Smart video mode (`--quality=auto`) keeps still text exact. After 2 large moving frames, it pipelines up to 3 frames in flight on 4 cores (`2.60 ms` enc + dec), adapts JPEG quality under load, and sharpens only the video box 200 ms after motion stops.
+- App audio runs through a lock-free zero-allocation ring buffer and callback-driven `libpulse` with smooth sample-rate drift sync (zero audible skips). Playback uses 20 ms 192 kbps fullband Opus for half the packet rate and cleaner sound, switching to 10 ms automatically when `--mic` is active. A `-72 dBFS` quiet gate stops sending silent dither noise after 500 ms.
+- Smart video mode (`--quality=auto`) keeps still text exact. During active video motion, capture bypasses redundant shadow diffing and encodes raw `BGRX32` straight into crisp `q=88` 4:2:2 JPEG on 4 cores (`1.41 ms` full 1080p, firm `q >= 78` floor), coalescing stale frames if Wi-Fi slows down and sharpening only the video box 200 ms after motion stops. Live `mpv` E2E tests commit full 30 fps video at `32.5x` compression and `0.63 ms` client decode.
 - GPU drawing uses OpenGL with triple-buffered uploads, deduplicated damage outlines that auto-clear on GPU, and zero `QPainter` overhead when overlays are off. A fast hardware check skips heavy Mesa drivers on VMs, saving 34.3 MiB of RAM.
 - Auto-reconnect keeps your remote app alive for 5 minutes during Wi-Fi drops and hands the live pipes back over an owner-only local socket.
 

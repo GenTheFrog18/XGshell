@@ -6,8 +6,8 @@ Run any Linux desktop app from another PC over SSH like it sits on your own desk
 
 Normal `ssh -X` crawls on real internet. Remote desktop apps need open ports and extra logins. I built `goyshell` to send changed pixels and live sound over your normal SSH login.
 
-- Video plays smoothly at 60 fps without stalling or flashing the whole screen. Live 1080p video runs 3.36x faster on 4 cores, and video dirty-box checks run 48.5% faster.
-- App audio runs through a callback-driven async engine with 10 ms Opus, lossless mode, opt-in mic support, zero wind-tunnel noise, and zero helper leaks.
+- Video players (`mpv`, SDL2, OpenGL, and 32-bit transparent apps) render smoothly at 60 fps without stalling or flashing. Active video skips redundant pixel diffing and encodes straight from capture memory at crisp quality (`q=88`, 4:2:2 chroma) on 4 cores.
+- App audio runs through a lock-free zero-allocation ring buffer with smooth clock-drift sync, a `-72 dBFS` quiet gate, auto-switching 20 ms 192 kbps Opus (or 10 ms with `--mic`), lossless mode, and zero helper leaks.
 - Shutting down is instant. `Ctrl+C` dropped from 28.4 seconds to 64 ms (445x faster), and closing the last window takes 0.58 seconds.
 - Resize any window and the remote app adjusts smoothly. High-DPI text stays crisp, and zoom mode fits any screen.
 - Browser popups, extension boxes, menus, and hover tips open and click cleanly.
