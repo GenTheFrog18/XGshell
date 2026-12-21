@@ -6,12 +6,13 @@ Run any Linux desktop app from another PC over SSH like it sits on your own desk
 
 Normal `ssh -X` crawls on real internet. Remote desktop apps need open ports and extra logins. I built `goyshell` to send changed pixels and live sound over your normal SSH login.
 
-- Shutting down is now instant. `Ctrl+C` dropped from 28.4 seconds to 64 ms (445x faster), and closing the last window takes 0.58 seconds.
+- Video plays smoothly at 60 fps without stalling or flashing the whole screen. Live 1080p video runs 3.36x faster on 4 cores, and video dirty-box checks run 48.5% faster.
+- App audio runs through a callback-driven async engine with 10 ms Opus, lossless mode, opt-in mic support, zero wind-tunnel noise, and zero helper leaks.
+- Shutting down is instant. `Ctrl+C` dropped from 28.4 seconds to 64 ms (445x faster), and closing the last window takes 0.58 seconds.
 - Resize any window and the remote app adjusts smoothly. High-DPI text stays crisp, and zoom mode fits any screen.
 - Browser popups, extension boxes, menus, and hover tips open and click cleanly.
-- Only changed pixels travel over SSH. Still areas send zero bytes.
-- App audio runs through an async audio engine with 10 ms Opus, lossless mode, opt-in mic support, and zero helper leaks.
-- Color-coded terminal logs, clear error hints, calm tray menus, and a translucent live Debug HUD (`--hud` or `Ctrl+Alt+D`) make issues easy to spot.
+- Only changed pixels travel over SSH. Still areas send zero bytes, and `--damage-overlay` clears cleanly on both GPU and CPU.
+- Color-coded terminal logs, clear error hints, calm tray menus, and a zero-overhead corner Debug HUD (`--hud` or `Ctrl+Alt+D`) make issues easy to spot.
 - Native Wayland, GPU drawing, 4-core video mode, and 5-minute auto-reconnect keep working with older `main` builds.
 
 ```text
@@ -24,11 +25,11 @@ Your PC (xgshell)                      Remote PC (xgshell-server)
 
 ## Speed and safety
 
-I tested `main`, my prior `goyshell` commit (`02383cd`), and this build back to back on the same 4-core Linux PC.
+I tested `main`, my prior `goyshell` commit (`196e6aa`), and this build back to back on the same 4-core Linux PC.
 
 | Test | `main` | Latest `goyshell` | Gain |
 | --- | ---: | ---: | --- |
-| Local network (0 ms ping) | 137.1 ms | **2.09 ms** | **65.6x faster**, 85% less data |
+| Local network (0 ms) p50 / p99 | 137.1 / 186.8 ms | **2.11 / 3.82 ms** | **65x faster** (-26% p99 vs `196e6aa`) |
 | Home internet (20 ms ping) | 181.9 ms | **23.0 ms** | **7.9x faster**, 80% less data |
 | Mobile hotspot (400 ms ping) | 1,339.5 ms | **403.2 ms** | **3.3x faster**, 30% less data |
 | Lossy Wi-Fi (100 ms, 2% loss) | 484.5 ms | **137.0 ms** | **3.5x faster**, 61% less data |
@@ -36,10 +37,12 @@ I tested `main`, my prior `goyshell` commit (`02383cd`), and this build back to 
 | `Ctrl+C` stop (hung app) | 33.4 s (prior) | **1.27 s** | **26.3x faster**, clean exit |
 | App closes last window | 3.09 s (prior) | **0.58 s** | **5.3x faster** |
 | Browser full repaint (1080p, tiny icon) | 6,075 KiB | **1.7 KiB** | **99.97% less data** (2.7 ms) |
-| Live 1080p fast-motion video encode | Not built | **1.4 ms** | **98.4% less data** (95 KiB) |
-| Live stereo app audio (10 ms frame) | Not built | **0.07 ms** | **89.5% less data** (201 B) |
-| Memory use (1,500 updates) | 131.8 MiB | **0 KiB/update** | No leak (128.8 MiB peak) |
-| All 32 speed, crash, and safety tests | 17 / 24 | **32 / 32** | All pass |
+| 1080p video diff and box plan | 1.04 ms (`196e6aa`) | **0.54 ms** | **48.5% faster** (1.94x) |
+| Live 1080p region video (enc + dec) | 8.72 ms (`196e6aa`) | **2.60 ms** | **70.3% faster** (3.36x on 4 cores) |
+| 4K lossless compress p99 | 5.25 ms | **2.11 ms** | **2.5x faster** (-22.4% vs `196e6aa`) |
+| Live stereo app audio (10 ms frame) | Not built | **0.07 ms** | **89.5% less data** (201 B), zero noise |
+| Memory use (1,500 updates) | 131.8 MiB | **0 KiB/update** | No leak (128.9 MiB peak) |
+| All speed, crash, and safety gates | 17 / 24 | **All PASS** | Zero crashes, zero leaks |
 
 Read my [full speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) for all benchmarks. Read my [security audit](docs/security/SECURITY-REPORT.md) for all security fixes.
 
@@ -130,7 +133,7 @@ The codebase uses a flat domain layout with zero numbered folders (`include/xgsh
 
 | Folder | Role |
 | --- | --- |
-| `common/` | Process management (`pidfd`), host memory quotas, POSIX helpers, terminal colors |
+| `common/` | Process management (`pidfd`), shared `WorkPool`, memory quotas, POSIX helpers, terminal colors |
 | `protocol/` | Wire v1 parser, credit ledger, LZ4/Zstd block codecs, SIMD JPEG codec |
 | `transport/` | Hardened OpenSSH launcher and session state machine |
 | `audio/` | Async `libpulse` capture/playback and Opus/lossless codecs |

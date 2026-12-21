@@ -24,7 +24,7 @@ Third, I checked window, scroll, and cursor math. `main` used 32-bit math for sc
 
 Fourth, I tested helper startup, process reaping, and sudden exits. In `main`, closed terminal pipes could break a helper on start, and a closed pipe could kill the client before cleanup ran. I moved low helper pipes above slot 3 (`95511fd`) and ignored broken-pipe kills (`4407bd3`). In this overhaul, I also fixed three silent lifecycle flaws: replaced `std::fill` on resume secrets with `explicit_bzero` (CWE-14), removed `pactl` spawning completely (fixing a `WNOWAIT` zombie leak, CWE-404), fixed `EventFd::drain()` checking `errno` on valid reads, and adopted Linux `pidfd_open` to stop PID-reuse races during shutdown.
 
-Fifth, I unified duplicated POSIX security helpers (`open_private_runtime_dir`, `trusted_peer_uid`, `is_private_dir`, `adopt_above_stderr`) into one module (`src/common/posix_utils.hpp`) so future fixes apply everywhere at once.
+Fifth, I unified duplicated helpers so future fixes apply everywhere at once. POSIX security helpers and `resolve_symbol()` live in `src/common/posix_utils.hpp`, and one bounded `WorkPool` in `src/common/work_pool.hpp` serves LZ4, JPEG, and pixel diff. Callback-driven `libpulse` audio also enforces strict lock ordering (`pulse.lock()` before `pb_mutex`), clips region captures to window bounds, and caps loss concealment to 3 frames.
 
 Sixth, I hardened both binaries and fixed strict Qt6 builds. `xgshell-server` ships with zero Qt or OpenGL libraries, while both final apps keep PIE, full RELRO, stack protection, and `_FORTIFY_SOURCE=3` on across Qt 6.2+.
 
@@ -57,7 +57,7 @@ In `XGS-SEC-03` (5.3 Medium, CWE-190), sending `-2147483648` for a scroll step o
 
 In `XGS-SEC-02` (5.1 Medium, CWE-190), a hacked server could send `-2000000000` and `2000000000` for a window and popup. Subtracting them overflowed 32-bit math and stopped the client or hid the popup, with zero memory damage. I moved popup math to 64-bit numbers and clamped popups to screen bounds (`d579b71`).
 
-In `XGS-SEC-04` (5.1 Medium, CWE-400), closed window IDs stayed in memory forever so heavy popup use grew RAM over hours. I deleted closed window entries right away on both sides (`f451f61`). Growth over 1,500 updates is now 0.000 KiB per update at 128.8 MiB peak.
+In `XGS-SEC-04` (5.1 Medium, CWE-400), closed window IDs stayed in memory forever so heavy popup use grew RAM over hours. I deleted closed window entries right away on both sides (`f451f61`). Growth over 1,500 updates is now 0.000 KiB per update at 128.9 MiB peak.
 
 In `XGS-SEC-09` (5.1 Medium, CWE-670, CWE-754), my 2.1M fuzzer hit a 6-box layout where one merge pushed two crossing boxes past the loop counter. That sent overlapping boxes and dropped the session, with zero memory damage. I fixed the loop counter after each merge and saved that layout as a test (`9569ceb`).
 
@@ -105,7 +105,7 @@ I ran every security test on a 4-core Linux PC with live memory and math checker
 
 My attack suite (`xgshell-bench-security`) passed all 5 parts. I sent 50,000 broken messages across video, audio, and resume frames (49,576 blocked, 0 crashes). I sent 18 LZ4, Zstd, and JPEG memory bombs (0 leaked bytes). I also tested 6 credit tricks, 32 SSH and path tricks, and 4 symlink and quota tricks.
 
-I ran all 27 Debug tests and all 28 ASan+UBSan tests. A `cppcheck` scan across all source and header files showed zero errors. A 2.1M random fuzzer across input readers also found zero crashes, math errors, or leaks.
+I ran all 27 Debug tests and all 28 ASan+UBSan tests (including new spatial-grid and 4-strip region JPEG tests). Static analysis checks showed zero errors, and a 2.1M random fuzzer across input readers found zero crashes, math errors, or leaks.
 
 All 6 live crash tests pass too. I tested odd window sizes, 50 churning popups, stuck keys, one-way drops, and forced kills with zero leftover apps or files. Split Release checks proved zero Qt and zero OpenGL in `xgshell-server`, and confirmed PIE and full RELRO on both final binaries.
 

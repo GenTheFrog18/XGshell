@@ -4,8 +4,9 @@
 
 You can inspect a live session in two zero-overhead ways:
 
-1. Press `Ctrl+Alt+D` (or pass `--hud`, or toggle **Show debug HUD** in the tray) for a small frosted pill in the top-right corner of the remote window. A green, amber, or red dot shows link health next to `GPU/CPU | ping ms | upd/s | draw ms | KiB/s`.
-2. Run `xgshell stats` in another terminal for full per-second numbers with color-coded health highlights on TTYs (honoring `NO_COLOR` and `--no-color`).
+1. Press `Ctrl+Alt+D` (or pass `--hud`, or toggle **Show debug HUD** in the tray) for a small frosted pill in the top-right corner of the remote window. A green, amber, or red dot shows link health next to `GPU/CPU | ping ms | upd/s | draw ms | KiB/s`. When both the HUD and `--damage-overlay` are off, the client skips stats polling and skips creating a `QPainter` on GPU frames.
+2. Pass `--damage-overlay` to see crisp green boxes around changed screen regions. Boxes merge parallel video strips into one clean outline, deduplicate in place during 60 fps video, and clear automatically after 200 ms on both GPU and CPU.
+3. Run `xgshell stats` in another terminal for full per-second numbers with color-coded health highlights on TTYs (honoring `NO_COLOR` and `--no-color`).
 
 ```sh
 xgshell stats SESSION_ID [--jsonl] [--once] [--no-color]

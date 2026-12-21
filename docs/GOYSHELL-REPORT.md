@@ -2,7 +2,25 @@
 
 > Quick briefing from `constantines` for `GenTheFrog`.
 
-I cut `Ctrl+C` shutdown from 28.4 seconds to 64 ms (445x faster). Local screen lag also dropped from 137.1 ms to 2.09 ms (65.6x faster). I moved the code into a clean Pitchfork layout and built an async `libpulse` audio engine. I also added `pidfd_open` process reaping, color terminal logs, and an optional Debug HUD. Everything still works with `main`.
+I fixed three major bugs on `goyshell`: wind-tunnel audio, stuck green GPU boxes, and 60 fps video freezes. Live 1080p video now runs 3.36x faster (-70.3%). Video box checks run 48.5% faster. Local tail lag fell 26.0% (`5.16 ms` to `3.82 ms`). Everything still works with `main`.
+
+## Why audio, damage boxes, and 60 fps video broke (root cause review)
+
+Real use after commit `196e6aa` hit three bugs. Audio sounded like a wind tunnel. Green boxes stuck on screen. 60 fps 1080p video froze and flashed the whole screen.
+
+Each bug came from a clear cause:
+
+1. Audio playback wrote to PulseAudio inside a tight loop with no wait. When the buffer ran dry, it poured thousands of fake sound frames per second. That made loud wind noise.
+2. The green `--damage-overlay` timer only called `widget.update(dirty)`. On GPU mode, the OpenGL canvas never redrew. Cleared boxes stayed stuck on screen. Resize zoom on GPU had the same bug.
+3. 1080p video hit four stalls in a row. Large frames locked the link to one frame per ping. Pausing video flashed a full-screen redraw. Region JPEG ran on one core (`8.72 ms`) instead of four (`2.60 ms`). Big box bursts collapsed into the whole screen, and the overlay stacked 512 copies of the same box.
+
+I fixed every root cause cleanly:
+
+- Audio now waits for PulseAudio callbacks and writes straight into shared buffers. Fake fill stops after 30 ms, so silence stays quiet.
+- Green boxes now trigger GPU redraws when they clear. Matching boxes update in place, video strips merge into one box, and GPU mode skips `QPainter` when overlays are off.
+- Video now keeps up to 3 frames moving at once and lowers JPEG quality slightly under load. Large video boxes split into 4 strips for 4 cores. Pausing video sharpens only that box.
+- Pixel scan now uses fast bitmasks and skips already-dirty tiles. The box planner uses a fast grid instead of merging big bursts into the whole screen.
+- I replaced three copy-pasted thread pools with one shared `src/common/work_pool.hpp` (~280 lines cut).
 
 ## Why shutdown took 28 seconds (root cause review)
 
@@ -23,13 +41,14 @@ I fixed all four causes directly. The worker now closes widgets first and calls 
 | Stubborn app `Ctrl+C` (ignores SIGTERM) | 33,410 ms (exit 1 error) | **1,269 ms** (exit 0) | **26.3x faster** |
 | App closes last window | 3,094 ms | **580 ms** | **5.3x faster** |
 
-## What I changed in this overhaul
+## What I changed across both overhauls
 
-- I replaced the numbered `s01` to `s04` folders with six domain folders (`common`, `protocol`, `transport`, `audio`, `server`, `client`). I also added `CMakePresets.json` (`release`, `client`, `server`, `debug`, `asan`, `bench`). Old CMake and CLI flags still work as aliases.
-- I cut `Ctrl+C` shutdown from 28.4 seconds to 64 ms. I fixed the Qt `closeEvent` veto, added Linux `pidfd_open`, trimmed stop timers, and sent `Exit` right away.
-- I moved audio to async `libpulse` (`pa_threaded_mainloop` and `pa_stream`). It works on PipeWire-Pulse and PulseAudio, stops in under 5 ms, and removes every `pactl` spawn.
-- I fixed three silent safety bugs. Resume secrets now clear with `explicit_bzero` (CWE-14), `EventFd::drain()` checks `n < 0`, and shared POSIX helpers live in `src/common/posix_utils.hpp`.
-- I polished the CLI, terminal, and desktop UX. New touches include grouped `--help`, `-V`, `NO_COLOR` colors, error hints, sentence-case tray labels, and a corner Debug HUD (`--hud` or `Ctrl+Alt+D`).
+- I fixed wind-tunnel audio with callback-driven `libpulse` playback and a 30 ms fill cap.
+- I made 60 fps 1080p video smooth: 3-frame pipelining, adaptive JPEG quality, 4-core video strips (-70.3%), box-only settle, and fast bitmask dirty checks (-48.5%).
+- I fixed stuck GPU damage boxes, merged duplicate overlays, and skipped `QPainter` when overlays are off.
+- I replaced three duplicate thread pools with `src/common/work_pool.hpp` and shared symbol loading in `src/common/posix_utils.hpp`.
+- I replaced the `s01` to `s04` folders with six domain folders (`common`, `protocol`, `transport`, `audio`, `server`, `client`) and added `CMakePresets.json`. Old flags still work.
+- I cut `Ctrl+C` stop from 28.4 seconds to 64 ms, fixed three safety bugs (`explicit_bzero`, zombie `pactl`, `EventFd::drain`), and added Linux `pidfd_open`.
 - I kept Qt 6.2+ support on Ubuntu 22.04+, Debian 12+, Arch, and Fedora. `xgshell-server` still builds with zero Qt or OpenGL.
 
 ## Spec check
@@ -47,22 +66,23 @@ Before I merge into `main`, I need two quick calls from you. First, are you good
 
 ## Speed results
 
-I ran `main`, prior `goyshell` (`02383cd`), and latest `goyshell` back to back on the same 4-core Linux PC.
+I ran `main`, prior `goyshell` (`196e6aa`), and latest `goyshell` back to back on the same 4-core Linux PC.
 
-| Test | `main` | Latest `goyshell` | Gain |
+| Test | `main` or `196e6aa` | Latest `goyshell` | Gain |
 | --- | ---: | ---: | --- |
-| Local (0 ms ping) | 137.1 ms | **2.09 ms** | **65.6x faster**, 85% less data |
-| Broadband (20 ms ping) | 181.9 ms | **23.0 ms** | **7.9x faster**, 80% less data |
-| Cross-country (100 ms ping) | 439.5 ms | **103.1 ms** | **4.3x faster**, 58% less data |
-| Mobile (400 ms ping) | 1,339.5 ms | **403.2 ms** | **3.3x faster**, 30% less data |
-| Lossy Wi-Fi (100 ms, 2% loss) | 484.5 ms | **137.0 ms** | **3.5x faster**, 61% less data |
-| Pure 1080p full-screen pixel scan | Not checked | **0.81 ms** (0.90 ms p99) | **-29% tail** vs prior `goyshell` |
-| Smooth 1080p ZstdDelta decode | 3.85 ms | **1.07 ms** | **3.6x faster** than `main` (-19% vs prior) |
-| Browser full repaint (1080p, 24x24 icon) | 6,075 KiB | **1.7 KiB** | **99.97% less data** (2.72 ms) |
-| 1080p fast-motion video (4-core JPEG) | Not built | **1.43 ms enc / 1.14 ms dec** | **98.4% less data** (95 KiB) |
-| Stereo 10 ms Opus audio round-trip | Not built | **0.072 ms** | **89.5% less data** (201 B) |
-| 1,500-update memory growth | 131.8 MiB | **0.000 KiB/update** | No leak (128.8 MiB peak) |
-| All 32 speed, stress, and security tests | 17 / 24 | **32 / 32 PASS** | All pass |
+| Local (0 ms) p50 / p99 | 137.1 / 186.8 ms (`main`) | **2.11 / 3.82 ms** | **65x p50** (-26.0% p99 vs `196e6aa`) |
+| Broadband (20 ms ping) | 181.9 ms (`main`) | **23.0 ms** | **7.9x faster**, 80% less data |
+| Cross-country (100 ms ping) | 439.5 ms (`main`) | **103.1 ms** | **4.3x faster**, 58% less data |
+| Mobile (400 ms ping) | 1,339.5 ms (`main`) | **403.2 ms** | **3.3x faster**, 30% less data |
+| Lossy Wi-Fi (100 ms, 2% loss) | 484.5 ms (`main`) | **137.0 ms** | **3.5x faster**, 61% less data |
+| 1080p video diff + box plan | 1.04 ms (`196e6aa`) | **0.54 ms** (0.63 ms p95) | **48.5% faster** (1.94x) |
+| Live 1080p region video (enc + dec) | 8.72 ms (`196e6aa`) | **2.60 ms** | **70.3% faster** (3.36x on 4 cores) |
+| 4K lossless compress p99 | 2.71 ms (`196e6aa`) | **2.11 ms** | **22.4% faster** than `196e6aa` |
+| Terminal 12 px-gap precision p99 | 120.6 us (`196e6aa`) | **98.6 us** | **18.2% faster**, 30/30 exact |
+| Browser full repaint (1080p, 24x24 icon) | 6,075 KiB (`main`) | **1.7 KiB** | **99.97% less data** (2.7 ms) |
+| Stereo 10 ms Opus audio round-trip | Not built | **0.072 ms** | **89.5% less data** (201 B), zero hiss |
+| 1,500-update memory growth | 131.8 MiB (`main`) | **0.000 KiB/update** | No leak (128.9 MiB peak) |
+| All speed, stress, and security gates | 17 / 24 (`main`) | **All PASS** | 27 Debug, 28 ASan, 5 Sec, 6 Chaos |
 
 ## What I want to build next
 

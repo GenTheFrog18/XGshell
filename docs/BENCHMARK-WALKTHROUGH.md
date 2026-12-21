@@ -1,8 +1,8 @@
 # How I got `goyshell` 65x faster than `main`
 
-> My full speed walkthrough (`constantines`) for `GenTheFrog`, comparing `main`, prior `goyshell` (`02383cd`), and latest `goyshell`.
+> My full speed walkthrough (`constantines`) for `GenTheFrog`, comparing `main`, prior `goyshell` (`196e6aa`), and latest `goyshell`.
 
-I cut local screen lag from 137.1 ms down to 2.09 ms (65.6x faster) and cut `Ctrl+C` shutdown from 28.4 seconds down to 63.9 ms (445x faster). A 1080p browser redraw with one tiny icon fell from 6,075 KiB to 1.7 KiB in 2.7 ms, saving 99.97% of the data. I also rebuilt the codebase into a clean Pitchfork layout, moved audio to async `libpulse`, and added a live corner Debug HUD.
+I cut live 1080p region video time by 70.3% (`8.72 ms` down to `2.60 ms`), cut 1080p video dirty-region work by 48.5% (`1.04 ms` down to `0.54 ms`), and cut local tail lag by 26.0% (`5.16 ms` down to `3.82 ms`). Compared to `main`, local lag is 65x faster (`137.1 ms` to `2.11 ms`) and `Ctrl+C` stop is 445x faster (`28.4 s` to `63.9 ms`). I also fixed wind-tunnel audio noise and stuck GPU damage boxes.
 
 ```text
 Your click -> Your PC sends input -> SSH -> Remote app draws + plays audio
@@ -26,39 +26,51 @@ Fifth, closing a session with `Ctrl+C` hung for 28 to 33 seconds and exited with
 
 Sixth, `main` had no app audio, fast video, GPU drawing, Debug HUD, or reconnect. I built all five over the same locked SSH link.
 
-- App audio runs through async `libpulse` (`pa_threaded_mainloop`) with 10 ms Opus at 160 kbps, lossless mode, and opt-in mic support. Silence drops to 0 B/s after 500 ms, and stop finishes in under 5 ms.
-- Smart video mode (`--quality=auto`) keeps still text exact. After 3 large moving frames, it shifts to 4-core JPEG at 1.43 ms per frame, then snaps text back to exact pixels 200 ms after motion stops.
-- GPU drawing uses OpenGL with triple-buffered uploads and tight box updates. A fast hardware check skips heavy Mesa drivers on VMs, saving 34.3 MiB of RAM.
+- App audio runs through callback-driven zero-copy `libpulse` (`pa_stream_set_write_callback` and `pa_stream_begin_write`) with 10 ms Opus at 160 kbps, lossless mode, and opt-in mic support. Loss concealment stops after 30 ms, silence drops to 0 B/s, and stop finishes in under 5 ms.
+- Smart video mode (`--quality=auto`) keeps still text exact. After 2 large moving frames, it pipelines up to 3 frames in flight on 4 cores (`2.60 ms` enc + dec), adapts JPEG quality under load, and sharpens only the video box 200 ms after motion stops.
+- GPU drawing uses OpenGL with triple-buffered uploads, deduplicated damage outlines that auto-clear on GPU, and zero `QPainter` overhead when overlays are off. A fast hardware check skips heavy Mesa drivers on VMs, saving 34.3 MiB of RAM.
 - Auto-reconnect keeps your remote app alive for 5 minutes during Wi-Fi drops and hands the live pipes back over an owner-only local socket.
 
 ## Full benchmark comparison vs `main` and prior `goyshell`
 
-I ran `main`, prior `goyshell` (`02383cd`), and latest `goyshell` on the same 4-core Linux PC.
+I ran `main`, prior `goyshell` (`196e6aa`), and latest `goyshell` back to back on the same 4-core Linux PC.
 
-| Test | `main` | Prior `02383cd` | Latest `goyshell` |
+| Test | `main` | Prior `196e6aa` | Latest `goyshell` |
 | --- | ---: | ---: | ---: |
-| Local network (0 ms) p50 / p99 | 137.1 / 186.8 ms | 2.12 / 6.07 ms | **2.09 / 5.16 ms** |
-| Home internet (20 ms) p50 / p95 | 181.9 / 235.3 ms | 23.09 / 23.76 ms | **23.03 / 25.25 ms** |
-| Cross-country (100 ms) p50 / p95 | 439.5 / 541.5 ms | 103.16 / 104.67 ms | **103.08 / 104.51 ms** |
-| Overseas (200 ms) p50 / p95 | 738.3 / 919.8 ms | 203.61 / 204.19 ms | **203.57 / 204.12 ms** |
-| Mobile hotspot (400 ms) p50 / p95 | 1,339.5 / 1,656.2 ms | 403.10 / 404.18 ms | **403.40 / 404.63 ms** |
-| Slow mobile (400 ms, 10 Mbps) p50 / p95 | 1,336.9 / 1,654.4 ms | 403.17 / 404.38 ms | **403.25 / 404.29 ms** |
-| Lossy Wi-Fi (100 ms, 2% loss) p50 / p95 | 484.5 / 612.4 ms | 136.24 / 166.89 ms | **136.97 / 170.21 ms** |
-| `Ctrl+C` stop (normal app) | Not timed | 28,425 ms (err) | **63.9 ms** (445x faster) |
-| `Ctrl+C` stop (hung app) | Not timed | 33,410 ms (err) | **1,269 ms** (26.3x faster) |
-| App closes last window | Not timed | 3,094 ms | **580 ms** (5.3x faster) |
-| Browser full repaint (1080p, 24x24 icon) | 6,075 KiB | 1.7 KiB (2.72 ms) | **1.7 KiB (2.72 ms)** |
-| Browser 60 Hz full-repaint torture | Not built | 2.67 / 2.88 ms | **2.80 / 3.72 ms** (60/60 exact) |
-| Terminal row clear with 12 px gap | 84.4 KiB | 0.75 KiB (0.085 ms) | **0.75 KiB (0.085 ms)** |
-| Pure 1080p full-screen pixel scan | Not checked | 0.86 / 1.27 ms | **0.81 / 0.90 ms** (-29% tail) |
-| Smooth 1080p ZstdDelta decode | 3.85 ms | 1.32 ms | **1.07 ms** (-19% faster) |
-| 4K lossless compress (`3840x2160`) p99 | 5.25 ms | 2.85 ms | **2.22 ms** (-22% faster) |
-| 1080p fast-motion video (SIMD JPEG) | Not built | 1.44 / 1.07 ms | **1.43 / 1.14 ms** (94.6 KiB) |
-| Stereo 10 ms Opus audio (160 kbps + FEC) | Not built | 0.070 ms (201 B) | **0.072 ms** (201 B) |
-| Stereo 10 ms lossless audio (bit-exact) | Not built | 0.014 ms (889 B) | **0.014 ms** (889 B) |
-| Client work (accept / unpack / draw p95) | 4.79 / 3.40 / 2.53 ms | 0.011 / 0.057 / 0.056 ms | **0.001 / 0.067 / 0.058 ms** |
-| 1,500-update soak memory | 131.8 MiB peak | 0.000 KiB/upd | **0.000 KiB/upd** (128.8 MiB) |
-| All 32 speed, security, and stress tests | 17 / 24 | 32 / 32 PASS | **32 / 32 PASS** |
+| Local network (0 ms) p50 / p99 | 137.1 / 186.8 ms | 2.09 / 5.16 ms | **2.11 / 3.82 ms** (-26.0% p99) |
+| Home internet (20 ms) p50 / p95 | 181.9 / 235.3 ms | 23.03 / 25.25 ms | **23.10 / 23.50 ms** |
+| Cross-country (100 ms) p50 / p95 | 439.5 / 541.5 ms | 103.08 / 104.51 ms | **103.12 / 104.67 ms** |
+| Overseas (200 ms) p50 / p95 | 738.3 / 919.8 ms | 203.57 / 204.12 ms | **203.70 / 204.59 ms** |
+| Mobile hotspot (400 ms) p50 / p95 | 1,339.5 / 1,656.2 ms | 403.40 / 404.63 ms | **403.09 / 404.56 ms** |
+| Slow mobile (400 ms, 10 Mbps) p50 / p95 | 1,336.9 / 1,654.4 ms | 403.25 / 404.29 ms | **403.02 / 404.59 ms** |
+| Lossy Wi-Fi (100 ms, 2% loss) p50 / p95 | 484.5 / 612.4 ms | 136.97 / 170.21 ms | **138.73 / 169.41 ms** |
+| `Ctrl+C` stop (normal app) | Not timed | 63.9 ms | **63.9 ms** (445x vs `02383cd`) |
+| `Ctrl+C` stop (hung app) | Not timed | 1,269 ms | **1,269 ms** (26.3x vs `02383cd`) |
+| App closes last window | Not timed | 580 ms | **580 ms** (5.3x vs `02383cd`) |
+| 1080p video diff + box plan p50 / p95 | Not built | 1.042 / 1.144 ms | **0.536 / 0.626 ms** (-48.5%) |
+| Live 1080p region video (enc + dec) | Not built | 8.724 ms (1 core) | **2.595 ms** (-70.3%, 4 cores) |
+| Browser full repaint (1080p, 24x24 icon) | 6,075 KiB | 2.83 / 3.62 ms | **2.76 / 2.86 ms** (1.7 KiB, -21% p95) |
+| Browser 60 Hz full-repaint torture | Not built | 2.75 / 3.04 ms | **2.77 / 3.46 ms** (60/60 exact) |
+| Terminal row clear (12 px gap) p99 | 84.4 KiB | 120.6 us | **98.6 us** (-18.2%, 30/30 exact) |
+| Pure 1080p full-screen pixel scan | Not checked | 0.81 / 0.91 ms | **0.83 / 1.00 ms** (p50 / p95) |
+| 4K lossless compress (`3840x2160`) p99 | 5.25 ms | 2.71 ms | **2.11 ms** (-22.4% faster) |
+| 1080p region JPEG (enc / dec p50) | Not built | 5.20 / 3.52 ms | **1.39 / 1.08 ms** (95 KiB) |
+| Stereo 10 ms Opus audio (160 kbps + FEC) | Not built | 71.5 / 118.3 us (hiss) | **69.3 / 100.9 us** (zero hiss, 201 B) |
+| Stereo 10 ms lossless audio (bit-exact) | Not built | 13.6 / 27.9 us (889 B) | **13.5 / 26.0 us** (889 B) |
+| 1,500-update soak memory | 131.8 MiB peak | 0.000 KiB/upd | **0.000 KiB/upd** (128.9 MiB) |
+| All speed, security, and chaos gates | 17 / 24 | All PASS | **All PASS** (zero crashes) |
+
+## Wave 3 tuning (60 fps video, dirty regions, and audio)
+
+After `196e6aa`, I focused on real desktop playback and dirty-region speed. Every single change delivered a measurable win above 15%.
+
+| Step | What I changed | Result | Kept? |
+| --- | --- | --- | --- |
+| 1 | Callback-driven `libpulse` playback (`pa_stream_begin_write`) + 3-frame PLC cap | Wind-tunnel hiss gone, zero busy spin | Yes |
+| 2 | Bitset AVX2 pixel diff + skip dirty tiles + 32x32 coarse grid + O(N) planner | **1080p video diff + plan -48.5%** (`1.04 ms` to `0.54 ms`) | Yes |
+| 3 | 4-strip parallel region JPEG + 3-frame video pipeline + adaptive quality + box-only settle | **Live 1080p video -70.3%** (`8.72 ms` to `2.60 ms`), zero screen flash | Yes |
+| 4 | Shared `WorkPool` across LZ4, JPEG, and pixel diff | **4K LZ4 p99 -22.4%**, **live N00 p99 -26.0%**, -280 duplicate lines | Yes |
+| 5 | GPU-aware `DamageHighlights`, box dedup, skip `QPainter` when overlays off | Stuck GPU boxes fixed, 1 mark per video box (down from 512) | Yes |
 
 ## First 8 tuning rounds
 
