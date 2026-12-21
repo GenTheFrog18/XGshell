@@ -1,17 +1,18 @@
 # XGshell
 
-> I maintain `goyshell` (`constantines`) as my experimental branch with `GenTheFrog`. Everything here still works with `main`.
+> I maintain `goyshell` (`constantines`) as my experimental branch with `GenTheFrog`. Everything here stays 100% compatible with `main`.
 
 Run any Linux desktop app from another PC over SSH like it sits on your own desk.
 
 Normal `ssh -X` crawls on real internet. Remote desktop apps need open ports and extra logins. I built `goyshell` to send changed pixels and live sound over your normal SSH login.
 
+- Shutting down is now instant. `Ctrl+C` dropped from 28.4 seconds to 64 ms (445x faster), and closing the last window takes 0.58 seconds.
 - Resize any window and the remote app adjusts smoothly. High-DPI text stays crisp, and zoom mode fits any screen.
 - Browser popups, extension boxes, menus, and hover tips open and click cleanly.
 - Only changed pixels travel over SSH. Still areas send zero bytes.
-- App audio works out of the box with Opus sound, lossless mode, and opt-in mic support.
-- Fast video mode and GPU drawing speed up motion. VMs fall back to fast CPU drawing.
-- Native Wayland, a tray icon, and auto-reconnect keep working with older `main` builds.
+- App audio runs through an async audio engine with 10 ms Opus, lossless mode, opt-in mic support, and zero helper leaks.
+- Color-coded terminal logs, clear error hints, calm tray menus, and a translucent live Debug HUD (`--hud` or `Ctrl+Alt+D`) make issues easy to spot.
+- Native Wayland, GPU drawing, 4-core video mode, and 5-minute auto-reconnect keep working with older `main` builds.
 
 ```text
 Your PC (xgshell)                      Remote PC (xgshell-server)
@@ -23,25 +24,28 @@ Your PC (xgshell)                      Remote PC (xgshell-server)
 
 ## Speed and safety
 
-I ran `main` and `goyshell` back to back on the same 4-core Linux PC.
+I tested `main`, my prior `goyshell` commit (`02383cd`), and this build back to back on the same 4-core Linux PC.
 
-| Test | `main` | `goyshell` | Gain |
+| Test | `main` | Latest `goyshell` | Gain |
 | --- | ---: | ---: | --- |
-| Local network (0 ms ping) | 137.1 ms | **2.1 ms** | **65x faster**, 85% less data |
-| Home internet (20 ms ping) | 181.9 ms | **23.1 ms** | **7.9x faster**, 80% less data |
-| Mobile hotspot (400 ms ping) | 1,339.5 ms | **403.1 ms** | **3.3x faster**, 30% less data |
-| Lossy Wi-Fi (100 ms, 2% loss) | 484.5 ms | **136.2 ms** | **3.6x faster**, 61% less data |
+| Local network (0 ms ping) | 137.1 ms | **2.09 ms** | **65.6x faster**, 85% less data |
+| Home internet (20 ms ping) | 181.9 ms | **23.0 ms** | **7.9x faster**, 80% less data |
+| Mobile hotspot (400 ms ping) | 1,339.5 ms | **403.2 ms** | **3.3x faster**, 30% less data |
+| Lossy Wi-Fi (100 ms, 2% loss) | 484.5 ms | **137.0 ms** | **3.5x faster**, 61% less data |
+| `Ctrl+C` stop (normal app) | 28.4 s (prior) | **63.9 ms** | **445x faster**, clean exit |
+| `Ctrl+C` stop (hung app) | 33.4 s (prior) | **1.27 s** | **26.3x faster**, clean exit |
+| App closes last window | 3.09 s (prior) | **0.58 s** | **5.3x faster** |
 | Browser full repaint (1080p, tiny icon) | 6,075 KiB | **1.7 KiB** | **99.97% less data** (2.7 ms) |
 | Live 1080p fast-motion video encode | Not built | **1.4 ms** | **98.4% less data** (95 KiB) |
 | Live stereo app audio (10 ms frame) | Not built | **0.07 ms** | **89.5% less data** (201 B) |
-| Memory use (1,500 updates) | 131.8 MiB | **0 KiB/update** | No leak (126.4 MiB peak) |
+| Memory use (1,500 updates) | 131.8 MiB | **0 KiB/update** | No leak (128.8 MiB peak) |
 | All 32 speed, crash, and safety tests | 17 / 24 | **32 / 32** | All pass |
 
-Read my [full speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) for all benchmarks. Read my [security audit](docs/security/SECURITY-REPORT.md) for all 9 fixes.
+Read my [full speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) for all benchmarks. Read my [security audit](docs/security/SECURITY-REPORT.md) for all security fixes.
 
 ## Install
 
-You need Linux on both PCs and key-based SSH login. The client builds cleanly on strict Qt6 distros. The server needs zero Qt or OpenGL packages.
+You need Linux on both PCs and key-based SSH login. The client builds cleanly on Qt 6.2 and newer (Ubuntu 22.04+, Debian 12+, Arch, Fedora). The server needs zero Qt or OpenGL packages.
 
 Install packages on your desktop PC (Debian or Ubuntu). Add `qt6-wayland` for Wayland and `libopus0` plus `libpulse0` for sound.
 
@@ -49,36 +53,38 @@ Install packages on your desktop PC (Debian or Ubuntu). Add `qt6-wayland` for Wa
 sudo apt install build-essential cmake qt6-base-dev qt6-qpa-plugins qt6-wayland liblz4-dev libzstd-dev libjpeg62-turbo-dev libopus0 libpulse0 openssh-client
 ```
 
-Install packages on the remote server (Debian or Ubuntu). Add `libopus0`, `libpulse0`, and `pulseaudio-utils` for app sound.
+Install packages on the remote server (Debian or Ubuntu). Add `libopus0` and `libpulse0` for app sound (no `pactl` helper needed).
 
 ```sh
-sudo apt install build-essential cmake libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev libxext-dev libxtst-dev liblz4-dev libzstd-dev libjpeg62-turbo-dev libopus0 libpulse0 pulseaudio-utils openssh-server xvfb openbox xauth
+sudo apt install build-essential cmake libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev libxext-dev libxtst-dev liblz4-dev libzstd-dev libjpeg62-turbo-dev libopus0 libpulse0 openssh-server xvfb openbox xauth
 ```
 
-Build outside this folder so git stays clean.
+Build outside this folder using the built-in `CMakePresets.json` presets so git stays clean.
 
 Build and install the server on the remote PC. This puts `xgshell-server` at `/usr/libexec/xgshell-server`.
 
 ```sh
-cmake -S . -B ../build-server -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DXGSHELL_BUILD_CLIENT=OFF -DXGSHELL_BUILD_SERVER=ON
-cmake --build ../build-server -j
+cmake --preset server
+cmake --build --preset server
 sudo cmake --install ../build-server --prefix /usr
 ```
 
 Build and install the client on your desktop PC.
 
 ```sh
-cmake -S . -B ../build-client -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DXGSHELL_BUILD_CLIENT=ON -DXGSHELL_BUILD_SERVER=OFF
-cmake --build ../build-client -j
+cmake --preset client
+cmake --build --preset client
 sudo cmake --install ../build-client --prefix /usr
 ```
 
 Or build both on one PC to test locally.
 
 ```sh
-cmake -S . -B ../build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-cmake --build ../build -j
+cmake --preset release
+cmake --build --preset release
 ```
+
+Old CMake flags like `-DXGSHELL_BUILD_SERVER=ON` and `-DXGSHELL_BUILD_CLIENT=OFF` still work as aliases.
 
 ## Use
 
@@ -94,25 +100,42 @@ Run your first remote app from your desktop terminal.
 xgshell user@host -- xterm
 ```
 
-Close the window to quit the app. Press `Ctrl+C` in the terminal to stop and clean up. Add `--debug` if startup fails and you need SSH logs.
+Close the window to quit the app. Press `Ctrl+C` in the terminal to stop cleanly in under 100 ms. Add `-v` if startup fails and you need SSH logs.
 
 | What you want | Command or option |
 | --- | --- |
 | Run an app | `xgshell DEST -- PROGRAM [ARG ...]` |
 | Run an exact path | `xgshell --exec-path /usr/bin/xterm DEST -- [ARG ...]` |
-| Pick resize mode | `--scale=auto` (default, resizes app) or `--scale=stretch` |
-| Pick audio mode | `--audio=opus` (default), `--audio=lossless`, `--audio=off` |
+| Pick resize mode | `--resize=auto` (default, resizes app) or `--resize=stretch` (alias `--scale`) |
+| Pick audio mode | `--sound=opus` (default), `--sound=lossless`, `--sound=off` (alias `--audio`) |
 | Turn on microphone | `--mic` (off by default for privacy) |
-| Pick image mode | `--quality=auto` (default), `--quality=lossless`, `--video` |
+| Pick image mode | `--quality=auto` (default), `--quality=lossless`, `--quality=video` (alias `--video`) |
 | Pick screen drawing | `--renderer=auto` (default), `--renderer=gpu`, `--renderer=cpu` |
-| Change reconnect wait | `--reconnect-timeout 300` (default) or `--no-reconnect` |
+| Change reconnect wait | `--reconnect=300` (default) or `--reconnect=off` (aliases `--reconnect-timeout`, `--no-reconnect`) |
+| Show live corner HUD | `--hud` or press `Ctrl+Alt+D` anytime |
+| Show green update boxes | `--damage-overlay` (alias `--show-damage`) |
+| Show SSH debug logs | `-v` or `--verbose` (alias `--debug`) |
+| Turn off terminal colors | `--no-color` (also honors `NO_COLOR`) |
 | Hide system tray icon | `--no-tray` |
 | Run in background | `xgshell --detach DEST -- PROGRAM [ARG ...]` |
 | Check status or live stats | `xgshell status SESSION_ID` or `xgshell stats SESSION_ID` |
 | Re-open a session | `xgshell attach SESSION_ID` |
 | Window menu or full redraw | `Ctrl+Alt+M` or `Ctrl+Shift+F5` |
 
-If no window opens, run `xgshell` in your desktop terminal. If SSH fails, run `ssh -G DEST` and turn off forwarding or proxies. If a window freezes, press `Ctrl+Shift+F5` or click Refresh in the tray.
+If no window opens, run `xgshell` in your desktop terminal. If SSH fails, check the hint printed under the error, or run `ssh -G DEST` and turn off forwarding or proxies. If a window freezes, press `Ctrl+Shift+F5` or click Refresh screen in the tray.
+
+## Code layout
+
+The codebase uses a flat domain layout with zero numbered folders (`include/xgshell/` and `src/`).
+
+| Folder | Role |
+| --- | --- |
+| `common/` | Process management (`pidfd`), host memory quotas, POSIX helpers, terminal colors |
+| `protocol/` | Wire v1 parser, credit ledger, LZ4/Zstd block codecs, SIMD JPEG codec |
+| `transport/` | Hardened OpenSSH launcher and session state machine |
+| `audio/` | Async `libpulse` capture/playback and Opus/lossless codecs |
+| `server/` | Private Xvfb/Openbox supervisor, damage planner, SIMD pixel diff, capture |
+| `client/` | Qt6 windows, OpenGL PBO canvas, tray menu, live Debug HUD, local IPC |
 
 <details>
 <summary>Run tests and benchmarks</summary>
@@ -120,17 +143,17 @@ If no window opens, run `xgshell` in your desktop terminal. If SSH fails, run `s
 Run memory-checked tests and security attacks.
 
 ```sh
-cmake -S . -B ../build-asan -DCMAKE_BUILD_TYPE=Debug -DXGSHELL_TEST_PRIVATE_DISPLAY=ON -DXGSHELL_SANITIZERS=ON -DXGSHELL_BUILD_BENCHMARKS=ON
-cmake --build ../build-asan -j
-ctest --test-dir ../build-asan --output-on-failure
+cmake --preset asan
+cmake --build --preset asan
+ctest --preset asan
 ../build-asan/xgshell-bench-security
 ```
 
 Run the micro and end-to-end speed suite.
 
 ```sh
-cmake -S . -B ../build-bench -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DXGSHELL_BUILD_BENCHMARKS=ON
-cmake --build ../build-bench -j
+cmake --preset bench
+cmake --build --preset bench
 ../build-bench/xgshell-bench-micro
 ../build-bench/xgshell-bench-e2e --client-bin ../build-bench/xgshell --server-bin ../build-bench/xgshell-server
 ```
@@ -141,17 +164,18 @@ cmake --build ../build-bench -j
 
 | Guide | What is inside |
 | --- | --- |
-| [Branch report](docs/GOYSHELL-REPORT.md) | What I built on `goyshell`, spec checks, and next steps |
-| [Speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) | How I got 65x speed, tuning rounds, and all 32 gates |
-| [Security audit](docs/security/SECURITY-REPORT.md) | Threat map, 9 bugs I fixed, and attack test results |
-| [Live stats](docs/performance.md) | How I read `xgshell stats` to spot lag or packet loss |
+| [Branch report](docs/GOYSHELL-REPORT.md) | What I built on `goyshell`, shutdown postmortem, and next steps |
+| [Speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) | How I got 65x speed, 445x faster shutdown, and all 32 gates |
+| [Security audit](docs/security/SECURITY-REPORT.md) | Threat map, 12 bugs and gaps I fixed, and attack test results |
+| [Live stats](docs/performance.md) | How I use color-coded `xgshell stats` and the live corner HUD |
 | [Security policy](SECURITY.md) | How to report a security bug to `GenTheFrog` or me privately |
 
 <details>
-<summary>Engineering and security standards I used</summary>
+<summary>Engineering, UX, and security standards I used</summary>
 
-- [ISO C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines) and [SEI CERT C++](https://wiki.sei.cmu.edu/confluence/display/cplusplus)
+- [ISO C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines), [SEI CERT C++](https://wiki.sei.cmu.edu/confluence/display/cplusplus), and [Pitchfork Layout](https://api.csswg.org/bikeshed/?force=1&url=https://raw.githubusercontent.com/vector-of-bool/pitchfork/develop/data/spec.bs)
 - [OpenSSF Compiler Hardening Guide](https://best.openssf.org/Compiler-Hardening-Guides/Compiler-Options-Hardening-Guide-for-C-and-C++.html) and [NASA/JPL Power of 10](https://en.wikipedia.org/wiki/The_Power_of_10:_Rules_for_Developing_Safety-Critical_Code)
+- [Apple Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/), [CLI Guidelines (`clig.dev`)](https://clig.dev/), and [NO_COLOR](https://no-color.org/)
 - [Google Engineering Practices](https://google.github.io/eng-practices/) and [RFC 6716 Opus](https://datatracker.ietf.org/doc/html/rfc6716)
 - [FIRST CVSS v4.0](https://www.first.org/cvss/v4.0/specification-document), [MITRE CWE Top 25](https://cwe.mitre.org/top25/), [OWASP ASVS v5.0](https://owasp.org/www-project-application-security-verification-standard/), [OWASP Threat Modeling](https://owasp.org/www-community/Threat_Modeling), and [NIST SP 800-218](https://csrc.nist.gov/pubs/sp/800/218/final)
 

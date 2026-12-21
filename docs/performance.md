@@ -1,16 +1,21 @@
-# XGshell live stats
+# XGshell live stats and Debug HUD
 
-> How I use `xgshell stats` to watch speed, network delay, and memory on a live session.
+> How I watch speed, network delay, and memory using the live corner HUD or `xgshell stats`.
+
+You can inspect a live session in two zero-overhead ways:
+
+1. Press `Ctrl+Alt+D` (or pass `--hud`, or toggle **Show debug HUD** in the tray) for a small frosted pill in the top-right corner of the remote window. A green, amber, or red dot shows link health next to `GPU/CPU | ping ms | upd/s | draw ms | KiB/s`.
+2. Run `xgshell stats` in another terminal for full per-second numbers with color-coded health highlights on TTYs (honoring `NO_COLOR` and `--no-color`).
 
 ```sh
-xgshell stats SESSION_ID [--jsonl] [--once]
+xgshell stats SESSION_ID [--jsonl] [--once] [--no-color]
 ```
 
-Each check reads over a local socket once per second. It adds zero network traffic. Closing `xgshell stats` never stops your remote app. Missing values show as `n/a` (or `null` in `--jsonl`). Unit suffixes are `_us` (microseconds), `_ms` (milliseconds), `_s` (seconds), and `_B` (bytes).
+Each check reads over a local socket once per second and adds zero network traffic. Closing `xgshell stats` never stops your remote app. `--jsonl` stays pure JSON with zero color codes. Missing values show as `n/a` (or `null` in `--jsonl`). Unit suffixes are `_us` (microseconds), `_ms` (milliseconds), `_s` (seconds), and `_B` (bytes).
 
 ## Quick health check
 
-I start with these four lines to spot lag, bad Wi-Fi, or memory issues in 10 seconds.
+I start with these four lines to spot lag, bad Wi-Fi, or memory issues in 10 seconds. On a color terminal, healthy values show green, rising wait shows amber, and trouble shows red.
 
 | What to watch | Healthy | Trouble sign | What it means |
 | --- | --- | --- | --- |
