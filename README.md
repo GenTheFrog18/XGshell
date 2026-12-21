@@ -7,9 +7,9 @@ Run any Linux desktop app from another PC over SSH like it sits on your own desk
 Normal `ssh -X` crawls on real internet. Remote desktop apps need open ports and extra logins. I built `goyshell` to send changed pixels and live sound over your normal SSH login.
 
 - Video players (`mpv`, SDL2, OpenGL, and 32-bit transparent apps) render smoothly at 60 fps without stalling or flashing. Active video skips redundant pixel diffing and encodes straight from capture memory at crisp quality (`q=88`, 4:2:2 chroma) on 4 cores.
-- App audio runs through a lock-free zero-allocation ring buffer with smooth clock-drift sync, a `-72 dBFS` quiet gate, auto-switching 20 ms 192 kbps Opus (or 10 ms with `--mic`), lossless mode, and zero helper leaks.
+- App audio and microphone (`--mic`) run through a shared lock-free ring buffer with smooth clock-drift sync, a `-72 dBFS` quiet gate, 20 ms 192 kbps Opus playback, and a real-time clocked virtual mic with 10 ms pre-roll and soft peak limiting so loud claps and screams register cleanly.
 - Shutting down is instant. `Ctrl+C` dropped from 28.4 seconds to 64 ms (445x faster), and closing the last window takes 0.58 seconds.
-- Resize any window and the remote app adjusts smoothly. High-DPI text stays crisp, and zoom mode fits any screen.
+- Resize any window freely up to 4K without crushing it into a straight line. Desktop windows enforce a `160x120` floor, honor app `WM_NORMAL_HINTS`, keep high-DPI text crisp, and handle intense 60 Hz web bursts (`0x40.mon.im` in Firefox) without crashing.
 - Browser popups, extension boxes, menus, and hover tips open and click cleanly.
 - Only changed pixels travel over SSH. Still areas send zero bytes, and `--damage-overlay` clears cleanly on both GPU and CPU.
 - Color-coded terminal logs, clear error hints, calm tray menus, and a zero-overhead corner Debug HUD (`--hud` or `Ctrl+Alt+D`) make issues easy to spot.

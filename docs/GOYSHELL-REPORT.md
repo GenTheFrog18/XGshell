@@ -2,7 +2,23 @@
 
 > Quick briefing from `constantines` for `GenTheFrog`.
 
-I also fixed invisible video in `mpv` and SDL2/OpenGL apps, added a motion-bypass direct-JPEG video path that keeps video crisp (`q=88`, 4:2:2 chroma), and rebuilt audio around a lock-free ring buffer with smooth clock-drift sync and auto 20 ms / 10 ms Opus. Everything stays 100% compatible with `main`.
+I fixed invisible video in `mpv` and SDL2/OpenGL apps, added safe window resize limits with a 4K-capable private display, hardened 60 Hz web bursts (like `0x40.mon.im` in Firefox), and rebuilt the virtual mic with real-time clocking and soft peak limiting. Everything stays 100% compatible with `main`.
+
+## Resize limits, 60 Hz burst crashes, and loud mic fixes (root cause review)
+
+Real-world testing hit three bugs. Some apps refused to resize properly and users could shrink windows into a 1-pixel line. Opening `0x40.mon.im` in Firefox could drop or crash the session. Loud claps and screams failed to register cleanly on `--mic`.
+
+Each bug had a clear root cause:
+
+1. `Xvfb` locked its max RandR screen size to the startup `--size`, Openbox kept maximized or fullscreen state active during resize, and Qt windows had no minimum floor.
+2. Fast 60 Hz full-screen strobes plus WebAudio and rapid title changes could fill the 64-frame control queue, collide with fenced transfers, or drain capture memory without backpressure, while Firefox EGL inside `Xvfb` risked driver crashes.
+3. The remote mic used `mkfifo` + `module-pipe-source` with non-blocking writes that dropped loud bursts on `EAGAIN`, a 1-frame silence gate that chopped sharp clap attacks, and hard 16-bit clipping on screams.
+
+I fixed all three root causes cleanly:
+
+- Private `Xvfb` now starts at up to `3840x2160` with `RANDR`, `GLX`, and `RENDER`. The server clears maximized and fullscreen flags, honors app `WM_NORMAL_HINTS` (`PMinSize`, `PMaxSize`, `PResizeInc`), and desktop windows keep a `160x120` floor with a 500 ms post-resize settle sync.
+- The control queue now holds 256 frames (32 reserved for critical control), audio sends yield under queue pressure, stale fenced offers settle cleanly, `CaptureBridge` pauses reads when pool headroom gets low, GPU PBO uploads enforce rect bounds and a `32 MiB` ceiling, and remote apps set `MOZ_X11_EGL=0` and `MOZ_ENABLE_WAYLAND=0`. Live Firefox `0x40.mon.im` runs cleanly in both CPU and GPU modes.
+- Remote `--mic` now uses a real-time clocked PulseAudio virtual mic (`module-null-sink` + `module-remap-source`) fed by a shared lock-free `SpscPcmRing<Channels>`. Client capture uses 96 kbps fullband Opus VOIP mode, a 10 ms pre-roll wake to keep clap attacks intact, and a `-2.5 dBFS` smooth `tanh` soft limiter (`soft_limit_pcm`) that prevents clipping while unloading all PulseAudio modules cleanly on stop.
 
 ## Why `mpv` played audio with no video (root cause review)
 
