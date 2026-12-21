@@ -400,8 +400,8 @@ void verify_pipelining_and_popup_update() {
     check(client->announce({4, 1, SurfaceRole::Normal, 0, true, "Desktop App"}) == PresentStatus::Accepted &&
           client->geometry(4, 1, 640, 480) == PresentStatus::Accepted, "announce desktop-sized window");
     auto* desktop = widget(*client, 4);
-    check(desktop->minimumSize() == QSize(160, 120),
-          "normal desktop window enforces 160x120 minimum resize floor");
+    check(desktop->minimumSize() == QSize(160, 120) && desktop->maximumSize() == QSize(640, 480),
+          "normal desktop window enforces 160x120 floor and current display ceiling");
 }
 
 }  // namespace

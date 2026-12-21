@@ -16,7 +16,7 @@ Each bug had a clear root cause:
 
 I fixed all three root causes cleanly:
 
-- Private `Xvfb` now starts at up to `3840x2160` with `RANDR`, `GLX`, and `RENDER`. The server clears maximized and fullscreen flags, honors app `WM_NORMAL_HINTS` (`PMinSize`, `PMaxSize`, `PResizeInc`), and desktop windows keep a `160x120` floor with a 500 ms post-resize settle sync.
+- Private `Xvfb` now matches your native display resolution (`RANDR`, `GLX`, `RENDER`) instead of forcing 4K, and sets `XCURSOR_SIZE=24` so cursors stay normal size on every display. The server clears maximized and fullscreen flags and honors app `WM_NORMAL_HINTS` (`PMinSize`, `PMaxSize`, `PResizeInc`). Desktop windows enforce a `160x120` floor, cap max size to your active monitor (updating live on monitor or scaling changes), and run a 500 ms post-resize settle sync.
 - The control queue now holds 256 frames (32 reserved for critical control), audio sends yield under queue pressure, stale fenced offers settle cleanly, `CaptureBridge` pauses reads when pool headroom gets low, GPU PBO uploads enforce rect bounds and a `32 MiB` ceiling, and remote apps set `MOZ_X11_EGL=0` and `MOZ_ENABLE_WAYLAND=0`. Live Firefox `0x40.mon.im` runs cleanly in both CPU and GPU modes.
 - Remote `--mic` now uses a real-time clocked PulseAudio virtual mic (`module-null-sink` + `module-remap-source`) fed by a shared lock-free `SpscPcmRing<Channels>`. Client capture uses 96 kbps fullband Opus VOIP mode, a 10 ms pre-roll wake to keep clap attacks intact, and a `-2.5 dBFS` smooth `tanh` soft limiter (`soft_limit_pcm`) that prevents clipping while unloading all PulseAudio modules cleanly on stop.
 

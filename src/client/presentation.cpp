@@ -634,15 +634,22 @@ public:
         screen_connected_ = true;
         auto bind_screen = [this](QScreen* sc) {
             QObject::disconnect(dpi_conn_);
+            QObject::disconnect(geom_conn_);
             if (!sc) return;
             dpi_conn_ = connect(sc, &QScreen::logicalDotsPerInchChanged, this, [this](qreal) {
+                refresh_size_bounds();
                 if (gpu_active_ && gpu_) gpu_->update();
+                if (scale_mode_ == ScaleMode::Auto && initial_size_) schedule_remote_resize();
+            });
+            geom_conn_ = connect(sc, &QScreen::geometryChanged, this, [this](const QRect&) {
+                refresh_size_bounds();
                 if (scale_mode_ == ScaleMode::Auto && initial_size_) schedule_remote_resize();
             });
         };
         bind_screen(win->screen());
         connect(win, &QWindow::screenChanged, this, [this, bind_screen](QScreen* sc) {
             bind_screen(sc);
+            refresh_size_bounds();
             if (gpu_active_ && gpu_) gpu_->update();
             if (scale_mode_ == ScaleMode::Auto && initial_size_) schedule_remote_resize();
         });
@@ -650,6 +657,19 @@ public:
     void refresh_status(const QString& message, bool pending) {
         refreshing_ = pending;
         setWindowTitle(QString::fromStdString(target_.title) + " - " + message);
+    }
+    QSize current_screen_logical() const {
+        if (const QScreen* sc = screen() ? screen() : QGuiApplication::primaryScreen()) {
+            const QSize cur = sc->geometry().size();
+            if (!cur.isEmpty()) return cur;
+        }
+        return {};
+    }
+    void refresh_size_bounds() {
+        if (!remote_size_.isEmpty()) {
+            apply_size_bounds(static_cast<unsigned>(remote_size_.width()),
+                              static_cast<unsigned>(remote_size_.height()));
+        }
     }
     void apply_size_bounds(unsigned remote_w, unsigned remote_h) {
         if (!ordinary(target_.role) || !remote_w || !remote_h) return;
@@ -663,10 +683,18 @@ public:
         }
         const int min_w = std::max(1, min_logical_w_);
         const int min_h = std::max(1, min_logical_h_);
-        const int max_axis = std::max(std::max(min_w, min_h),
-                                      static_cast<int>(std::floor(profile_.axis / dpr)));
+        // Cap max window size to the current display resolution so it never inflates to 4K.
+        const int profile_cap = static_cast<int>(std::floor(profile_.axis / dpr));
+        int max_w = profile_cap;
+        int max_h = profile_cap;
+        if (const QSize cur = current_screen_logical(); !cur.isEmpty()) {
+            max_w = std::min(max_w, cur.width());
+            max_h = std::min(max_h, cur.height());
+        }
+        max_w = std::max(min_w, max_w);
+        max_h = std::max(min_h, max_h);
         if (minimumWidth() != min_w || minimumHeight() != min_h) setMinimumSize(min_w, min_h);
-        if (maximumWidth() != max_axis || maximumHeight() != max_axis) setMaximumSize(max_axis, max_axis);
+        if (maximumWidth() != max_w || maximumHeight() != max_h) setMaximumSize(max_w, max_h);
     }
     void fit_remote(unsigned width, unsigned height) {
         remote_size_ = QSize(static_cast<int>(width), static_cast<int>(height));
@@ -755,8 +783,14 @@ public:
         const unsigned floor_h = static_cast<unsigned>(std::max<long>(1, std::lround(std::max(1, minimumHeight()) * dpr)));
         unsigned w = static_cast<unsigned>(std::max<long>(floor_w, std::lround(width() * dpr)));
         unsigned h = static_cast<unsigned>(std::max<long>(floor_h, std::lround(height() * dpr)));
-        w = std::min(w, profile_.axis);
-        h = std::min(h, profile_.axis);
+        unsigned cap_w = profile_.axis;
+        unsigned cap_h = profile_.axis;
+        if (const QSize cur = current_screen_logical(); !cur.isEmpty()) {
+            cap_w = std::min(cap_w, static_cast<unsigned>(std::max<long>(1, std::lround(cur.width() * dpr))));
+            cap_h = std::min(cap_h, static_cast<unsigned>(std::max<long>(1, std::lround(cur.height() * dpr))));
+        }
+        w = std::min(w, std::max(floor_w, cap_w));
+        h = std::min(h, std::max(floor_h, cap_h));
         const auto area = static_cast<std::uint64_t>(w) * h;
         if (area > profile_.area && area > 0) {
             const double ratio = std::sqrt(static_cast<double>(profile_.area) / static_cast<double>(area));
@@ -798,6 +832,7 @@ public:
         if (!ordinary(target_.role)) return;
 #if defined(QT_VERSION) && (QT_VERSION >= 0x060600)
         if (event->type() == QEvent::DevicePixelRatioChange) {
+            refresh_size_bounds();
             if (gpu_active_ && gpu_) gpu_->update();
             schedule_remote_resize();
             return;
@@ -873,6 +908,7 @@ private:
     QAction* hud_action_ = nullptr;
     QTimer* resize_timer_ = nullptr;
     QMetaObject::Connection dpi_conn_;
+    QMetaObject::Connection geom_conn_;
     bool screen_connected_ = false;
     QSize remote_size_;
     int min_logical_w_ = 1;

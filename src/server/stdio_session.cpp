@@ -146,10 +146,7 @@ private:
                    bool allow_zstd_delta, bool allow_pipelined,
                    bool allow_audio_pb, bool allow_audio_mic, bool allow_jpeg) {
         const auto canceled = [&] { return canceled_.load(); };
-        // Give Xvfb a 4K-capable virtual screen so Openbox never traps resized windows at startup size.
-        const unsigned screen_w = std::min(profile.axis, std::max(launch.width, 3840U));
-        const unsigned screen_h = std::min(profile.axis, std::max(launch.height, 2160U));
-        if (!supervisor.start_xvfb(screen_w, screen_h, 24, nullptr, canceled) ||
+        if (!supervisor.start_xvfb(launch.width, launch.height, 24, nullptr, canceled) ||
             !supervisor.check_readiness(false, canceled) || canceled() ||
             !supervisor.start_openbox(nullptr) || !supervisor.check_readiness(true, canceled)) {
             result_.error_stage = 3;

@@ -1351,24 +1351,28 @@ int run_graphical_worker(Connection launcher, const LaunchOptions& launch,
     app.setQuitOnLastWindowClosed(false);
     LaunchOptions effective_launch = launch;
     if (!effective_launch.custom_geometry) {
-        // Match the largest local physical display up to 4K so maximized windows never clip.
-        unsigned max_w = effective_launch.request.width;
-        unsigned max_h = effective_launch.request.height;
+        // Match the largest local physical display so remote display never exceeds native resolution.
+        unsigned max_w = 0;
+        unsigned max_h = 0;
         for (const QScreen* screen : QGuiApplication::screens()) {
             if (!screen) continue;
             const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
             const auto sz = screen->geometry().size();
             const auto pw = static_cast<unsigned>(std::lround(sz.width() * dpr));
             const auto ph = static_cast<unsigned>(std::lround(sz.height() * dpr));
-            max_w = std::max(max_w, std::min(pw, 3840U));
-            max_h = std::max(max_h, std::min(ph, 2160U));
+            max_w = std::max(max_w, std::min(pw, reference_profile.axis));
+            max_h = std::max(max_h, std::min(ph, reference_profile.axis));
+        }
+        if (max_w == 0 || max_h == 0) {
+            max_w = effective_launch.request.width;
+            max_h = effective_launch.request.height;
         }
         while (static_cast<std::uint64_t>(max_w) * max_h > reference_profile.area && max_w > 1920U) {
             max_w = (max_w * 9U) / 10U;
             max_h = (max_h * 9U) / 10U;
         }
-        effective_launch.request.width = std::clamp(max_w, 640U, 3840U);
-        effective_launch.request.height = std::clamp(max_h, 480U, 2160U);
+        effective_launch.request.width = std::clamp(max_w, 640U, reference_profile.axis);
+        effective_launch.request.height = std::clamp(max_h, 480U, reference_profile.axis);
     }
     GraphicalWorker backend(&app, std::move(channel), effective_launch, start, config);
     std::atomic<bool> finished{false};

@@ -370,6 +370,7 @@ bool SessionSupervisor::start_openbox(std::string* error) {
     OwnedProcess child{-1, -1, 0, ProcessKind::WindowManager, "Openbox"};
     if (!spawn_child(child, {"openbox", "--config-file", resources_.wm_config},
                      {{"DISPLAY", resources_.display}, {"XAUTHORITY", resources_.xauthority},
+                      {"XCURSOR_SIZE", "24"},
                       {"XDG_CONFIG_HOME", resources_.runtime_directory + "/xdg-config"}},
                      log_fd, -1, error)) return false;
     processes_.push_back(std::move(child));
@@ -399,6 +400,7 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
     std::vector<std::pair<std::string, std::string>> env{
         {"DISPLAY", resources_.display},
         {"XAUTHORITY", resources_.xauthority},
+        {"XCURSOR_SIZE", "24"},
         {"WAYLAND_DISPLAY", ""},
         {"WAYLAND_SOCKET", ""},
         {"XDG_SESSION_TYPE", "x11"},
