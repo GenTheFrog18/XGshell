@@ -80,9 +80,11 @@ struct LaunchOptions {
     bool show_damage = false;
     bool mic = false;
     bool no_tray = false;
+    bool custom_geometry = false;
     AudioMode audio = AudioMode::Opus;
     QualityMode quality = QualityMode::Auto;
     std::uint8_t renderer = 0; // 0=auto, 1=gpu, 2=cpu
+    std::uint8_t scale_mode = 0; // 0=auto (reflow), 1=stretch (zoom)
     std::uint16_t reconnect_timeout = 300;
 };
 

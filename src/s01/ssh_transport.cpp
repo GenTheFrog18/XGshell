@@ -63,7 +63,7 @@ std::vector<std::string> ssh_args(const std::string& dest, const std::string& co
         args.push_back(config);
     }
     for (const char* policy : {
-            "BatchMode=yes", "Compression=no",
+            "BatchMode=yes", "Compression=no", "IPQoS=lowdelay",
             "ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ClearAllForwardings=yes",
             "ForwardAgent=no", "ForwardX11=no", "ForwardX11Trusted=no", "Tunnel=no", "PermitLocalCommand=no",
             "EscapeChar=none", "EnableEscapeCommandline=no", "SessionType=default", "StdinNull=no",
@@ -334,12 +334,21 @@ SshResult SshChannel::read(std::string& bytes, Deadline deadline) {
 
 SshResult SshChannel::read_ready(std::string& bytes) {
     bytes.clear();
+    char buffer[65536];
+    std::size_t got = 0;
+    const auto res = read_into(buffer, sizeof(buffer), got);
+    if (res.status == SshStatus::Ok) bytes.assign(buffer, got);
+    return res;
+}
+
+SshResult SshChannel::read_into(char* buffer, std::size_t capacity, std::size_t& received) {
+    received = 0;
     if (state_->protocol.get() < 0) return {SshStatus::Eof, "SSH protocol stream closed"};
     if (state_->diagnostics.get() >= 0) state_->drain_diagnostics();
-    char buffer[65536];
-    const auto count = ::recv(state_->protocol.get(), buffer, sizeof(buffer), 0);
+    if (!buffer || capacity == 0) return {SshStatus::Io, "invalid SSH read buffer"};
+    const auto count = ::recv(state_->protocol.get(), buffer, capacity, 0);
     if (count > 0) {
-        bytes.assign(buffer, static_cast<std::size_t>(count));
+        received = static_cast<std::size_t>(count);
         return {};
     }
     if (count == 0) return {SshStatus::Eof, "SSH protocol stream closed"};

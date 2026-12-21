@@ -42,6 +42,7 @@ public:
     }
     std::string_view counted() noexcept { return take(u16()); }
     [[nodiscard]] bool ok() const noexcept { return good_; }
+    [[nodiscard]] std::size_t remaining() const noexcept { return remaining_.size(); }
     [[nodiscard]] bool done() const noexcept { return good_ && remaining_.empty(); }
 
 private:

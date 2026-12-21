@@ -78,6 +78,8 @@ private:
     unsigned long atom_net_wm_window_type_menu_ = 0;
     unsigned long atom_net_wm_window_type_popup_menu_ = 0;
     unsigned long atom_net_wm_window_type_dropdown_menu_ = 0;
+    unsigned long atom_net_wm_window_type_combo_ = 0;
+    unsigned long atom_net_wm_window_type_dnd_ = 0;
     unsigned long atom_net_wm_window_type_tooltip_ = 0;
     unsigned long atom_net_wm_window_type_splash_ = 0;
     unsigned long atom_net_wm_window_type_dock_ = 0;
@@ -85,6 +87,9 @@ private:
     unsigned long atom_net_wm_window_type_notification_ = 0;
     unsigned long atom_net_wm_state_ = 0;
     unsigned long atom_net_wm_state_modal_ = 0;
+    unsigned long atom_net_wm_state_max_horz_ = 0;
+    unsigned long atom_net_wm_state_max_vert_ = 0;
+    unsigned long atom_net_moveresize_window_ = 0;
     unsigned long atom_wm_state_ = 0;
     unsigned long atom_wm_protocols_ = 0;
     unsigned long atom_wm_delete_window_ = 0;

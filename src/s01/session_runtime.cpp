@@ -171,7 +171,10 @@ bool SessionRuntime::prepare(const SessionResources& resources, std::string* err
     if (resources.private_wm_config) {
         if (fs::path(resources.wm_config) != runtime / "openbox.xml" ||
             !create_file("openbox.xml", false, error,
-                         "<openbox_config xmlns=\"http://openbox.org/3.4/rc\"/>\n")) return false;
+                         "<openbox_config xmlns=\"http://openbox.org/3.4/rc\">"
+                         "<theme><keepBorder>no</keepBorder></theme>"
+                         "<applications><application class=\"*\"><decor>no</decor></application></applications>"
+                         "</openbox_config>\n")) return false;
     } else if (!valid_wm_config(resources.wm_config)) {
         return fail(error, "Openbox config must be an absolute, non-symlinked regular file with safe ownership and permissions");
     }

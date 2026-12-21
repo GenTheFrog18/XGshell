@@ -208,10 +208,71 @@ void verify_lifecycle() {
           "Destroy must retire the lifetime, invalidate first, and report the count once");
 }
 
+void verify_browser_popups_and_panels() {
+    WindowRegistry registry;
+
+    WindowObservation or_menu;
+    or_menu.xid = 500;
+    or_menu.override_redirect = true;
+    or_menu.mapped = true;
+    or_menu.type = RemoteType::Unknown;
+    or_menu.geometry = {1200, 64, 280, 400};
+    registry.reconcile(or_menu);
+    check(registry.find(500)->role == WindowRole::Popup,
+          "Visible untyped override-redirect browser popup must classify as Popup");
+
+    WindowObservation sentinel = or_menu;
+    sentinel.xid = 501;
+    sentinel.geometry = {0, 0, 1, 1};
+    registry.reconcile(sentinel);
+    check(registry.find(501)->role == WindowRole::Unknown,
+          "1x1 untyped override-redirect sentinel must stay Unknown");
+
+    for (const auto type : {RemoteType::Combo, RemoteType::Menu, RemoteType::Utility,
+                            RemoteType::Dnd, RemoteType::PopupMenu, RemoteType::DropdownMenu}) {
+        WindowObservation popup = or_menu;
+        popup.xid = 600 + static_cast<Xid>(type);
+        popup.type = type;
+        registry.reconcile(popup);
+        check(registry.find(popup.xid)->role == WindowRole::Popup,
+              "Override-redirect browser menu and extension types must classify as Popup");
+    }
+
+    WindowObservation non_or_popup;
+    non_or_popup.xid = 700;
+    non_or_popup.override_redirect = false;
+    non_or_popup.in_client_list = false;
+    non_or_popup.mapped = true;
+    non_or_popup.type = RemoteType::PopupMenu;
+    non_or_popup.geometry = {100, 50, 220, 300};
+    registry.reconcile(non_or_popup);
+    check(registry.find(700)->role == WindowRole::Popup,
+          "Non-OR popup menu excluded from client list must classify as Popup");
+
+    WindowObservation non_or_tip = non_or_popup;
+    non_or_tip.xid = 701;
+    non_or_tip.type = RemoteType::Tooltip;
+    registry.reconcile(non_or_tip);
+    check(registry.find(701)->role == WindowRole::Tooltip,
+          "Non-OR tooltip excluded from client list must classify as Tooltip");
+
+    WindowObservation dock;
+    dock.xid = 702;
+    dock.in_client_list = true;
+    dock.wm_state = WmState::Normal;
+    dock.mapped = true;
+    dock.type = RemoteType::Dock;
+    dock.geometry = {0, 0, 1920, 36};
+    registry.reconcile(dock);
+    check(registry.find(702)->role == WindowRole::Toolbar && registry.find(702)->counted,
+          "Managed dock panel must classify as Toolbar");
+}
+
 }  // namespace
 
 int main() {
     verify_owner_reuse();
     verify_lifecycle();
     verify_out_of_order_discovery();
+    verify_browser_popups_and_panels();
 }

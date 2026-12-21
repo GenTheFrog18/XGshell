@@ -11,10 +11,12 @@
 
 #include <QApplication>
 #include <QMetaObject>
+#include <QScreen>
 #include <QTimer>
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <map>
@@ -139,6 +141,7 @@ public:
             s04::PresentationOptions opts;
             opts.show_damage = launch_opts_.show_damage;
             opts.renderer = static_cast<s04::RendererMode>(launch_opts_.renderer);
+            opts.scale_mode = static_cast<s04::ScaleMode>(launch_opts_.scale_mode);
             opts.enable_tray = !launch_opts_.no_tray;
             opts.has_audio = launch_opts_.audio != AudioMode::Off;
             opts.has_mic = launch_opts_.mic;
@@ -160,6 +163,9 @@ public:
                 mic_muted_.store(muted, std::memory_order_release);
                 std::lock_guard<std::mutex> lock(audio_mutex_);
                 if (audio_) audio_->set_mic_muted(muted);
+            };
+            cb.on_scale_stretch = [this](bool stretch) {
+                if (gui_) gui_->set_scale_mode(stretch ? s04::ScaleMode::Stretch : s04::ScaleMode::Auto);
             };
             cb.on_reconnect = [this] {
                 manual_reconnect_.store(true, std::memory_order_release);
@@ -425,8 +431,8 @@ private:
 
     void send_action(SessionController& peer, Deadline now) {
         using Kind = s04::ActionKind;
-        for (int batch = 0; batch < 4; ++batch) {
-            if (!peer.started() || peer.stopping() || peer.outgoing().size() >= 4096 || pending_.size() >= 64) return;
+        for (int batch = 0; batch < 16; ++batch) {
+            if (!peer.started() || peer.stopping() || !peer.can_batch_control() || pending_.size() >= 64) return;
             s04::Action action{};
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -720,7 +726,7 @@ private:
                     return WireError::TransferResource;
                 }
                 job->admitted = Clock::now();
-                if (peer.stopping() || view.awaiting) {
+                if (peer.stopping() || (view.awaiting && !job->frame.regions.empty())) {
                     job->gate.store(Gate::Revoked, std::memory_order_release);
                 }
             }
@@ -742,8 +748,8 @@ private:
                 job->decode_ok = true;
                 job->decode_done.store(true, std::memory_order_release);
                 wake_gui();
-            } else if (job->decoded_length <= 65536) {
-                // Decode tiny updates inline to skip a worker thread wakeup on typing and UI changes.
+            } else if (job->decoded_length <= 262144) {
+                // Decode small and medium UI updates inline to skip decoder thread wakeups.
                 if (job->gate.load(std::memory_order_acquire) == Gate::Open) {
                     job->decode_start = Clock::now();
                     job->decode_ok = decode_job_payload(io_decompressor_, *job);
@@ -1304,7 +1310,28 @@ int run_graphical_worker(Connection launcher, const LaunchOptions& launch,
     }
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
-    GraphicalWorker backend(&app, std::move(channel), launch, start, config);
+    LaunchOptions effective_launch = launch;
+    if (!effective_launch.custom_geometry) {
+        // Match the largest local physical display up to 4K so maximized windows never clip.
+        unsigned max_w = effective_launch.request.width;
+        unsigned max_h = effective_launch.request.height;
+        for (const QScreen* screen : QGuiApplication::screens()) {
+            if (!screen) continue;
+            const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
+            const auto sz = screen->geometry().size();
+            const auto pw = static_cast<unsigned>(std::lround(sz.width() * dpr));
+            const auto ph = static_cast<unsigned>(std::lround(sz.height() * dpr));
+            max_w = std::max(max_w, std::min(pw, 3840U));
+            max_h = std::max(max_h, std::min(ph, 2160U));
+        }
+        while (static_cast<std::uint64_t>(max_w) * max_h > reference_profile.area && max_w > 1920U) {
+            max_w = (max_w * 9U) / 10U;
+            max_h = (max_h * 9U) / 10U;
+        }
+        effective_launch.request.width = std::clamp(max_w, 640U, 3840U);
+        effective_launch.request.height = std::clamp(max_h, 480U, 2160U);
+    }
+    GraphicalWorker backend(&app, std::move(channel), effective_launch, start, config);
     std::atomic<bool> finished{false};
     int result = 1;
     // Separate GUI, IPC, and protocol loops so a slow paint cannot delay SSH cleanup.

@@ -21,11 +21,13 @@ using Lifetime = std::uint64_t;
 enum class SurfaceRole { Normal, Dialog, Tool, Popup, Tooltip, Splash };
 enum class PresentStatus { Accepted, WrongThread, WrongSession, Stale, Invalid, Busy, Resource, Platform };
 enum class RendererMode : std::uint8_t { Auto = 0, Gpu = 1, Cpu = 2 };
+enum class ScaleMode : std::uint8_t { Auto = 0, Stretch = 1 };
 enum class TrayStatus : std::uint8_t { Connecting = 0, Connected = 1, Reconnecting = 2, Error = 3 };
 
 struct PresentationOptions {
     bool show_damage = false;
     RendererMode renderer = RendererMode::Auto;
+    ScaleMode scale_mode = ScaleMode::Auto;
     bool enable_tray = true;
     bool has_audio = false;
     bool has_mic = false;
@@ -34,6 +36,7 @@ struct PresentationOptions {
 struct TrayCallbacks {
     std::function<void(bool muted)> on_audio_mute;
     std::function<void(bool muted)> on_mic_mute;
+    std::function<void(bool stretch)> on_scale_stretch;
     std::function<void()> on_reconnect;
     std::function<void()> on_refresh;
     std::function<void()> on_quit;
@@ -124,6 +127,7 @@ public:
     void set_tray_callbacks(TrayCallbacks callbacks);
     void set_tray_status(TrayStatus status, std::string_view detail = {});
     void set_connection_banner(std::string_view banner);
+    void set_scale_mode(ScaleMode mode);
 
     PresentStatus announce(const Surface& surface);
     PresentStatus geometry(Lifetime id, std::uint64_t epoch, unsigned width, unsigned height);

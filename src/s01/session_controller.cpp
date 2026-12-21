@@ -434,11 +434,9 @@ bool SessionController::offer(std::string_view descriptor, Reservation charge, s
         if (desc && progress && progress->admitted && !progress->barrier &&
             desc->encoded <= selection()->effective.chunk && output_.size() + 2 <= max_frames &&
             queued_bytes_ <= max_bytes && desc->encoded + 128 <= max_bytes - queued_bytes_) {
-            std::string_view chunk_view;
-            if (codec_.select_chunk(id, chunk_view) == WireError::None) {
-                std::string chunk_frame(chunk_view);
-                if (codec_.chunk_written() != WireError::None ||
-                    !queue(Opcode::Chunk, std::move(chunk_frame), WireError::None) ||
+            std::string chunk_frame;
+            if (codec_.take_chunk(id, chunk_frame) == WireError::None) {
+                if (!queue(Opcode::Chunk, std::move(chunk_frame), WireError::None) ||
                     !media_control({Opcode::End, id, desc->encoded}, now)) {
                     media_failure(10, now);
                     return false;
@@ -623,12 +621,13 @@ void SessionController::report_exit(RemoteExit result, Deadline now) {
 
 void advance_client(SshChannel& channel, SessionController& controller, Deadline now) {
     controller.tick(now);
-    std::string data;
+    char data[65536];
     // Drain up to 16 socket chunks per turn so throughput is never capped by loop cadence.
     for (int i = 0; i < 16 && !controller.ended(); ++i) {
-        const auto in = channel.read_ready(data);
+        std::size_t got = 0;
+        const auto in = channel.read_into(data, sizeof(data), got);
         if (in.status == SshStatus::Ok) {
-            controller.receive(data, now);
+            controller.receive(std::string_view(data, got), now);
         } else {
             if (in.status != SshStatus::WouldBlock) {
                 controller.transport_lost(in.status == SshStatus::Eof, now);

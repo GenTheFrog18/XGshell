@@ -44,8 +44,8 @@ void usage(std::ostream& out) {
            "       xgshell stats SESSION_ID [--jsonl] [--once]\n"
            "Options: --detach --app-output --debug --show-damage --geometry WIDTHxHEIGHT\n"
            "         --audio=opus|lossless|off --mic --quality=auto|lossless|video --video\n"
-           "         --renderer=auto|gpu|cpu --reconnect-timeout SECONDS --no-reconnect\n"
-           "         --no-tray --startup-timeout SECONDS --wait-forever --help --version\n"
+           "         --renderer=auto|gpu|cpu --scale=auto|stretch --reconnect-timeout SECONDS\n"
+           "         --no-reconnect --no-tray --startup-timeout SECONDS --wait-forever --help --version\n"
            "  --show-damage  Flash committed image regions green for 200 ms (QA only).\n";
 }
 
@@ -110,6 +110,12 @@ bool parse_launch(int argc, char** argv, LaunchOptions& options) {
             else if (*value == "gpu") options.renderer = 1;
             else if (*value == "cpu") options.renderer = 2;
             else return false;
+        } else if (flag == "--scale") {
+            const auto value = take_value();
+            if (!value) return false;
+            if (*value == "auto") options.scale_mode = 0;
+            else if (*value == "stretch" || *value == "zoom") options.scale_mode = 1;
+            else return false;
         } else if (flag == "--reconnect-timeout") {
             const auto value = take_value();
             if (!value) return false;
@@ -137,6 +143,7 @@ bool parse_launch(int argc, char** argv, LaunchOptions& options) {
                 if (!width || !height) return false;
                 options.request.width = *width;
                 options.request.height = *height;
+                options.custom_geometry = true;
             }
         } else return false;
     }

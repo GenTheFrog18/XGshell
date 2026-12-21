@@ -76,18 +76,21 @@ unsigned DisplayInput::apply(std::string_view payload, const s02::WindowRecord* 
     const auto xid = target->observation.xid;
     if (in.kind <= 2) {
         const auto code = XKeysymToKeycode(display_, in.keysym);
-        Window focus;
-        int revert;
-        XGetInputFocus(display_, &focus, &revert);
-        for (int depth = 0; focus != xid && depth < 16; ++depth) {
-            if (focus == None || focus == PointerRoot || focus == root_) return 2;
-            Window root, parent, *children = nullptr;
-            unsigned count = 0;
-            if (!XQueryTree(display_, focus, &root, &parent, &children, &count)) return 2;
-            if (children) XFree(children);
-            focus = parent;
+        if (!code) return 2;
+        if (target->role != s02::WindowRole::Popup) {
+            Window focus;
+            int revert;
+            XGetInputFocus(display_, &focus, &revert);
+            for (int depth = 0; focus != xid && depth < 16; ++depth) {
+                if (focus == None || focus == PointerRoot || focus == root_) return 2;
+                Window root, parent, *children = nullptr;
+                unsigned count = 0;
+                if (!XQueryTree(display_, focus, &root, &parent, &children, &count)) return 2;
+                if (children) XFree(children);
+                focus = parent;
+            }
+            if (focus != xid) return 2;
         }
-        if (!code || focus != xid) return 2;
         if (in.kind == 2) {
             auto old = held_.find(in.related_request);
             if (old == held_.end() || !old->second.key || old->second.code != code) return 4;
@@ -106,16 +109,33 @@ unsigned DisplayInput::apply(std::string_view payload, const s02::WindowRecord* 
     int rx, ry;
     Window child;
     if (!XTranslateCoordinates(display_, xid, root_, x, y, &rx, &ry, &child)) return 2;
-    if (!dragging) {
+    const int screen = DefaultScreen(display_);
+    const int screen_w = std::max(1, DisplayWidth(display_, screen));
+    const int screen_h = std::max(1, DisplayHeight(display_, screen));
+    if (!dragging && (rx < 0 || ry < 0 || rx >= screen_w || ry >= screen_h)) return 2;
+    // Raise ordinary managed windows (and their Openbox frame) on click when occluded in Xvfb.
+    if (!dragging && in.kind == 5 && target->counted) {
         Window node = root_;
         for (int depth = 0; node && node != xid && depth < 16; ++depth) {
             int local_x, local_y;
-            if (!XTranslateCoordinates(display_, root_, node, rx, ry, &local_x, &local_y, &child)) return 2;
+            if (!XTranslateCoordinates(display_, root_, node, rx, ry, &local_x, &local_y, &child)) break;
             node = child;
         }
-        if (node != xid) return 2;
+        if (node != xid) {
+            Window top = xid;
+            for (int depth = 0; depth < 8; ++depth) {
+                Window qroot = None, parent = None, *children = nullptr;
+                unsigned count = 0;
+                if (!XQueryTree(display_, top, &qroot, &parent, &children, &count)) break;
+                if (children) XFree(children);
+                if (!parent || parent == root_) break;
+                top = parent;
+            }
+            XRaiseWindow(display_, top);
+            if (top != xid) XRaiseWindow(display_, xid);
+        }
     }
-    if (!XTestFakeMotionEvent(display_, DefaultScreen(display_), rx, ry, CurrentTime)) return 2;
+    if (!XTestFakeMotionEvent(display_, screen, rx, ry, CurrentTime)) return 2;
     if (in.kind == 4) return 1;
     if (in.kind == 5) {
         unsigned char mapping[256];

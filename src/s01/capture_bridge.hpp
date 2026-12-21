@@ -7,10 +7,11 @@
 #include "xgshell/protocol/transfer.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <deque>
-#include <map>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace xgshell::s01 {
 
@@ -45,9 +46,13 @@ struct CapturedWindow {
         for (const auto& r : regions) sum += static_cast<std::uint64_t>(r.width) * channels * r.height;
         return static_cast<std::uint32_t>(sum);
     }
+
+    [[nodiscard]] std::uint32_t wire_bytes() const noexcept {
+        return compressed_size ? compressed_size : decoded_bytes();
+    }
 };
 
-// Isolates blocking Xlib capture in a child owned solely by this bridge.
+// Isolates blocking Xlib capture and compression in a child owned solely by this bridge.
 class CaptureBridge {
 public:
     explicit CaptureBridge(protocol::ReservationPool pool) : pool_(std::move(pool)) {}
@@ -78,23 +83,11 @@ private:
     EventFd ready_wake_;
     EventFd cmd_wake_;
     unsigned error_code_ = 13;
-    std::uint32_t compression_limit_ = 0;
     bool allow_lz4_ = false;
     bool allow_zstd_ = false;
     bool allow_zstd_delta_ = false;
     bool allow_pipelined_ = false;
     bool allow_jpeg_ = false;
-    protocol::ParsedQualityConfig quality_cfg_{0, 82, 200};
-    struct MotionState {
-        std::chrono::steady_clock::time_point last_large{};
-        std::chrono::steady_clock::time_point settle_due{};
-        std::uint64_t epoch = 0;
-        std::uint64_t generation = 0;
-        unsigned streak = 0;
-        bool needs_settle = false;
-    };
-    protocol::BlockCompressor compressor_;
-    std::map<std::uint64_t, MotionState> motion_;
     std::optional<CapturedWindow> incoming_;
     std::size_t received_ = 0;
     std::mutex mutex_;

@@ -27,6 +27,8 @@ enum class RemoteType {
     Menu,
     PopupMenu,
     DropdownMenu,
+    Combo,
+    Dnd,
     Tooltip,
     Splash,
     Dock,

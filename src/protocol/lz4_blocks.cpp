@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -44,7 +45,7 @@ void write_be32(char* dst, std::uint32_t v) noexcept {
     dst[3] = static_cast<char>(v & 0xFFU);
 }
 
-// bounded worker pool spawned lazily only for large multi-block frames
+// Dynamic work-stealing pool that never stalls waiting on preempted workers.
 class ParallelPool {
 public:
     ParallelPool() noexcept {
@@ -57,6 +58,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_ = true;
+            active_job_.reset();
             ++gen_;
         }
         cv_.notify_all();
@@ -67,32 +69,60 @@ public:
 
     unsigned max_lanes() const noexcept { return max_lanes_; }
 
+    struct WorkItem {
+        std::atomic<std::size_t> next{0};
+        std::atomic<std::size_t> pending{0};
+        std::size_t total = 0;
+        void (*exec)(void*, unsigned, std::size_t) = nullptr;
+        void* ctx = nullptr;
+    };
+
     template <typename Fn>
-    void run(unsigned lanes, Fn&& fn) {
-        if (lanes <= 1) {
-            fn(0);
+    void run_items(unsigned lanes, std::size_t count, Fn&& fn) {
+        if (lanes <= 1U || count <= 1U) {
+            for (std::size_t i = 0; i < count; ++i) fn(0U, i);
             return;
         }
-        const unsigned need_workers = lanes - 1U;
+        const unsigned need_workers = std::min(lanes, max_lanes_) - 1U;
         ensure_workers(need_workers);
-        const auto thunk = [](void* ctx, unsigned lane) {
-            (*static_cast<Fn*>(ctx))(lane);
+        auto job = std::make_shared<WorkItem>();
+        job->total = count;
+        job->pending.store(count, std::memory_order_relaxed);
+        job->exec = [](void* ctx, unsigned lane, std::size_t idx) {
+            (*static_cast<Fn*>(ctx))(lane, idx);
         };
+        job->ctx = &fn;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            fn_ = thunk;
-            ctx_ = &fn;
+            active_job_ = job;
             active_workers_ = need_workers;
-            remaining_ = need_workers;
             ++gen_;
         }
         cv_.notify_all();
-        fn(0);
-        std::unique_lock<std::mutex> lock(mutex_);
-        done_cv_.wait(lock, [&] { return remaining_ == 0; });
+        drain_job(*job, 0U);
+        if (job->pending.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lock(done_mutex_);
+            done_cv_.wait(lock, [&] { return job->pending.load(std::memory_order_acquire) == 0; });
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            active_job_.reset();
+        }
     }
 
 private:
+    void drain_job(WorkItem& job, unsigned lane) {
+        for (;;) {
+            const std::size_t idx = job.next.fetch_add(1U, std::memory_order_acq_rel);
+            if (idx >= job.total) return;
+            job.exec(job.ctx, lane, idx);
+            if (job.pending.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+                std::lock_guard<std::mutex> lock(done_mutex_);
+                done_cv_.notify_one();
+            }
+        }
+    }
+
     void ensure_workers(unsigned count) {
         while (threads_.size() < count) {
             const unsigned worker_id = static_cast<unsigned>(threads_.size()) + 1U;
@@ -103,34 +133,25 @@ private:
     void worker_loop(unsigned lane) {
         std::size_t seen = 0;
         for (;;) {
-            void (*task)(void*, unsigned) = nullptr;
-            void* ctx = nullptr;
+            std::shared_ptr<WorkItem> job;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait(lock, [&] { return gen_ != seen; });
                 seen = gen_;
                 if (stop_) return;
-                if (lane <= active_workers_) {
-                    task = fn_;
-                    ctx = ctx_;
-                }
+                if (lane <= active_workers_) job = active_job_;
             }
-            if (task) {
-                task(ctx, lane);
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (--remaining_ == 0) done_cv_.notify_one();
-            }
+            if (job) drain_job(*job, lane);
         }
     }
 
     std::mutex mutex_;
+    std::mutex done_mutex_;
     std::condition_variable cv_;
     std::condition_variable done_cv_;
     std::vector<std::thread> threads_;
-    void (*fn_)(void*, unsigned) = nullptr;
-    void* ctx_ = nullptr;
+    std::shared_ptr<WorkItem> active_job_;
     unsigned active_workers_ = 0;
-    unsigned remaining_ = 0;
     unsigned max_lanes_ = 1;
     std::size_t gen_ = 0;
     bool stop_ = false;
@@ -228,12 +249,9 @@ void undo_pixel_delta_rgb24_avx2(unsigned char* p, std::size_t len) noexcept {
         const __m128i mid_carry = _mm_shuffle_epi8(lo, carry_mask);
         const __m128i hi = _mm_add_epi8(_mm256_extracti128_si256(v, 1), mid_carry);
         carry = _mm_shuffle_epi8(hi, carry_mask);
-        const auto lo0 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(lo));
-        const auto lo1 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(lo, 8)));
         const auto hi0 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(hi));
         const auto hi1 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(hi, 8)));
-        std::memcpy(p + i, &lo0, 8);
-        std::memcpy(p + i + 8, &lo1, 4);
+        std::memcpy(p + i, &lo, 16);
         std::memcpy(p + i + 12, &hi0, 8);
         std::memcpy(p + i + 20, &hi1, 4);
     }
@@ -419,7 +437,20 @@ struct BlockCompressor::State {
         std::unique_ptr<ZSTD_CCtx, ZstdFree> zstd_ctx;
 #endif
         std::array<char, block_size> delta_buf{};
+        std::unique_ptr<char[]> block_scratch;
+        std::size_t block_scratch_cap = 0;
         std::vector<char> stripe_out;
+
+        bool ensure_scratch(std::size_t bytes) noexcept {
+            if (block_scratch && block_scratch_cap >= bytes) return true;
+            block_scratch.reset(new (std::nothrow) char[bytes]);
+            if (!block_scratch) {
+                block_scratch_cap = 0;
+                return false;
+            }
+            block_scratch_cap = bytes;
+            return true;
+        }
 
         bool ensure_lz4() noexcept {
 #ifdef XGSHELL_HAVE_LZ4
@@ -567,7 +598,8 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
     if (run_parallel) {
         const unsigned lane_count = std::min<unsigned>(max_lanes, static_cast<unsigned>(total_blocks / 2));
         for (unsigned w = 0; w < lane_count; ++w) {
-            if (is_lz4 ? !state_->lanes[w].ensure_lz4() : !state_->lanes[w].ensure_zstd()) return {};
+            if ((is_lz4 ? !state_->lanes[w].ensure_lz4() : !state_->lanes[w].ensure_zstd()) ||
+                !state_->lanes[w].ensure_scratch(8U + max_block_bound)) return {};
         }
         Reservation scratch_state;
 #ifdef XGSHELL_HAVE_LZ4
@@ -583,61 +615,63 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
         if (budget <= header_bytes) return {};
         const std::size_t payload_budget = budget - header_bytes;
 
+        struct EncSpan {
+            unsigned lane = 0;
+            std::size_t offset = 0;
+            std::size_t len = 0;
+        };
+        std::array<EncSpan, max_blocks> enc_spans{};
+        for (unsigned w = 0; w < lane_count; ++w) state_->lanes[w].stripe_out.clear();
+
         // Probe first two blocks synchronously so incompressible noise exits before waking workers.
         auto& lane0 = state_->lanes[0];
-        lane0.stripe_out.clear();
-        const std::size_t probe_reserve = 2U * (8U + max_block_bound);
-        if (lane0.stripe_out.capacity() < probe_reserve) lane0.stripe_out.reserve(probe_reserve);
         unsigned expanded_early = 0;
         for (std::size_t b = 0; b < 2; ++b) {
             const std::size_t src_off = b * block_size;
             const std::size_t size = std::min(block_size, raw.size() - src_off);
-            const std::size_t pos = lane0.stripe_out.size();
-            lane0.stripe_out.resize(pos + 8U + max_block_bound);
+            char* scratch = lane0.block_scratch.get();
             const std::size_t stored = compress_one(
-                lane0, raw.data() + src_off, size, lane0.stripe_out.data() + pos + 8U, max_block_bound);
+                lane0, raw.data() + src_off, size, scratch + 8U, max_block_bound);
             if (!stored) return {};
             if (stored >= size && ++expanded_early == 2) return {};
-            write_be32(lane0.stripe_out.data() + pos, static_cast<std::uint32_t>(size));
-            write_be32(lane0.stripe_out.data() + pos + 4U, static_cast<std::uint32_t>(stored));
-            lane0.stripe_out.resize(pos + 8U + stored);
+            write_be32(scratch, static_cast<std::uint32_t>(size));
+            write_be32(scratch + 4U, static_cast<std::uint32_t>(stored));
+            const std::size_t pos = lane0.stripe_out.size();
+            lane0.stripe_out.insert(lane0.stripe_out.end(), scratch, scratch + 8U + stored);
+            enc_spans[b] = {0U, pos, 8U + stored};
         }
 
         const std::size_t rem_blocks = total_blocks - 2U;
-        std::array<std::size_t, max_codec_lanes + 1> splits{};
-        splits[0] = 2U;
-        for (unsigned w = 0; w < lane_count; ++w) {
-            const std::size_t extra = (rem_blocks / lane_count) + (w < (rem_blocks % lane_count) ? 1U : 0U);
-            splits[w + 1U] = splits[w] + extra;
-        }
-
-        std::array<bool, max_codec_lanes> lane_ok{};
-        state_->workers.run(lane_count, [&](unsigned w) {
+        std::atomic<bool> failed{false};
+        state_->workers.run_items(lane_count, rem_blocks, [&](unsigned w, std::size_t idx) {
+            if (failed.load(std::memory_order_relaxed)) return;
             auto& lane = state_->lanes[w];
-            if (w != 0) lane.stripe_out.clear();
-            const std::size_t start_b = splits[w];
-            const std::size_t end_b = splits[w + 1U];
-            bool ok = true;
-            for (std::size_t b = start_b; b < end_b; ++b) {
-                const std::size_t src_off = b * block_size;
-                const std::size_t size = std::min(block_size, raw.size() - src_off);
-                const std::size_t pos = lane.stripe_out.size();
-                if (pos > payload_budget) { ok = false; break; }
-                lane.stripe_out.resize(pos + 8U + max_block_bound);
-                const std::size_t stored = compress_one(
-                    lane, raw.data() + src_off, size, lane.stripe_out.data() + pos + 8U, max_block_bound);
-                if (!stored) { ok = false; break; }
-                write_be32(lane.stripe_out.data() + pos, static_cast<std::uint32_t>(size));
-                write_be32(lane.stripe_out.data() + pos + 4U, static_cast<std::uint32_t>(stored));
-                lane.stripe_out.resize(pos + 8U + stored);
+            const std::size_t b = 2U + idx;
+            const std::size_t src_off = b * block_size;
+            const std::size_t size = std::min(block_size, raw.size() - src_off);
+            if (lane.stripe_out.size() > payload_budget) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
             }
-            lane_ok[w] = ok;
+            char* scratch = lane.block_scratch.get();
+            const std::size_t stored = compress_one(
+                lane, raw.data() + src_off, size, scratch + 8U, max_block_bound);
+            if (!stored) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            write_be32(scratch, static_cast<std::uint32_t>(size));
+            write_be32(scratch + 4U, static_cast<std::uint32_t>(stored));
+            const std::size_t pos = lane.stripe_out.size();
+            lane.stripe_out.insert(lane.stripe_out.end(), scratch, scratch + 8U + stored);
+            enc_spans[b] = {w, pos, 8U + stored};
         });
 
+        if (failed.load(std::memory_order_acquire)) return {};
         std::size_t total_out = header_bytes;
-        for (unsigned w = 0; w < lane_count; ++w) {
-            if (!lane_ok[w] || state_->lanes[w].stripe_out.size() > budget - total_out) return {};
-            total_out += state_->lanes[w].stripe_out.size();
+        for (std::size_t b = 0; b < total_blocks; ++b) {
+            if (enc_spans[b].len == 0 || enc_spans[b].len > budget - total_out) return {};
+            total_out += enc_spans[b].len;
         }
         if (total_out > budget) return {};
 
@@ -664,12 +698,11 @@ std::optional<CompressedBlocks> BlockCompressor::compress(std::string_view raw,
         if (use_delta) output[dst_off++] = static_cast<char>(channels);
         write_be16(output.data() + dst_off, static_cast<std::uint16_t>(total_blocks));
         dst_off += 2U;
-        for (unsigned w = 0; w < lane_count; ++w) {
-            const auto& s = state_->lanes[w].stripe_out;
-            if (!s.empty()) {
-                std::memcpy(output.data() + dst_off, s.data(), s.size());
-                dst_off += s.size();
-            }
+        for (std::size_t b = 0; b < total_blocks; ++b) {
+            const auto& sp = enc_spans[b];
+            const auto& s = state_->lanes[sp.lane].stripe_out;
+            std::memcpy(output.data() + dst_off, s.data() + sp.offset, sp.len);
+            dst_off += sp.len;
         }
         return CompressedBlocks{std::move(charge), std::move(output), codec};
     }
@@ -874,23 +907,14 @@ bool BlockDecompressor::decompress(std::string_view encoded, std::string& decode
 #endif
     };
 
-    std::array<bool, max_codec_lanes> lane_ok{};
-    state_->workers.run(lane_count, [&](unsigned w) {
-        const std::size_t start_b = (static_cast<std::size_t>(count) * w) / lane_count;
-        const std::size_t end_b = (static_cast<std::size_t>(count) * (w + 1U)) / lane_count;
-        bool ok = true;
-        for (std::size_t i = start_b; i < end_b; ++i) {
-            if (!decode_one(state_->lanes[w], spans[i])) {
-                ok = false;
-                break;
-            }
+    std::atomic<bool> failed{false};
+    state_->workers.run_items(lane_count, count, [&](unsigned w, std::size_t idx) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        if (!decode_one(state_->lanes[w], spans[idx])) {
+            failed.store(true, std::memory_order_relaxed);
         }
-        lane_ok[w] = ok;
     });
-    for (unsigned w = 0; w < lane_count; ++w) {
-        if (!lane_ok[w]) return false;
-    }
-    return true;
+    return !failed.load(std::memory_order_acquire);
 }
 
 std::optional<CompressedBlocks> compress_blocks(std::string_view raw, std::size_t encoded_limit,

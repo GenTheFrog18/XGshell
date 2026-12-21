@@ -288,6 +288,28 @@ WireError SessionCodec::select_chunk(std::uint64_t id, std::string_view& frame) 
     return WireError::None;
 }
 
+WireError SessionCodec::take_chunk(std::uint64_t id, std::string& frame) {
+    if (!transfers_ || local_ != Role::Server) return WireError::MediaNotAdmitted;
+    if (eof_ || reader_.error() != WireError::None) return eof_ ? WireError::InvalidState : reader_.error();
+    if (phase_ == SessionPhase::Stopping || !selected_frame_.empty()) return WireError::InvalidState;
+    if (const auto error = allow(Opcode::Chunk, local_); error != WireError::None) return error;
+    const auto chunk = transfers_->next_chunk(id);
+    if (!chunk) return WireError::MediaNotAdmitted;
+    if (const auto error = transfers_->begin_chunk(*chunk); error != WireError::None) return error;
+    const std::uint32_t payload_size = chunk_prefix_size + chunk->bytes;
+    frame.clear();
+    frame.reserve(header_size + payload_size);
+    frame.append("XGSH", 4);
+    append(frame, std::uint16_t{1});
+    append(frame, static_cast<std::uint16_t>(Opcode::Chunk));
+    append(frame, std::uint32_t{0});
+    append(frame, payload_size);
+    append(frame, chunk->transfer);
+    append(frame, chunk->offset);
+    frame.append(transfers_->active_.at(id).encoded, chunk->offset, chunk->bytes);
+    return transfers_->complete_chunk();
+}
+
 WireError SessionCodec::chunk_written() {
     if (selected_frame_.empty()) return WireError::InvalidState;
     const auto error = transfers_->complete_chunk();

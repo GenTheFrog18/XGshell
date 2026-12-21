@@ -29,6 +29,7 @@ public:
 
     SshResult read(std::string& bytes, Deadline deadline);
     SshResult read_ready(std::string& bytes);
+    SshResult read_into(char* buffer, std::size_t capacity, std::size_t& received);
     SshResult write_ready(std::string_view bytes, std::size_t& written);
     SshResult write_batch_ready(const std::string_view* parts, std::size_t count, std::size_t& written);
     // A failed write leaves the stream unusable for further frames.

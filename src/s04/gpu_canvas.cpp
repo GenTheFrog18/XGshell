@@ -7,8 +7,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <unistd.h>
 #include <utility>
@@ -25,6 +25,12 @@ constexpr GLenum gl_unpack_skip_pixels = 0x0CF4;
 constexpr GLenum gl_rgba8 = 0x8058;
 constexpr GLbitfield gl_map_write_bit = 0x0002;
 constexpr GLbitfield gl_map_invalidate_buffer_bit = 0x0008;
+constexpr GLbitfield gl_map_unsynchronized_bit = 0x0020;
+constexpr GLbitfield gl_map_persistent_bit = 0x0040;
+constexpr GLbitfield gl_map_coherent_bit = 0x0080;
+constexpr GLenum gl_sync_gpu_commands_complete = 0x9117;
+constexpr GLbitfield gl_sync_flush_commands_bit = 0x0001;
+constexpr std::uint64_t sync_timeout_ns = 1000000000ULL;
 
 bool is_software_renderer(std::string_view name) {
     if (name.empty()) return true;
@@ -105,6 +111,20 @@ bool has_hardware_render_node() noexcept {
         }
     }
     return false;
+}
+
+void copy_rect_packed(const QImage& img, unsigned x, unsigned y, unsigned w, unsigned h,
+                      unsigned char* dst) noexcept {
+    const std::size_t row_bytes = static_cast<std::size_t>(w) * 4U;
+    if (x == 0 && static_cast<int>(w) == img.width() &&
+        img.bytesPerLine() == static_cast<qsizetype>(row_bytes)) {
+        std::memcpy(dst, img.constScanLine(static_cast<int>(y)), row_bytes * h);
+        return;
+    }
+    for (unsigned row = 0; row < h; ++row) {
+        const auto* src = img.constScanLine(static_cast<int>(y + row)) + static_cast<std::size_t>(x) * 4U;
+        std::memcpy(dst + static_cast<std::size_t>(row) * row_bytes, src, row_bytes);
+    }
 }
 
 }  // namespace
@@ -193,8 +213,32 @@ void GpuCanvas::trigger_fallback() {
     if (on_fallback_) on_fallback_();
 }
 
+void GpuCanvas::wait_slot_fence(unsigned slot) {
+    if (!pbo_fences_[slot] || !client_wait_sync_ || !delete_sync_) return;
+    (void)client_wait_sync_(pbo_fences_[slot], gl_sync_flush_commands_bit, sync_timeout_ns);
+    delete_sync_(pbo_fences_[slot]);
+    pbo_fences_[slot] = nullptr;
+}
+
 void GpuCanvas::release_gl() {
     if (!gl_ready_) return;
+    for (unsigned i = 0; i < pbo_slots; ++i) {
+        if (pbo_fences_[i] && delete_sync_) {
+            delete_sync_(pbo_fences_[i]);
+            pbo_fences_[i] = nullptr;
+        }
+        if (pbos_[i]) {
+            if (pbo_mapped_[i] && unmap_buffer_) {
+                glBindBuffer(gl_pixel_unpack_buffer, pbos_[i]);
+                (void)unmap_buffer_(gl_pixel_unpack_buffer);
+                glBindBuffer(gl_pixel_unpack_buffer, 0);
+            }
+            glDeleteBuffers(1, &pbos_[i]);
+            pbos_[i] = 0;
+        }
+        pbo_caps_[i] = 0;
+        pbo_mapped_[i] = nullptr;
+    }
     if (texture_) {
         glDeleteTextures(1, &texture_);
         texture_ = 0;
@@ -202,11 +246,6 @@ void GpuCanvas::release_gl() {
     if (vbo_) {
         glDeleteBuffers(1, &vbo_);
         vbo_ = 0;
-    }
-    if (pbos_[0] || pbos_[1]) {
-        glDeleteBuffers(2, pbos_.data());
-        pbos_ = {0, 0};
-        pbo_caps_ = {0, 0};
     }
     if (vao_.isCreated()) vao_.destroy();
     program_.reset();
@@ -221,13 +260,13 @@ void GpuCanvas::initializeGL() {
         return;
     }
     initializeOpenGLFunctions();
-    const bool gles = ctx->isOpenGLES();
-    core_profile_ = !gles && ctx->format().profile() == QSurfaceFormat::CoreProfile;
-    pbo_supported_ = !gles || ctx->format().majorVersion() >= 3;
+    gles_ = ctx->isOpenGLES();
+    core_profile_ = !gles_ && ctx->format().profile() == QSurfaceFormat::CoreProfile;
+    pbo_supported_ = !gles_ || ctx->format().majorVersion() >= 3;
 
     program_ = std::make_unique<QOpenGLShaderProgram>();
-    if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, vertex_shader_source(core_profile_, gles)) ||
-        !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, fragment_shader_source(core_profile_, gles))) {
+    if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, vertex_shader_source(core_profile_, gles_)) ||
+        !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, fragment_shader_source(core_profile_, gles_))) {
         trigger_fallback();
         return;
     }
@@ -272,27 +311,135 @@ void GpuCanvas::initializeGL() {
     glBindTexture(GL_TEXTURE_2D, 0);
 
     if (pbo_supported_) {
-        glGenBuffers(2, pbos_.data());
+        glGenBuffers(static_cast<GLsizei>(pbo_slots), pbos_.data());
         const auto raw_map = ctx->getProcAddress("glMapBufferRange");
         const auto raw_unmap = ctx->getProcAddress("glUnmapBuffer");
         if (raw_map && raw_unmap) {
             std::memcpy(&map_buffer_range_, &raw_map, sizeof(map_buffer_range_));
             std::memcpy(&unmap_buffer_, &raw_unmap, sizeof(unmap_buffer_));
         }
+        const auto fmt = ctx->format();
+        const bool has_storage_ext = (!gles_ && ((fmt.majorVersion() > 4) ||
+            (fmt.majorVersion() == 4 && fmt.minorVersion() >= 4) ||
+            ctx->hasExtension(QByteArrayLiteral("GL_ARB_buffer_storage")))) ||
+            (gles_ && ctx->hasExtension(QByteArrayLiteral("GL_EXT_buffer_storage")));
+        const auto raw_storage = has_storage_ext
+            ? ctx->getProcAddress(gles_ ? "glBufferStorageEXT" : "glBufferStorage") : nullptr;
+        const auto raw_fence = ctx->getProcAddress("glFenceSync");
+        const auto raw_wait = ctx->getProcAddress("glClientWaitSync");
+        const auto raw_del = ctx->getProcAddress("glDeleteSync");
+        if (raw_storage && raw_fence && raw_wait && raw_del && map_buffer_range_ && unmap_buffer_) {
+            std::memcpy(&buffer_storage_, &raw_storage, sizeof(buffer_storage_));
+            std::memcpy(&fence_sync_, &raw_fence, sizeof(fence_sync_));
+            std::memcpy(&client_wait_sync_, &raw_wait, sizeof(client_wait_sync_));
+            std::memcpy(&delete_sync_, &raw_del, sizeof(delete_sync_));
+            persistent_pbo_ = true;
+        }
     }
     gl_ready_ = true;
     full_upload_ = image_ && !image_->isNull();
 }
 
-void GpuCanvas::upload_rect(const QImage& img, unsigned x, unsigned y, unsigned w, unsigned h, bool full) {
+bool GpuCanvas::ensure_persistent_slot(unsigned slot, std::size_t needed) {
+    if (!persistent_pbo_ || needed == 0) return false;
+    wait_slot_fence(slot);
+    if (pbo_mapped_[slot] && pbo_caps_[slot] >= needed) return true;
+    if (pbos_[slot]) {
+        if (pbo_mapped_[slot]) {
+            glBindBuffer(gl_pixel_unpack_buffer, pbos_[slot]);
+            (void)unmap_buffer_(gl_pixel_unpack_buffer);
+            glBindBuffer(gl_pixel_unpack_buffer, 0);
+            pbo_mapped_[slot] = nullptr;
+        }
+        glDeleteBuffers(1, &pbos_[slot]);
+        pbos_[slot] = 0;
+        pbo_caps_[slot] = 0;
+    }
+    const std::size_t alloc_bytes = std::max<std::size_t>(needed, 262144U);
+    glGenBuffers(1, &pbos_[slot]);
+    if (!pbos_[slot]) return false;
+    glBindBuffer(gl_pixel_unpack_buffer, pbos_[slot]);
+    const GLbitfield flags = gl_map_write_bit | gl_map_persistent_bit | gl_map_coherent_bit;
+    buffer_storage_(gl_pixel_unpack_buffer, static_cast<GLsizeiptr>(alloc_bytes), nullptr, flags);
+    auto* ptr = static_cast<unsigned char*>(
+        map_buffer_range_(gl_pixel_unpack_buffer, 0, static_cast<GLsizeiptr>(alloc_bytes), flags));
+    glBindBuffer(gl_pixel_unpack_buffer, 0);
+    if (!ptr) {
+        glDeleteBuffers(1, &pbos_[slot]);
+        pbos_[slot] = 0;
+        for (unsigned i = 0; i < pbo_slots; ++i) {
+            if (pbo_fences_[i] && delete_sync_) {
+                delete_sync_(pbo_fences_[i]);
+                pbo_fences_[i] = nullptr;
+            }
+            if (pbo_mapped_[i] && pbos_[i]) {
+                glBindBuffer(gl_pixel_unpack_buffer, pbos_[i]);
+                (void)unmap_buffer_(gl_pixel_unpack_buffer);
+                glBindBuffer(gl_pixel_unpack_buffer, 0);
+                pbo_mapped_[i] = nullptr;
+            }
+            if (pbos_[i]) {
+                glDeleteBuffers(1, &pbos_[i]);
+                pbos_[i] = 0;
+            }
+            pbo_caps_[i] = 0;
+        }
+        persistent_pbo_ = false;
+        glGenBuffers(static_cast<GLsizei>(pbo_slots), pbos_.data());
+        return false;
+    }
+    pbo_mapped_[slot] = ptr;
+    pbo_caps_[slot] = alloc_bytes;
+    return true;
+}
+
+bool GpuCanvas::upload_persistent_batch(const QImage& img, const std::vector<RegionRect>& rects, bool full) {
+    std::size_t total = 0;
+    for (const auto& r : rects) {
+        total += static_cast<std::size_t>(r.width) * 4U * r.height;
+    }
+    if (total == 0) return true;
+    const unsigned slot = pbo_index_;
+    if (!ensure_persistent_slot(slot, total)) return false;
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    if (!gles_) {
+        glPixelStorei(gl_unpack_row_length, 0);
+        glPixelStorei(gl_unpack_skip_pixels, 0);
+        glPixelStorei(gl_unpack_skip_rows, 0);
+    }
+    glBindBuffer(gl_pixel_unpack_buffer, pbos_[slot]);
+    std::size_t offset = 0;
+    for (const auto& r : rects) {
+        const std::size_t bytes = static_cast<std::size_t>(r.width) * 4U * r.height;
+        copy_rect_packed(img, r.x, r.y, r.width, r.height, pbo_mapped_[slot] + offset);
+        const void* pbo_ptr = reinterpret_cast<const void*>(offset);
+        if (full && img.size() != tex_size_) {
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(gl_rgba8), static_cast<GLsizei>(r.width),
+                         static_cast<GLsizei>(r.height), 0, gl_bgra, GL_UNSIGNED_BYTE, pbo_ptr);
+            tex_size_ = img.size();
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(r.x), static_cast<GLint>(r.y),
+                            static_cast<GLsizei>(r.width), static_cast<GLsizei>(r.height),
+                            gl_bgra, GL_UNSIGNED_BYTE, pbo_ptr);
+        }
+        offset += bytes;
+    }
+    glBindBuffer(gl_pixel_unpack_buffer, 0);
+    pbo_fences_[slot] = fence_sync_(gl_sync_gpu_commands_complete, 0);
+    pbo_index_ = (pbo_index_ + 1U) % pbo_slots;
+    return true;
+}
+
+void GpuCanvas::upload_rect_fallback(const QImage& img, unsigned x, unsigned y,
+                                     unsigned w, unsigned h, bool full) {
     const std::size_t row_bytes = static_cast<std::size_t>(w) * 4U;
     const std::size_t total = row_bytes * h;
     const bool packed_source = (x == 0 && static_cast<int>(w) == img.width() &&
                                 img.bytesPerLine() == static_cast<qsizetype>(row_bytes));
 
-    const unsigned char* upload_ptr = img.constBits();
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    if (!QOpenGLContext::currentContext()->isOpenGLES()) {
+    if (!gles_) {
         glPixelStorei(gl_unpack_row_length, 0);
         glPixelStorei(gl_unpack_skip_pixels, 0);
         glPixelStorei(gl_unpack_skip_rows, 0);
@@ -304,26 +451,19 @@ void GpuCanvas::upload_rect(const QImage& img, unsigned x, unsigned y, unsigned 
         // Orphan PBO to avoid CPU stalls on in-flight GPU DMA.
         glBufferData(gl_pixel_unpack_buffer, static_cast<GLsizeiptr>(total), nullptr, gl_stream_draw);
         bool mapped_ok = false;
-        if (!packed_source && map_buffer_range_ && unmap_buffer_) {
+        if (map_buffer_range_ && unmap_buffer_) {
             if (auto* dma = static_cast<unsigned char*>(
                     map_buffer_range_(gl_pixel_unpack_buffer, 0, static_cast<GLsizeiptr>(total),
-                                      gl_map_write_bit | gl_map_invalidate_buffer_bit))) {
-                for (unsigned row = 0; row < h; ++row) {
-                    const auto* src = img.constScanLine(static_cast<int>(y + row)) +
-                                      static_cast<std::size_t>(x) * 4U;
-                    std::memcpy(dma + static_cast<std::size_t>(row) * row_bytes, src, row_bytes);
-                }
+                                      gl_map_write_bit | gl_map_invalidate_buffer_bit | gl_map_unsynchronized_bit))) {
+                copy_rect_packed(img, x, y, w, h, dma);
                 mapped_ok = unmap_buffer_(gl_pixel_unpack_buffer) != GL_FALSE;
             }
         }
         if (!mapped_ok) {
+            const unsigned char* upload_ptr = img.constBits();
             if (!packed_source) {
                 pack_buf_.resize(total);
-                for (unsigned row = 0; row < h; ++row) {
-                    const auto* src = img.constScanLine(static_cast<int>(y + row)) +
-                                      static_cast<std::size_t>(x) * 4U;
-                    std::memcpy(pack_buf_.data() + static_cast<std::size_t>(row) * row_bytes, src, row_bytes);
-                }
+                copy_rect_packed(img, x, y, w, h, pack_buf_.data());
                 upload_ptr = pack_buf_.data();
             }
             glBufferSubData(gl_pixel_unpack_buffer, 0, static_cast<GLsizeiptr>(total), upload_ptr);
@@ -339,16 +479,17 @@ void GpuCanvas::upload_rect(const QImage& img, unsigned x, unsigned y, unsigned 
                             gl_bgra, GL_UNSIGNED_BYTE, nullptr);
         }
         glBindBuffer(gl_pixel_unpack_buffer, 0);
-        pbo_index_ = (pbo_index_ + 1U) & 1U;
+        pbo_index_ = (pbo_index_ + 1U) % pbo_slots;
         return;
     }
 
-    if (!packed_source) {
+    const unsigned char* upload_ptr = img.constBits();
+    if (!packed_source && !gles_ && (img.bytesPerLine() % 4) == 0) {
+        glPixelStorei(gl_unpack_row_length, static_cast<GLint>(img.bytesPerLine() / 4));
+        upload_ptr = img.constScanLine(static_cast<int>(y)) + static_cast<std::size_t>(x) * 4U;
+    } else if (!packed_source) {
         pack_buf_.resize(total);
-        for (unsigned row = 0; row < h; ++row) {
-            const auto* src = img.constScanLine(static_cast<int>(y + row)) + static_cast<std::size_t>(x) * 4U;
-            std::memcpy(pack_buf_.data() + static_cast<std::size_t>(row) * row_bytes, src, row_bytes);
-        }
+        copy_rect_packed(img, x, y, w, h, pack_buf_.data());
         upload_ptr = pack_buf_.data();
     }
 
@@ -361,19 +502,25 @@ void GpuCanvas::upload_rect(const QImage& img, unsigned x, unsigned y, unsigned 
                         static_cast<GLsizei>(w), static_cast<GLsizei>(h),
                         gl_bgra, GL_UNSIGNED_BYTE, upload_ptr);
     }
+    if (!gles_) glPixelStorei(gl_unpack_row_length, 0);
 }
 
 void GpuCanvas::upload_texture() {
     if (!image_ || image_->isNull()) return;
     glBindTexture(GL_TEXTURE_2D, texture_);
     if (full_upload_ || image_->size() != tex_size_) {
-        upload_rect(*image_, 0, 0, static_cast<unsigned>(image_->width()),
-                    static_cast<unsigned>(image_->height()), true);
+        const RegionRect full_rect{0, 0, static_cast<unsigned>(image_->width()),
+                                   static_cast<unsigned>(image_->height()), 0};
+        if (!persistent_pbo_ || !upload_persistent_batch(*image_, {full_rect}, true)) {
+            upload_rect_fallback(*image_, full_rect.x, full_rect.y, full_rect.width, full_rect.height, true);
+        }
         full_upload_ = false;
         pending_rects_.clear();
     } else if (!pending_rects_.empty()) {
-        for (const auto& r : pending_rects_) {
-            upload_rect(*image_, r.x, r.y, r.width, r.height, false);
+        if (!persistent_pbo_ || !upload_persistent_batch(*image_, pending_rects_, false)) {
+            for (const auto& r : pending_rects_) {
+                upload_rect_fallback(*image_, r.x, r.y, r.width, r.height, false);
+            }
         }
         pending_rects_.clear();
     }
@@ -382,9 +529,9 @@ void GpuCanvas::upload_texture() {
 
 void GpuCanvas::paintGL() {
     if (!gl_ready_ || failed_) return;
-    const qreal dpr = devicePixelRatioF();
-    const int fb_w = std::max(1, static_cast<int>(width() * dpr));
-    const int fb_h = std::max(1, static_cast<int>(height() * dpr));
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+    const int fb_w = std::max(1, static_cast<int>(std::lround(width() * dpr)));
+    const int fb_h = std::max(1, static_cast<int>(std::lround(height() * dpr)));
     glViewport(0, 0, fb_w, fb_h);
     glClearColor(0.0f, 0.0f, 0.0f, translucent_ ? 0.0f : 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -393,11 +540,11 @@ void GpuCanvas::paintGL() {
     upload_texture();
 
     const QSize src = image_->size();
-    const QSize fitted = src.scaled(size(), Qt::KeepAspectRatio);
-    const int vx = static_cast<int>(((width() - fitted.width()) / 2) * dpr);
-    const int vw = std::max(1, static_cast<int>(fitted.width() * dpr));
-    const int vh = std::max(1, static_cast<int>(fitted.height() * dpr));
-    const int vy = fb_h - static_cast<int>(((height() - fitted.height()) / 2) * dpr) - vh;
+    const QSize fitted = src.scaled(QSize(fb_w, fb_h), Qt::KeepAspectRatio);
+    const int vw = std::max(1, fitted.width());
+    const int vh = std::max(1, fitted.height());
+    const int vx = (fb_w - vw) / 2;
+    const int vy = (fb_h - vh) / 2;
     glViewport(vx, vy, vw, vh);
 
     const bool integer_scale = src.width() > 0 && src.height() > 0 &&

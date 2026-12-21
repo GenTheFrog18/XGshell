@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <thread>
@@ -243,7 +244,9 @@ void exercise_input(Display* display, Window window, const fs::path& runtime, co
         const auto end = Clock::now() + 5s;
         do {
             std::ifstream events(runtime / "events");
-            observed.assign(std::istreambuf_iterator<char>(events), {});
+            std::ostringstream buf;
+            buf << events.rdbuf();
+            observed = buf.str();
             if (observed.find(expected) != std::string::npos) return;
             std::this_thread::sleep_for(20ms);
         } while (Clock::now() < end);
@@ -497,7 +500,9 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
                     const auto until = Clock::now() + 6s;
                     while (!fs::exists(source) && Clock::now() < until) std::this_thread::sleep_for(15ms);
                     std::ifstream read(source, std::ios::binary);
-                    const std::string remote{std::istreambuf_iterator<char>(read), {}};
+                    std::ostringstream rbuf;
+                    rbuf << read.rdbuf();
+                    const std::string remote = rbuf.str();
                     check(remote.size() == 1100U * 720U * 3U, "complete independent reference");
                     while (Clock::now() < until && !pixels_match(draw.get(), found, remote)) {
                         std::this_thread::sleep_for(20ms);
@@ -550,7 +555,9 @@ void loopback(const char* self, const char* config, const char* runtime, std::st
                 const auto convergence = Clock::now() + 6s;
                 while (!fs::exists(reference) && Clock::now() < convergence) std::this_thread::sleep_for(20ms);
                 std::ifstream input(reference, std::ios::binary);
-                const std::string expected{std::istreambuf_iterator<char>(input), {}};
+                std::ostringstream ibuf;
+                ibuf << input.rdbuf();
+                const std::string expected = ibuf.str();
                 check(expected.size() == 1100U * 720U * 3U, "cohort received independent reference");
                 while (Clock::now() < convergence && !pixels_match(draw.get(), found, expected)) {
                     std::this_thread::sleep_for(20ms);

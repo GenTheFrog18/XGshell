@@ -262,8 +262,8 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height, unsigned dep
                                  std::to_string(height) + "x" + std::to_string(depth);
     OwnedProcess child{-1, -1, 0, ProcessKind::Xvfb, "Xvfb"};
     const bool launched = spawn_child(
-        child, {"Xvfb", "-displayfd", "3", "-screen", "0", geometry, "-auth",
-                resources_.xauthority, "-nolisten", "tcp", "-noreset"},
+        child, {"Xvfb", "-displayfd", "3", "-screen", "0", geometry, "+extension", "RANDR",
+                "-auth", resources_.xauthority, "-nolisten", "tcp", "-noreset"},
         {{"XAUTHORITY", resources_.xauthority}}, log_fd, display_pipe[1], error);
     ::close(display_pipe[1]);
     if (!launched) {

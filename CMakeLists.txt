@@ -46,16 +46,16 @@ target_compile_definitions(xgshell_warnings INTERFACE
 target_compile_options(xgshell_warnings INTERFACE
     -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wformat-security -Wundef -Wnull-dereference
     -Wdouble-promotion -Wimplicit-fallthrough -Wcast-align=strict -Wnon-virtual-dtor -Woverloaded-virtual
+    -fPIC
     $<$<CXX_COMPILER_ID:GNU>:-Wlogical-op -Wduplicated-cond -Wduplicated-branches>
     $<$<BOOL:${XGSHELL_WERROR}>:-Werror>
     $<$<CONFIG:Release>:-fstack-protector-strong -fstack-clash-protection -ftrivial-auto-var-init=pattern>
-    $<$<AND:$<CONFIG:Release>,$<NOT:$<BOOL:${XGSHELL_SANITIZERS}>>>:-fPIE>
-    $<$<BOOL:${XGSHELL_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -fno-pie>
+    $<$<BOOL:${XGSHELL_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all>
 )
 target_link_options(xgshell_warnings INTERFACE
     $<$<CONFIG:Release>:-Wl,-z,relro -Wl,-z,now>
-    $<$<AND:$<CONFIG:Release>,$<NOT:$<BOOL:${XGSHELL_SANITIZERS}>>>:-pie>
-    $<$<BOOL:${XGSHELL_SANITIZERS}>:-fsanitize=address,undefined -no-pie>
+    $<$<AND:$<CONFIG:Release>,$<NOT:$<BOOL:${XGSHELL_SANITIZERS}>>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>>:-pie>
+    $<$<BOOL:${XGSHELL_SANITIZERS}>:-fsanitize=address,undefined>
 )
 
 find_program(XGSHELL_CPPCHECK_EXE NAMES cppcheck)

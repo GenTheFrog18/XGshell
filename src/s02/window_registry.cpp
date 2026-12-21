@@ -30,6 +30,8 @@ std::string to_string(RemoteType value) {
     case RemoteType::Menu: return "MENU";
     case RemoteType::PopupMenu: return "POPUP_MENU";
     case RemoteType::DropdownMenu: return "DROPDOWN_MENU";
+    case RemoteType::Combo: return "COMBO";
+    case RemoteType::Dnd: return "DND";
     case RemoteType::Tooltip: return "TOOLTIP";
     case RemoteType::Splash: return "SPLASH";
     case RemoteType::Dock: return "DOCK";
@@ -93,26 +95,55 @@ WindowRole WindowRegistry::classify(const WindowObservation& observation) {
         switch (observation.type) {
         case RemoteType::PopupMenu:
         case RemoteType::DropdownMenu:
+        case RemoteType::Menu:
+        case RemoteType::Combo:
+        case RemoteType::Dnd:
+        case RemoteType::Utility:
+        case RemoteType::Toolbar:
+        case RemoteType::Dialog:
+        case RemoteType::Normal:
             return WindowRole::Popup;
         case RemoteType::Tooltip:
             return WindowRole::Tooltip;
-        default:
-            // skip untyped override-redirect windows until confirmed
+        case RemoteType::Splash:
+            return WindowRole::Splash;
+        case RemoteType::Dock:
+        case RemoteType::Desktop:
+        case RemoteType::Notification:
             return WindowRole::Unknown;
+        case RemoteType::Unknown:
+            // Treat visible untyped override-redirect surfaces (browser menus and extensions) as popups.
+            return (observation.mapped && observation.geometry.width >= 2 && observation.geometry.height >= 2)
+                ? WindowRole::Popup : WindowRole::Unknown;
         }
+        return WindowRole::Unknown;
     }
 
     if (!observation.in_client_list) {
+        if (observation.mapped && observation.geometry.width >= 2 && observation.geometry.height >= 2) {
+            switch (observation.type) {
+            case RemoteType::PopupMenu:
+            case RemoteType::DropdownMenu:
+            case RemoteType::Combo:
+            case RemoteType::Dnd:
+                return WindowRole::Popup;
+            case RemoteType::Tooltip:
+                return WindowRole::Tooltip;
+            default:
+                break;
+            }
+        }
         return WindowRole::Unknown;
     }
 
     switch (observation.type) {
     case RemoteType::Dialog: return WindowRole::Dialog;
     case RemoteType::Utility: return WindowRole::Utility;
-    case RemoteType::Toolbar: return WindowRole::Toolbar;
+    case RemoteType::Toolbar:
+    case RemoteType::Dock:
+        return WindowRole::Toolbar;
     case RemoteType::Menu: return WindowRole::TearOffMenu;
     case RemoteType::Splash: return WindowRole::Splash;
-    case RemoteType::Dock:
     case RemoteType::Desktop:
     case RemoteType::Notification:
         return WindowRole::Unknown;
@@ -120,6 +151,8 @@ WindowRole WindowRegistry::classify(const WindowObservation& observation) {
     case RemoteType::Normal:
     case RemoteType::PopupMenu:
     case RemoteType::DropdownMenu:
+    case RemoteType::Combo:
+    case RemoteType::Dnd:
     case RemoteType::Tooltip:
         return WindowRole::Normal;
     }

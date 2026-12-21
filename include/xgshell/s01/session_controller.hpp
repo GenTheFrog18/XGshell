@@ -41,6 +41,9 @@ public:
     void transport_lost(bool can_report, Deadline now);
     std::string_view outgoing() const;
     std::size_t outgoing_batch(std::string_view* parts, std::size_t max_parts) const;
+    bool can_batch_control() const noexcept {
+        return selected_media_.empty() && output_.size() < 16 && queued_bytes_ < 65536;
+    }
     void written(std::size_t bytes, Deadline now);
     void written_batch(std::size_t bytes, Deadline now);
     const std::optional<protocol::LaunchRequest>& launch() const { return launch_; }

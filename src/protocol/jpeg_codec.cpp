@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -22,7 +24,7 @@ namespace {
 constexpr unsigned max_jpeg_lanes = 4;
 constexpr unsigned min_parallel_height = 480;
 
-// Bounded worker pool reused across 1080p/4K motion frames to avoid thread creation cost.
+// Dynamic work-stealing pool reused across 1080p/4K motion frames without preemption stalls.
 class JpegPool {
 public:
     JpegPool() noexcept {
@@ -34,6 +36,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_ = true;
+            active_job_.reset();
             ++gen_;
         }
         cv_.notify_all();
@@ -49,58 +52,80 @@ public:
             fn(0);
             return;
         }
-        const unsigned need = lanes - 1U;
-        while (threads_.size() < need) {
-            const unsigned id = static_cast<unsigned>(threads_.size()) + 1U;
-            threads_.emplace_back([this, id] { loop(id); });
+        std::unique_lock<std::mutex> call_lock(call_mutex_, std::try_to_lock);
+        if (!call_lock.owns_lock()) {
+            for (unsigned i = 0; i < lanes; ++i) fn(i);
+            return;
         }
-        const auto thunk = [](void* ctx, unsigned lane) { (*static_cast<Fn*>(ctx))(lane); };
+        const unsigned need = std::min(lanes, max_lanes_) - 1U;
+        while (threads_.size() < need) {
+            threads_.emplace_back([this] { loop(); });
+        }
+        auto job = std::make_shared<WorkItem>();
+        job->total = lanes;
+        job->pending.store(lanes, std::memory_order_relaxed);
+        job->exec = [](void* ctx, unsigned idx) { (*static_cast<Fn*>(ctx))(idx); };
+        job->ctx = &fn;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            fn_ = thunk;
-            ctx_ = &fn;
-            active_ = need;
-            remaining_ = need;
+            active_job_ = job;
             ++gen_;
         }
         cv_.notify_all();
-        fn(0);
-        std::unique_lock<std::mutex> lock(mutex_);
-        done_cv_.wait(lock, [&] { return remaining_ == 0; });
+        drain(*job);
+        if (job->pending.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lock(done_mutex_);
+            done_cv_.wait(lock, [&] { return job->pending.load(std::memory_order_acquire) == 0; });
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            active_job_.reset();
+        }
     }
 
 private:
-    void loop(unsigned lane) {
+    struct WorkItem {
+        std::atomic<unsigned> next{0};
+        std::atomic<unsigned> pending{0};
+        unsigned total = 0;
+        void (*exec)(void*, unsigned) = nullptr;
+        void* ctx = nullptr;
+    };
+
+    void drain(WorkItem& job) {
+        for (;;) {
+            const unsigned idx = job.next.fetch_add(1U, std::memory_order_acq_rel);
+            if (idx >= job.total) return;
+            job.exec(job.ctx, idx);
+            if (job.pending.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+                std::lock_guard<std::mutex> lock(done_mutex_);
+                done_cv_.notify_one();
+            }
+        }
+    }
+
+    void loop() {
         std::size_t seen = 0;
         for (;;) {
-            void (*task)(void*, unsigned) = nullptr;
-            void* ctx = nullptr;
+            std::shared_ptr<WorkItem> job;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait(lock, [&] { return gen_ != seen; });
                 seen = gen_;
                 if (stop_) return;
-                if (lane <= active_) {
-                    task = fn_;
-                    ctx = ctx_;
-                }
+                job = active_job_;
             }
-            if (task) {
-                task(ctx, lane);
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (--remaining_ == 0) done_cv_.notify_one();
-            }
+            if (job) drain(*job);
         }
     }
 
+    std::mutex call_mutex_;
     std::mutex mutex_;
+    std::mutex done_mutex_;
     std::condition_variable cv_;
     std::condition_variable done_cv_;
     std::vector<std::thread> threads_;
-    void (*fn_)(void*, unsigned) = nullptr;
-    void* ctx_ = nullptr;
-    unsigned active_ = 0;
-    unsigned remaining_ = 0;
+    std::shared_ptr<WorkItem> active_job_;
     unsigned max_lanes_ = 1;
     std::size_t gen_ = 0;
     bool stop_ = false;

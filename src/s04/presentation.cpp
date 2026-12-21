@@ -6,6 +6,7 @@
 #include <QMenu>
 #include <QPointer>
 #include <QRegion>
+#include <QScreen>
 #include <QShortcut>
 #include <QTimer>
 #include <QMouseEvent>
@@ -18,6 +19,8 @@
 #include <QWindow>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -53,8 +56,12 @@ Qt::WindowFlags flags(SurfaceRole role) {
     case SurfaceRole::Dialog: return Qt::Dialog;
     case SurfaceRole::Tool: return Qt::Tool;
     case SurfaceRole::Popup:
+        return Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowStaysOnTopHint;
     case SurfaceRole::Tooltip:
-    case SurfaceRole::Splash: return Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus;
+        return Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus |
+               Qt::WindowTransparentForInput | Qt::WindowStaysOnTopHint;
+    case SurfaceRole::Splash:
+        return Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus;
     }
     return Qt::Window;
 }
@@ -145,43 +152,63 @@ void rgba32_row_to_argb32_ssse3(const unsigned char* src, unsigned char* dst, un
 }
 #endif
 
-void rgb24_row_to_rgb32(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+void rgb24_rect_to_rgb32(const unsigned char* src, std::size_t src_stride,
+                         unsigned char* dst, std::size_t dst_stride,
+                         unsigned width, unsigned height) noexcept {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
     static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
     if (has_avx2) {
-        rgb24_row_to_rgb32_avx2(src, dst, width);
+        for (unsigned y = 0; y < height; ++y) {
+            rgb24_row_to_rgb32_avx2(src + y * src_stride, dst + y * dst_stride, width);
+        }
         return;
     }
     if (has_ssse3) {
-        rgb24_row_to_rgb32_ssse3(src, dst, width);
+        for (unsigned y = 0; y < height; ++y) {
+            rgb24_row_to_rgb32_ssse3(src + y * src_stride, dst + y * dst_stride, width);
+        }
         return;
     }
 #endif
-    for (unsigned x = 0; x < width; ++x, src += 3, dst += 4) {
-        const QRgb px = qRgb(src[0], src[1], src[2]);
-        std::memcpy(dst, &px, 4);
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* s = src + y * src_stride;
+        auto* d = dst + y * dst_stride;
+        for (unsigned x = 0; x < width; ++x, s += 3, d += 4) {
+            const QRgb px = qRgb(s[0], s[1], s[2]);
+            std::memcpy(d, &px, 4);
+        }
     }
 }
 
-void rgba32_row_to_argb32(const unsigned char* src, unsigned char* dst, unsigned width) noexcept {
+void rgba32_rect_to_argb32(const unsigned char* src, std::size_t src_stride,
+                           unsigned char* dst, std::size_t dst_stride,
+                           unsigned width, unsigned height) noexcept {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
     defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
     static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
     if (has_avx2) {
-        rgba32_row_to_argb32_avx2(src, dst, width);
+        for (unsigned y = 0; y < height; ++y) {
+            rgba32_row_to_argb32_avx2(src + y * src_stride, dst + y * dst_stride, width);
+        }
         return;
     }
     if (has_ssse3) {
-        rgba32_row_to_argb32_ssse3(src, dst, width);
+        for (unsigned y = 0; y < height; ++y) {
+            rgba32_row_to_argb32_ssse3(src + y * src_stride, dst + y * dst_stride, width);
+        }
         return;
     }
 #endif
-    for (unsigned x = 0; x < width; ++x, src += 4, dst += 4) {
-        const QRgb px = qRgba(src[0], src[1], src[2], src[3]);
-        std::memcpy(dst, &px, 4);
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* s = src + y * src_stride;
+        auto* d = dst + y * dst_stride;
+        for (unsigned x = 0; x < width; ++x, s += 4, d += 4) {
+            const QRgb px = qRgba(s[0], s[1], s[2], s[3]);
+            std::memcpy(d, &px, 4);
+        }
     }
 }
 
@@ -271,13 +298,15 @@ private:
 
 class SurfaceWidget final : public QWidget {
 public:
-    SurfaceWidget(SurfaceRole role, bool show_damage, bool use_gpu, std::function<void()> close)
-        : QWidget(nullptr, flags(role)), close_(std::move(close)) {
+    SurfaceWidget(SurfaceRole role, bool show_damage, bool use_gpu, ScaleMode scale_mode,
+                  protocol::Profile profile, std::function<void()> close)
+        : QWidget(nullptr, flags(role)), scale_mode_(scale_mode), profile_(profile), close_(std::move(close)) {
         if (show_damage) damage_ = std::make_unique<DamageHighlights>(*this);
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_ShowWithoutActivating);
         if (!ordinary(role)) {
             setAttribute(Qt::WA_TranslucentBackground);
+            setFocusPolicy(Qt::NoFocus);
         } else {
             setAttribute(Qt::WA_OpaquePaintEvent);
             setAttribute(Qt::WA_NoSystemBackground);
@@ -302,19 +331,37 @@ public:
         if (damage_) damage_->clear();
         if (refreshing_) refresh_status("refresh canceled", false);
         if (suppress && !isMinimized()) hide();
-        Backing previous;
-        std::swap(backing_, previous);
-        if (gpu_active_ && gpu_) gpu_->clear_frame();
-        else update();
+        // Keep the last frame stretched during active resizes to avoid black flashing.
+        if (suppress) {
+            Backing previous;
+            std::swap(backing_, previous);
+            if (gpu_active_ && gpu_) gpu_->clear_frame();
+            else update();
+        } else {
+            if (gpu_active_ && gpu_) gpu_->update();
+            else update();
+        }
     }
     void accept(Backing content) {
         // Swap charge and QImage together so old pixels stay charged until freed.
         std::swap(backing_, content);
+        remote_size_ = backing_.image.size();
         if (!initial_size_) {
-            remote_size_ = backing_.image.size();
-            resize(backing_.image.size());
+            const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+            QSize initial(std::max(1, static_cast<int>(std::lround(remote_size_.width() / dpr))),
+                          std::max(1, static_cast<int>(std::lround(remote_size_.height() / dpr))));
+            if (ordinary(target_.role)) {
+                if (const QScreen* sc = screen() ? screen() : QGuiApplication::primaryScreen()) {
+                    const QSize avail = sc->availableGeometry().size();
+                    if (!avail.isEmpty()) {
+                        initial = initial.boundedTo(avail);
+                    }
+                }
+            }
+            resize(initial);
             initial_size_ = true;
         }
+        if (!ordinary(target_.role) && anchor_) apply_anchor_geometry();
         if (!isVisible()) show();
         if (damage_) damage_->add(viewport(), backing_.image.size(), {});
         if (gpu_active_ && gpu_) {
@@ -325,33 +372,60 @@ public:
         }
     }
     const protocol::Reservation& charge() const { return backing_.charge; }
+    QImage* reusable_image(int w, int h, QImage::Format fmt) noexcept {
+        if (backing_.image.isNull() || backing_.image.width() != w ||
+            backing_.image.height() != h || backing_.image.format() != fmt) {
+            return nullptr;
+        }
+        return &backing_.image;
+    }
+    void notify_full_inplace() {
+        remote_size_ = backing_.image.size();
+        if (!ordinary(target_.role) && anchor_) apply_anchor_geometry();
+        if (!isVisible()) show();
+        if (damage_) damage_->add(viewport(), backing_.image.size(), {});
+        if (gpu_active_ && gpu_) {
+            gpu_->setGeometry(rect());
+            gpu_->set_frame(&backing_.image, true, {});
+        } else {
+            update();
+        }
+    }
+    QSize image_size() const noexcept { return backing_.image.size(); }
+    QSize remote_size() const noexcept { return remote_size_; }
     void apply(const FullFrame& frame, std::string_view bytes, unsigned channels) {
         const auto box = viewport();
         const auto img_size = backing_.image.size();
         QRegion dirty;
+        const bool single = frame.regions.size() == 1;
+        QRect single_dirty;
+        const std::size_t dst_stride = static_cast<std::size_t>(backing_.image.bytesPerLine());
         for (const auto& rect : frame.regions) {
-            for (unsigned row = 0; row < rect.height; ++row) {
-                auto* target = backing_.image.scanLine(static_cast<int>(rect.y + row)) + rect.x * 4;
-                if (channels == 3) {
-                    rgb24_row_to_rgb32(reinterpret_cast<const unsigned char*>(bytes.data()), target, rect.width);
-                } else {
-                    rgba32_row_to_argb32(reinterpret_cast<const unsigned char*>(bytes.data()), target, rect.width);
-                }
-                bytes.remove_prefix(rect.stride);
+            auto* target = backing_.image.scanLine(static_cast<int>(rect.y)) + static_cast<std::size_t>(rect.x) * 4U;
+            const auto* src = reinterpret_cast<const unsigned char*>(bytes.data());
+            if (channels == 3) {
+                rgb24_rect_to_rgb32(src, rect.stride, target, dst_stride, rect.width, rect.height);
+            } else {
+                rgba32_rect_to_argb32(src, rect.stride, target, dst_stride, rect.width, rect.height);
             }
+            bytes.remove_prefix(static_cast<std::size_t>(rect.stride) * rect.height);
             if (!box.isEmpty() && !img_size.isEmpty()) {
                 const auto left = qint64(rect.x) * box.width() / img_size.width();
                 const auto top = qint64(rect.y) * box.height() / img_size.height();
                 const auto right = (qint64(rect.x + rect.width) * box.width() - 1) / img_size.width();
                 const auto bottom = (qint64(rect.y + rect.height) * box.height() - 1) / img_size.height();
-                dirty += QRect(QPoint(static_cast<int>(left), static_cast<int>(top)),
-                               QPoint(static_cast<int>(right), static_cast<int>(bottom)))
-                             .translated(box.topLeft()).adjusted(-2, -2, 2, 2);
+                const QRect r = QRect(QPoint(static_cast<int>(left), static_cast<int>(top)),
+                                      QPoint(static_cast<int>(right), static_cast<int>(bottom)))
+                                    .translated(box.topLeft()).adjusted(-2, -2, 2, 2);
+                if (single) single_dirty = r;
+                else dirty += r;
             }
         }
         if (damage_) damage_->add(box, img_size, frame.regions);
         if (gpu_active_ && gpu_) {
             gpu_->set_frame(&backing_.image, false, frame.regions);
+        } else if (single && !single_dirty.isEmpty()) {
+            update(single_dirty);
         } else if (!dirty.isEmpty()) {
             update(dirty);
         } else {
@@ -368,27 +442,74 @@ public:
                            QString::fromUtf8(banner_.data(), static_cast<qsizetype>(banner_.size())));
         }
     }
-    void anchor_to(QWidget* owner, QPoint offset) {
+    void set_scale_mode(ScaleMode mode) {
+        scale_mode_ = mode;
+        if (stretch_action_) {
+            const bool old = stretch_action_->blockSignals(true);
+            stretch_action_->setChecked(mode == ScaleMode::Stretch);
+            stretch_action_->blockSignals(old);
+        }
+        if (mode == ScaleMode::Auto && ordinary(target_.role) && initial_size_) {
+            schedule_remote_resize();
+        }
+        update();
+    }
+    void anchor_to(SurfaceWidget* owner, QPoint offset) {
         if (anchor_) anchor_->removeEventFilter(this);
         anchor_ = owner;
         offset_ = offset;
         if (anchor_) {
             anchor_->installEventFilter(this);
-            // wayland positions transient popups via compositor rules, not global moves
-            if (!is_wayland_platform()) move(anchor_->mapToGlobal(offset_));
+            apply_anchor_geometry();
+        }
+    }
+    void apply_anchor_geometry() {
+        SurfaceWidget* const owner = anchor_.data();
+        if (!owner) return;
+        const QRect owner_vp = owner->viewport();
+        const QSize owner_ref = !owner->image_size().isEmpty() ? owner->image_size() : owner->remote_size();
+        QPoint local_pt = offset_;
+        double sx = 1.0, sy = 1.0;
+        if (!owner_vp.isEmpty() && owner_ref.width() > 0 && owner_ref.height() > 0) {
+            sx = static_cast<double>(owner_vp.width()) / owner_ref.width();
+            sy = static_cast<double>(owner_vp.height()) / owner_ref.height();
+            local_pt = QPoint(owner_vp.left() + static_cast<int>(std::lround(offset_.x() * sx)),
+                              owner_vp.top() + static_cast<int>(std::lround(offset_.y() * sy)));
+        } else {
+            const qreal dpr = std::max<qreal>(1.0, owner->devicePixelRatioF());
+            sx = sy = 1.0 / dpr;
+            local_pt = QPoint(static_cast<int>(std::lround(offset_.x() * sx)),
+                              static_cast<int>(std::lround(offset_.y() * sy)));
+        }
+        if (remote_size_.width() > 0 && remote_size_.height() > 0) {
+            const QSize scaled(std::max(1, static_cast<int>(std::lround(remote_size_.width() * sx))),
+                               std::max(1, static_cast<int>(std::lround(remote_size_.height() * sy))));
+            if (size() != scaled) resize(scaled);
+        }
+        if (is_wayland_platform()) {
+            if (QWindow* win = windowHandle()) {
+                win->setProperty("_q_waylandPopupAnchorRect", QRect(local_pt, QSize(1, 1)));
+                win->setProperty("_q_waylandPopupAnchor", QVariant::fromValue(Qt::TopEdge | Qt::LeftEdge));
+                win->setProperty("_q_waylandPopupGravity", QVariant::fromValue(Qt::BottomEdge | Qt::RightEdge));
+                win->setProperty("_q_waylandPopupConstraintAdjustment", 15);
+            }
+        } else {
+            move(owner->mapToGlobal(local_pt));
         }
     }
     bool eventFilter(QObject* object, QEvent* event) override {
-        if (object == anchor_ && event->type() == QEvent::Move && !is_wayland_platform()) {
-            move(anchor_->mapToGlobal(offset_));
+        if (object == anchor_ && (event->type() == QEvent::Move || event->type() == QEvent::Resize)) {
+            apply_anchor_geometry();
         }
         return QWidget::eventFilter(object, event);
     }
-    void set_target(const Surface& surface, std::function<void(Action)> send) {
+    void set_target(const Surface& surface, std::function<void(Action)> send,
+                    std::function<void(ScaleMode)> on_scale_change = {}) {
         target_ = surface;
         send_ = std::move(send);
+        on_scale_change_ = std::move(on_scale_change);
         setMouseTracking(true);
-        setFocusPolicy(Qt::StrongFocus);
+        setFocusPolicy(ordinary(surface.role) ? Qt::StrongFocus : Qt::NoFocus);
         if (menu_ || !ordinary(surface.role)) return;
         menu_ = new QMenu(this);
         auto* refresh = menu_->addAction("Refresh Image from Remote");
@@ -400,22 +521,48 @@ public:
             refresh_status("refresh pending", true);
             post(ActionKind::Refresh);
         });
+        stretch_action_ = menu_->addAction("Stretch/Zoom Mode (keep remote size)");
+        stretch_action_->setCheckable(true);
+        stretch_action_->setChecked(scale_mode_ == ScaleMode::Stretch);
+        connect(stretch_action_, &QAction::toggled, this, [this](bool stretch) {
+            const auto mode = stretch ? ScaleMode::Stretch : ScaleMode::Auto;
+            if (on_scale_change_) on_scale_change_(mode);
+            else set_scale_mode(mode);
+        });
         auto* open = new QShortcut(QKeySequence("Ctrl+Alt+M"), this);
         connect(open, &QShortcut::activated, this, [this] { menu_->popup(mapToGlobal(QPoint(0, 0))); });
+        if (QWindow* win = windowHandle()) {
+            connect(win, &QWindow::screenChanged, this, [this](QScreen*) {
+                if (scale_mode_ == ScaleMode::Auto && initial_size_) schedule_remote_resize();
+            });
+        }
     }
     void refresh_status(const QString& message, bool pending) {
         refreshing_ = pending;
         setWindowTitle(QString::fromStdString(target_.title) + " - " + message);
     }
     void fit_remote(unsigned width, unsigned height) {
+        remote_size_ = QSize(static_cast<int>(width), static_cast<int>(height));
+        if (!ordinary(target_.role)) {
+            if (anchor_) apply_anchor_geometry();
+            else resize(remote_size_);
+            return;
+        }
         if (!initial_size_) return;
-        remote_size_ = QSize(width, height);
-        resize(remote_size_);
+        if (scale_mode_ == ScaleMode::Stretch || isMaximized() || isFullScreen()) return;
+        if (std::chrono::steady_clock::now() < suppress_fit_until_) return;
+        const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+        const QSize target_logical(std::max(1, static_cast<int>(std::lround(width / dpr))),
+                                   std::max(1, static_cast<int>(std::lround(height / dpr))));
+        if (std::abs(target_logical.width() - this->width()) <= 4 &&
+            std::abs(target_logical.height() - this->height()) <= 4) return;
+        resize(target_logical);
     }
     void post(ActionKind kind) {
         if (send_) send_({target_.id, target_.epoch, target_.context, kind});
     }
     QRect viewport() const {
+        if (backing_.image.isNull()) return {};
         const auto fitted = backing_.image.size().scaled(size(), Qt::KeepAspectRatio);
         return QRect(QPoint((width() - fitted.width()) / 2, (height() - fitted.height()) / 2), fitted);
     }
@@ -470,32 +617,63 @@ public:
     void mouseReleaseEvent(QMouseEvent* event) override { pointer(event, ActionKind::ButtonUp); }
     void mouseMoveEvent(QMouseEvent* event) override { pointer(event, ActionKind::Motion); }
     void wheelEvent(QWheelEvent* event) override { pointer(event, ActionKind::Scroll, event->angleDelta()); }
-    void focusOutEvent(QFocusEvent*) override { post(ActionKind::ReleaseAll); }
+    void focusOutEvent(QFocusEvent*) override {
+        if (ordinary(target_.role)) post(ActionKind::ReleaseAll);
+    }
     void focusInEvent(QFocusEvent*) override { if (ordinary(target_.role)) post(ActionKind::Activate); }
+    QSize target_remote_size() const {
+        const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+        unsigned w = static_cast<unsigned>(std::max<long>(1, std::lround(width() * dpr)));
+        unsigned h = static_cast<unsigned>(std::max<long>(1, std::lround(height() * dpr)));
+        w = std::min(w, profile_.axis);
+        h = std::min(h, profile_.axis);
+        const auto area = static_cast<std::uint64_t>(w) * h;
+        if (area > profile_.area && area > 0) {
+            const double ratio = std::sqrt(static_cast<double>(profile_.area) / static_cast<double>(area));
+            w = std::max(1U, static_cast<unsigned>(std::floor(w * ratio)));
+            h = std::max(1U, static_cast<unsigned>(std::floor(h * ratio)));
+        }
+        return QSize(static_cast<int>(w), static_cast<int>(h));
+    }
+    void schedule_remote_resize() {
+        if (!send_ || !initial_size_ || !ordinary(target_.role) || scale_mode_ == ScaleMode::Stretch) return;
+        const QSize desired = target_remote_size();
+        if (desired == remote_size_) return;
+        suppress_fit_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+        if (!resize_timer_) {
+            resize_timer_ = new QTimer(this);
+            resize_timer_->setSingleShot(true);
+            connect(resize_timer_, &QTimer::timeout, this, [this] {
+                if (scale_mode_ == ScaleMode::Stretch || !isVisible() || isMinimized()) return;
+                const QSize req = target_remote_size();
+                if (req == remote_size_) return;
+                suppress_fit_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+                Action request{target_.id, target_.epoch, target_.context, ActionKind::Resize};
+                request.x = req.width();
+                request.y = req.height();
+                send_(request);
+            });
+        }
+        resize_timer_->start(40);
+    }
     void changeEvent(QEvent* event) override {
         QWidget::changeEvent(event);
-        if (event->type() != QEvent::WindowStateChange || !ordinary(target_.role)) return;
+        if (!ordinary(target_.role)) return;
+        if (event->type() == QEvent::DevicePixelRatioChange) {
+            if (gpu_active_ && gpu_) gpu_->update();
+            schedule_remote_resize();
+            return;
+        }
+        if (event->type() != QEvent::WindowStateChange) return;
         const auto previous = static_cast<QWindowStateChangeEvent*>(event)->oldState();
         if (previous.testFlag(Qt::WindowMinimized) != isMinimized()) {
             post(isMinimized() ? ActionKind::Minimize : ActionKind::Restore);
         }
     }
-    void resizeEvent(QResizeEvent* event) override {
+    void resizeEvent(QResizeEvent*) override {
         if (gpu_active_ && gpu_) gpu_->setGeometry(rect());
         if (damage_) damage_->clear();
-        if (!send_ || !initial_size_ || !ordinary(target_.role) || event->size() == remote_size_) return;
-        if (!resize_timer_) {
-            resize_timer_ = new QTimer(this);
-            resize_timer_->setSingleShot(true);
-            connect(resize_timer_, &QTimer::timeout, this, [this] {
-                if (size() == remote_size_ || !isVisible() || isMinimized()) return;
-                Action request{target_.id, target_.epoch, target_.context, ActionKind::Resize};
-                request.x = width();
-                request.y = height();
-                send_(request);
-            });
-        }
-        resize_timer_->start(100);
+        schedule_remote_resize();
     }
 protected:
     void closeEvent(QCloseEvent* event) override {
@@ -523,11 +701,14 @@ protected:
             }
             painter.setClipRegion(event->region());
             const auto src_size = backing_.image.size();
+            const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+            const QSize phys_box(std::max(1, static_cast<int>(std::lround(box.width() * dpr))),
+                                 std::max(1, static_cast<int>(std::lround(box.height() * dpr))));
             const bool integer_scale = src_size.width() > 0 && src_size.height() > 0 &&
-                box.width() >= src_size.width() && box.height() >= src_size.height() &&
-                (box.width() % src_size.width()) == 0 && (box.height() % src_size.height()) == 0;
+                phys_box.width() >= src_size.width() && phys_box.height() >= src_size.height() &&
+                (phys_box.width() % src_size.width()) == 0 && (phys_box.height() % src_size.height()) == 0;
             painter.setRenderHint(QPainter::SmoothPixmapTransform,
-                                  box.size() != src_size && !integer_scale);
+                                  phys_box != src_size && !integer_scale);
             painter.drawImage(box, backing_.image);
         }
         if (damage_) damage_->paint(painter);
@@ -536,14 +717,19 @@ private:
     std::unique_ptr<DamageHighlights> damage_;
     GpuCanvas* gpu_ = nullptr;
     bool gpu_active_ = false;
+    ScaleMode scale_mode_ = ScaleMode::Auto;
+    protocol::Profile profile_{};
     std::string banner_;
-    QPointer<QWidget> anchor_;
+    QPointer<SurfaceWidget> anchor_;
     QPoint offset_;
     Surface target_;
     std::function<void(Action)> send_;
+    std::function<void(ScaleMode)> on_scale_change_;
     QMenu* menu_ = nullptr;
+    QAction* stretch_action_ = nullptr;
     QTimer* resize_timer_ = nullptr;
     QSize remote_size_;
+    std::chrono::steady_clock::time_point suppress_fit_until_{};
     bool refreshing_ = false;
     Backing backing_;
     bool initial_size_ = false;
@@ -559,6 +745,25 @@ unsigned channels(FullFrame::Format format) {
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+bool premultiplied_avx2(const unsigned char* bytes, std::size_t size) noexcept {
+    const __m256i alpha_mask = _mm256_setr_epi8(
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    std::size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        __m256i v;
+        std::memcpy(&v, bytes + i, 32);
+        const __m256i alphas = _mm256_shuffle_epi8(v, alpha_mask);
+        const __m256i mx = _mm256_max_epu8(v, alphas);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(mx, alphas)) != -1) return false;
+    }
+    for (; i + 4 <= size; i += 4) {
+        if (std::max({bytes[i], bytes[i + 1], bytes[i + 2]}) > bytes[i + 3]) return false;
+    }
+    return true;
+}
+
 __attribute__((target("ssse3")))
 bool premultiplied_ssse3(const unsigned char* bytes, std::size_t size) noexcept {
     const __m128i alpha_mask = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
@@ -580,6 +785,8 @@ bool premultiplied_ssse3(const unsigned char* bytes, std::size_t size) noexcept 
 bool premultiplied(std::string_view data) {
     const auto* bytes = reinterpret_cast<const unsigned char*>(data.data());
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2) return premultiplied_avx2(bytes, data.size());
     static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
     if (has_ssse3) return premultiplied_ssse3(bytes, data.size());
 #endif
@@ -671,10 +878,29 @@ struct Presentation::State {
     bool first_reported = false;
     bool show_damage = false;
     bool use_gpu = false;
+    ScaleMode scale_mode = ScaleMode::Auto;
     std::string renderer_name = "cpu";
     std::unique_ptr<TrayController> tray;
     std::function<void(Action)> send;
     std::function<void(Lifetime, std::uint64_t)> close;
+
+    void reanchor_popup(Entry& entry) {
+        if (ordinary(entry.surface.role)) return;
+        const auto owner = entries.find(entry.surface.owner);
+        if (owner != entries.end() && entry.surface.owner != entry.surface.id) {
+            auto& parent = *owner->second.widget;
+            entry.widget->windowHandle()->setTransientParent(parent.windowHandle());
+            const auto& anchor = owner->second.surface;
+            const auto dx = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(entry.surface.x) - static_cast<std::int64_t>(anchor.x), -32768, 32768);
+            const auto dy = std::clamp<std::int64_t>(
+                static_cast<std::int64_t>(entry.surface.y) - static_cast<std::int64_t>(anchor.y), -32768, 32768);
+            entry.widget->anchor_to(&parent, QPoint(static_cast<int>(dx), static_cast<int>(dy)));
+        } else {
+            entry.widget->anchor_to(nullptr, {});
+            entry.widget->windowHandle()->setTransientParent(nullptr);
+        }
+    }
 };
 
 FullPermit::FullPermit(FullFrame frame, protocol::Reservation reservation)
@@ -713,6 +939,7 @@ std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protoc
     status = PresentStatus::Accepted;
     auto state = std::make_unique<State>(session, profile, std::move(pool));
     state->show_damage = options.show_damage;
+    state->scale_mode = options.scale_mode;
     if (options.renderer != RendererMode::Cpu) {
         const bool require_hw = options.renderer == RendererMode::Auto;
         const auto probe = probe_opengl_renderer(require_hw);
@@ -723,7 +950,8 @@ std::unique_ptr<Presentation> Presentation::open(SessionIdentity session, protoc
         }
     }
     if (options.enable_tray) {
-        state->tray = std::make_unique<TrayController>(options.has_audio, options.has_mic);
+        state->tray = std::make_unique<TrayController>(
+            options.has_audio, options.has_mic, options.scale_mode == ScaleMode::Stretch);
     }
     return std::unique_ptr<Presentation>(new Presentation(std::move(state)));
 }
@@ -751,6 +979,15 @@ void Presentation::set_connection_banner(std::string_view banner) {
     }
 }
 
+void Presentation::set_scale_mode(ScaleMode mode) {
+    if (!gui_owner() || !state_) return;
+    state_->scale_mode = mode;
+    if (state_->tray) state_->tray->set_scale_stretch(mode == ScaleMode::Stretch);
+    for (auto& [_, entry] : state_->entries) {
+        if (ordinary(entry.surface.role) && entry.widget) entry.widget->set_scale_mode(mode);
+    }
+}
+
 PresentStatus Presentation::announce(const Surface& surface) {
     if (!gui_owner()) return PresentStatus::WrongThread;
     if (!surface.id || surface.id <= state_->newest || !surface.epoch) return PresentStatus::Stale;
@@ -763,20 +1000,23 @@ PresentStatus Presentation::announce(const Surface& surface) {
 
     State::Entry entry;
     entry.surface = surface;
-    entry.widget = std::make_unique<SurfaceWidget>(surface.role, state_->show_damage, state_->use_gpu, [this, id = surface.id] {
+    entry.widget = std::make_unique<SurfaceWidget>(
+        surface.role, state_->show_damage, state_->use_gpu, state_->scale_mode, state_->profile, [this, id = surface.id] {
         const auto found = state_->entries.find(id);
         if (found != state_->entries.end() && found->second.active && found->second.generation && state_->close) {
             state_->close(id, found->second.surface.epoch);
         }
     });
-    entry.widget->set_target(surface, state_->send);
+    auto on_scale = [this](ScaleMode mode) { set_scale_mode(mode); };
+    entry.widget->set_target(surface, state_->send, on_scale);
     entry.widget->setCursor(state_->active_cursor.cursor);
     entry.widget->setWindowTitle(QString::fromUtf8(surface.title.data(), static_cast<qsizetype>(surface.title.size())));
     if (!entry.widget->winId() || !entry.widget->windowHandle()) return PresentStatus::Platform;
     if (const auto owner = state_->entries.find(surface.owner); owner != state_->entries.end()) {
         entry.widget->windowHandle()->setTransientParent(owner->second.widget->windowHandle());
     }
-    state_->entries.emplace(surface.id, std::move(entry));
+    auto [inserted, _] = state_->entries.emplace(surface.id, std::move(entry));
+    state_->reanchor_popup(inserted->second);
     state_->newest = surface.id;
     return PresentStatus::Accepted;
 }
@@ -819,23 +1059,22 @@ void Presentation::update_surface(const Surface& surface) {
     if (surface.epoch > entry.surface.epoch) state_->fence(entry, surface.epoch, true);
     entry.active = surface.active;
     entry.surface = surface;
-    entry.widget->set_target(surface, state_->send);
+    entry.widget->set_target(surface, state_->send, [this](ScaleMode mode) { set_scale_mode(mode); });
     entry.widget->setWindowTitle(QString::fromStdString(surface.title));
-    auto owner = state_->entries.find(surface.owner);
-    if (owner != state_->entries.end() && surface.owner != surface.id) {
-        auto& parent = *owner->second.widget;
-        entry.widget->windowHandle()->setTransientParent(parent.windowHandle());
-        if (!ordinary(surface.role)) {
-            const auto& anchor = owner->second.surface;
-            const auto dx = std::clamp<std::int64_t>(
-                static_cast<std::int64_t>(surface.x) - static_cast<std::int64_t>(anchor.x), -32768, 32768);
-            const auto dy = std::clamp<std::int64_t>(
-                static_cast<std::int64_t>(surface.y) - static_cast<std::int64_t>(anchor.y), -32768, 32768);
-            entry.widget->anchor_to(&parent, QPoint(static_cast<int>(dx), static_cast<int>(dy)));
+    if (ordinary(surface.role)) {
+        auto owner = state_->entries.find(surface.owner);
+        if (owner != state_->entries.end() && surface.owner != surface.id) {
+            entry.widget->windowHandle()->setTransientParent(owner->second.widget->windowHandle());
+        } else {
+            entry.widget->windowHandle()->setTransientParent(nullptr);
+        }
+        for (auto& [child_id, child] : state_->entries) {
+            if (child_id != surface.id && child.surface.owner == surface.id && !ordinary(child.surface.role)) {
+                state_->reanchor_popup(child);
+            }
         }
     } else {
-        entry.widget->anchor_to(nullptr, {});
-        entry.widget->windowHandle()->setTransientParent(nullptr);
+        state_->reanchor_popup(entry);
     }
 }
 
@@ -865,6 +1104,7 @@ PresentStatus Presentation::geometry(Lifetime id, std::uint64_t epoch, unsigned 
     if (entry.width != width || entry.height != height) entry.widget->fit_remote(width, height);
     entry.width = width;
     entry.height = height;
+    state_->reanchor_popup(entry);
     return PresentStatus::Accepted;
 }
 
@@ -933,6 +1173,11 @@ PreparedFull Presentation::prepare(const FullFrame& frame) try {
     // Store opaque frames in native 32-bit RGB32 so XCB blits without per-paint conversion.
     const auto backing_bytes = static_cast<std::uint64_t>(frame.width) * 4U * frame.height;
     auto charge = frame.regions.empty() ? state_->pool.reserve(backing_bytes) : entry.widget->charge();
+    if (!charge && frame.regions.empty() && entry.generation == 0) {
+        // Release stale pre-resize preview backing if the memory pool is tight.
+        entry.widget->clear(true);
+        charge = state_->pool.reserve(backing_bytes);
+    }
     if (!charge) return {PresentStatus::Resource, {}};
     auto permit = std::shared_ptr<const FullPermit>(new FullPermit(frame, std::move(charge)));
     entry.pending.push_back(permit);
@@ -987,21 +1232,42 @@ CommittedFull Presentation::commit(const std::shared_ptr<const FullPermit>& perm
         return {PresentStatus::Accepted, {}};
     }
 
-    Backing next{permit->reservation(), QImage(static_cast<int>(frame.width), static_cast<int>(frame.height),
-         alpha ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32)};
+    const QImage::Format target_fmt = alpha ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32;
+    if (QImage* existing = entry.widget->reusable_image(
+            static_cast<int>(frame.width), static_cast<int>(frame.height), target_fmt)) {
+        if (still_current && !still_current()) return {PresentStatus::Stale, {}};
+        const auto* src = reinterpret_cast<const unsigned char*>(bytes.data());
+        const auto dst_stride = static_cast<std::size_t>(existing->bytesPerLine());
+        if (alpha) {
+            rgba32_rect_to_argb32(src, frame.stride, existing->bits(), dst_stride, frame.width, frame.height);
+        } else {
+            rgb24_rect_to_rgb32(src, frame.stride, existing->bits(), dst_stride, frame.width, frame.height);
+        }
+        entry.generation = frame.generation;
+        entry.sequence = 0;
+        entry.format = frame.format;
+        entry.capture = frame.capture;
+        entry.refresh = 0;
+        entry.widget->notify_full_inplace();
+        if (!state_->first_reported && entry.surface.counted && ordinary(entry.surface.role) &&
+            entry.widget->isVisible() && entry.widget->windowHandle()) {
+            state_->first_reported = true;
+            return {PresentStatus::Accepted, FirstContent{state_->session, frame.id, frame.epoch,
+                                                          std::chrono::steady_clock::now()}};
+        }
+        return {PresentStatus::Accepted, {}};
+    }
+
+    Backing next{permit->reservation(), QImage(static_cast<int>(frame.width), static_cast<int>(frame.height), target_fmt)};
     if (next.image.isNull() || static_cast<std::uint64_t>(next.image.sizeInBytes()) != next.charge.bytes()) {
         return {PresentStatus::Resource, {}};
     }
+    const auto* src = reinterpret_cast<const unsigned char*>(bytes.data());
+    const auto dst_stride = static_cast<std::size_t>(next.image.bytesPerLine());
     if (alpha) {
-        for (unsigned y = 0; y < frame.height; ++y) {
-            const auto* src = reinterpret_cast<const unsigned char*>(bytes.data() + static_cast<std::size_t>(y) * frame.stride);
-            rgba32_row_to_argb32(src, next.image.scanLine(static_cast<int>(y)), frame.width);
-        }
+        rgba32_rect_to_argb32(src, frame.stride, next.image.bits(), dst_stride, frame.width, frame.height);
     } else {
-        for (unsigned y = 0; y < frame.height; ++y) {
-            const auto* src = reinterpret_cast<const unsigned char*>(bytes.data() + static_cast<std::size_t>(y) * frame.stride);
-            rgb24_row_to_rgb32(src, next.image.scanLine(static_cast<int>(y)), frame.width);
-        }
+        rgb24_rect_to_rgb32(src, frame.stride, next.image.bits(), dst_stride, frame.width, frame.height);
     }
 
     // GUI thread commits atomically without re-entering the event loop.

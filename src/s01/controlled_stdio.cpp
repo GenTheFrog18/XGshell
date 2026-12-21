@@ -321,7 +321,7 @@ public:
                 if (!peer.send_optional(Opcode::AudioFrame, payload_for(wire_fr))) break;
             }
         }
-        while (!peer.stopping() && !runtime.result() && peer.outgoing().empty()) {
+        while (!peer.stopping() && !runtime.result() && peer.can_batch_control()) {
             auto window = runtime.capture().take();
             if (!window) break;
             if (window->event != Opcode::Offer) {
@@ -358,7 +358,7 @@ public:
                 peer.transfers()->cancel_send(id);
             }
             progress = peer.transfers()->progress(id);
-            if (!peer.outgoing().empty() || !progress->admitted || progress->barrier) continue;
+            if (!peer.can_batch_control() || !progress->admitted || progress->barrier) continue;
             if (progress->canceled) {
                 peer.media_control({Opcode::Abort, id, progress->complete, MediaReason::Canceled}, now);
             } else if (progress->complete == peer.transfers()->descriptor(id)->encoded) {

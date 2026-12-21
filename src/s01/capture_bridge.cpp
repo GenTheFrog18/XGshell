@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <poll.h>
 #include <sys/socket.h>
 #include <thread>
@@ -38,6 +40,14 @@ bool write_all(std::string_view bytes) {
     return true;
 }
 
+bool send_frame_packet(std::string& header, std::string_view payload) {
+    if (header.size() + payload.size() <= packet_size) {
+        header.append(payload);
+        return write_all(header);
+    }
+    return write_all(header) && write_all(payload);
+}
+
 std::uint8_t role(s02::WindowRole role) {
     switch (role) {
     case s02::WindowRole::Normal: return 1;
@@ -53,7 +63,7 @@ std::uint8_t role(s02::WindowRole role) {
 }
 
 std::string local_header(const s02::WindowRecord& window, const s03::FullImage& image, std::size_t count) {
-    std::string bytes("XGC2");
+    std::string bytes("XGC3");
     append(bytes, image.lifetime());
     append(bytes, image.epoch());
     append(bytes, image.serial());
@@ -77,8 +87,23 @@ std::string local_header(const s02::WindowRecord& window, const s03::FullImage& 
     return bytes;
 }
 
-bool parse_header(std::string_view header, const protocol::Profile& profile, CapturedWindow& window) {
-    Reader reader(header);
+bool codec_allowed(MediaCodec codec, bool allow_lz4, bool allow_zstd,
+                   bool allow_zstd_delta, bool allow_jpeg) noexcept {
+    switch (codec) {
+    case MediaCodec::Raw: return true;
+    case MediaCodec::Lz4: return allow_lz4;
+    case MediaCodec::Zstd: return allow_zstd;
+    case MediaCodec::ZstdDelta: return allow_zstd_delta;
+    case MediaCodec::Jpeg: return allow_jpeg;
+    }
+    return false;
+}
+
+bool parse_header(std::string_view packet, const protocol::Profile& profile,
+                  bool allow_lz4, bool allow_zstd, bool allow_zstd_delta, bool allow_jpeg,
+                  CapturedWindow& window, std::string_view& inline_payload) {
+    inline_payload = {};
+    Reader reader(packet);
     const auto magic = reader.take(4);
     if (magic == "XGCU") {
         window.cursor = true;
@@ -88,10 +113,19 @@ bool parse_header(std::string_view header, const protocol::Profile& profile, Cap
         window.stride = window.width * 4;
         window.x = reader.u16();
         window.y = reader.u16();
-        return reader.done() && window.id && window.width <= 256 && window.height <= 256 &&
-            static_cast<unsigned>(window.x) < window.width && static_cast<unsigned>(window.y) < window.height;
+        window.codec = MediaCodec::Raw;
+        window.compressed_size = 0;
+        const auto expected = static_cast<std::size_t>(window.stride) * window.height;
+        const auto rem = reader.remaining();
+        if (!reader.ok() || !window.id || !window.width || !window.height ||
+            window.width > 256 || window.height > 256 ||
+            static_cast<unsigned>(window.x) >= window.width ||
+            static_cast<unsigned>(window.y) >= window.height) return false;
+        if (rem != 0 && rem != expected) return false;
+        if (rem == expected) inline_payload = reader.take(rem);
+        return reader.done();
     }
-    if (magic != "XGC2") return false;
+    if (magic != "XGC3") return false;
     window.id = reader.u64();
     window.epoch = reader.u64();
     window.capture = reader.u64();
@@ -106,14 +140,14 @@ bool parse_header(std::string_view header, const protocol::Profile& profile, Cap
     const auto close = reader.u8();
     window.can_close = close == 1;
     const auto rect_count = reader.u16();
-    if (rect_count > profile.regions) return false;
+    if (!reader.ok() || rect_count > profile.regions) return false;
     const std::uint32_t channels = window.format + 2U;
     std::uint64_t total_bytes = 0;
     window.regions.clear();
     window.regions.reserve(rect_count);
     for (unsigned i = 0; i < rect_count; ++i) {
         const DamageRect rect{reader.u32(), reader.u32(), reader.u32(), reader.u32()};
-        if (!rect.width || !rect.height || rect.x >= window.width || rect.y >= window.height ||
+        if (!reader.ok() || !rect.width || !rect.height || rect.x >= window.width || rect.y >= window.height ||
             rect.width > window.width - rect.x || rect.height > window.height - rect.y) return false;
         window.regions.push_back(rect);
         total_bytes += static_cast<std::uint64_t>(rect.width) * channels * rect.height;
@@ -121,19 +155,38 @@ bool parse_header(std::string_view header, const protocol::Profile& profile, Cap
     window.generation = reader.u64();
     window.sequence = reader.u64();
     window.refresh = reader.u64();
+    const auto codec_raw = reader.u8();
+    const auto payload_size = reader.u32();
+    if (!reader.ok()) return false;
+    if (codec_raw > static_cast<std::uint8_t>(MediaCodec::Jpeg)) return false;
+    window.codec = static_cast<MediaCodec>(codec_raw);
+    if (!codec_allowed(window.codec, allow_lz4, allow_zstd, allow_zstd_delta, allow_jpeg)) return false;
+
     const bool full = window.regions.empty();
     if (full) {
         if (window.stride != window.width * channels) return false;
         total_bytes = static_cast<std::uint64_t>(window.stride) * window.height;
     }
     const auto max_decoded = std::min(profile.decoded, profile.encoded);
-    return reader.done() && close <= 1 && window.id && window.epoch && window.capture &&
-        window.width && window.height && window.width <= profile.axis &&
-        window.height <= profile.axis &&
-        window.managed <= profile.managed && window.role >= 1 && window.role <= 8 &&
-        (window.format == 1 || window.format == 2) &&
-        static_cast<std::uint64_t>(window.width) * window.height <= profile.area &&
-        total_bytes > 0 && total_bytes <= max_decoded;
+    if (close > 1 || !window.id || !window.epoch || !window.capture ||
+        !window.width || !window.height || window.width > profile.axis || window.height > profile.axis ||
+        window.managed > profile.managed || window.role < 1 || window.role > 8 ||
+        (window.format != 1 && window.format != 2) ||
+        static_cast<std::uint64_t>(window.width) * window.height > profile.area ||
+        total_bytes == 0 || total_bytes > max_decoded) {
+        return false;
+    }
+    if (window.codec == MediaCodec::Raw) {
+        if (payload_size != total_bytes) return false;
+        window.compressed_size = 0;
+    } else {
+        if (payload_size == 0 || payload_size > profile.encoded) return false;
+        window.compressed_size = payload_size;
+    }
+    const auto rem = reader.remaining();
+    if (rem != 0 && rem != payload_size) return false;
+    if (rem == payload_size) inline_payload = reader.take(rem);
+    return reader.done();
 }
 
 std::string event_for(std::uint64_t event, const CapturedWindow& window) {
@@ -144,9 +197,20 @@ std::string event_for(std::uint64_t event, const CapturedWindow& window) {
     return bytes;
 }
 
-}  // namespace
+struct HelperCodecs {
+    bool allow_lz4 = false;
+    bool allow_zstd = false;
+    bool allow_zstd_delta = false;
+    bool allow_pipelined = false;
+    bool allow_jpeg = false;
+};
 
-namespace {
+struct MotionState {
+    std::chrono::steady_clock::time_point last_large{};
+    std::chrono::steady_clock::time_point settle_due{};
+    unsigned streak = 0;
+    bool needs_settle = false;
+};
 
 struct Source {
     CapturedWindow window;
@@ -157,6 +221,7 @@ struct Source {
     bool large_in_flight = false;
     std::uint64_t in_flight_epoch = 0;
     RecoveryEpisode recovery;
+    MotionState motion;
 };
 
 bool notify(Opcode opcode, std::string_view payload) {
@@ -177,9 +242,9 @@ bool reply(Opcode opcode, std::uint64_t request, unsigned result, unsigned code)
 class DisplaySession {
 public:
     DisplaySession(s02::X11WindowObserver& observer, s03::FullCapture& capture,
-                   const Profile& profile, bool allow_pipelined)
-        : observer_(observer), capture_(capture), input_(observer), profile_(profile),
-          allow_pipelined_(allow_pipelined) {
+                   ReservationPool pool, const Profile& profile, HelperCodecs codecs)
+        : observer_(observer), capture_(capture), pool_(std::move(pool)), input_(observer),
+          profile_(profile), codecs_(codecs) {
         observer_.checked_request(0, [&](Display* d) {
             XFixesSelectCursorInput(d, static_cast<Window>(observer_.root()), XFixesDisplayCursorNotifyMask);
         });
@@ -200,6 +265,7 @@ public:
             bool did_work = false;
             if (!observer_.has_pending_updates()) {
                 if (!reconcile()) return 6;
+                check_motion_settle();
                 for (int i = 0; i < 32; ++i) {
                     char packet[128];
                     const auto n = ::recv(STDIN_FILENO, packet, sizeof(packet), MSG_DONTWAIT);
@@ -228,7 +294,7 @@ public:
                 {ConnectionNumber(observer_.display()), POLLIN, 0},
                 {STDIN_FILENO, POLLIN, 0},
             };
-            const int timeout_ms = any_recovery_active() ? 20 : 50;
+            const int timeout_ms = (any_recovery_active() || any_settle_pending()) ? 20 : 50;
             const int ready = ::poll(fds, 2, timeout_ms);
             if (ready < 0 && errno != EINTR) return 6;
         }
@@ -245,6 +311,28 @@ private:
     bool reconcile_input(std::uint64_t window_id) {
         if (input_.release_window(window_id)) return true;
         notify(Opcode::Error, {});
+        return false;
+    }
+
+    void check_motion_settle() {
+        // Trigger exact lossless settle directly once fast-motion video pauses.
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& [_, src] : sources_) {
+            if (src.motion.needs_settle && now >= src.motion.settle_due) {
+                src.motion.needs_settle = false;
+                src.motion.streak = 0;
+                if (src.window.active && !src.full) {
+                    src.full = true;
+                    src.recovery.trigger(now);
+                }
+            }
+        }
+    }
+
+    bool any_settle_pending() const noexcept {
+        for (const auto& [_, src] : sources_) {
+            if (src.motion.needs_settle) return true;
+        }
         return false;
     }
 
@@ -287,12 +375,20 @@ private:
                 if (ancestor == record.lifetime_id) { parent = 0; break; }
             }
             if (kind >= 6 && !parent) {
+                std::uint64_t best_id = 0;
+                std::int64_t best_dist = std::numeric_limits<std::int64_t>::max();
                 for (auto it = sources_.rbegin(); it != sources_.rend(); ++it) {
-                    if (it->first < record.lifetime_id && it->second.window.active && it->second.window.counted) {
-                        parent = it->first;
-                        break;
+                    const auto& w = it->second.window;
+                    if (it->first == record.lifetime_id || !w.active || !w.counted) continue;
+                    const std::int64_t cx = std::clamp<std::int64_t>(bounds.x, w.x, w.x + static_cast<int>(w.width));
+                    const std::int64_t cy = std::clamp<std::int64_t>(bounds.y, w.y, w.y + static_cast<int>(w.height));
+                    const std::int64_t dist = std::abs(bounds.x - cx) + std::abs(bounds.y - cy);
+                    if (!best_id || dist < best_dist) {
+                        best_id = it->first;
+                        best_dist = dist;
                     }
                 }
+                parent = best_id;
             }
             const auto title = observed.title.size() <= 1024 && valid_wire_text(observed.title) ? observed.title : "";
             const bool meta = changed || parent != window.owner || window.title != title ||
@@ -309,6 +405,7 @@ private:
                 capture_.forget(record.lifetime_id);
                 source.full = true;
                 source.presented = false;
+                source.motion.needs_settle = false;
                 if (active) source.recovery.trigger(std::chrono::steady_clock::now());
             }
             window.id = record.lifetime_id;
@@ -348,6 +445,10 @@ private:
     bool command(std::string_view packet) {
         Reader fields(packet);
         const auto opcode = static_cast<Opcode>(fields.u16());
+        if (opcode == Opcode::QualityConfig) {
+            if (const auto cfg = parse_quality_config(packet.substr(2))) quality_cfg_ = *cfg;
+            return true;
+        }
         if (opcode == Opcode::Settled) {
             const auto settled_source = fields.u64();
             const bool is_cursor = fields.u8() != 0;
@@ -393,6 +494,7 @@ private:
                 src.large_in_flight = false;
                 src.full = true;
                 src.presented = false;
+                src.motion.needs_settle = false;
                 src.recovery.trigger(std::chrono::steady_clock::now());
                 if (!publish(Opcode::WindowCreate, window_created(src.window))) return false;
                 if (src.window.active && !publish(Opcode::WindowGeometry, window_geometry(src.window))) return false;
@@ -414,7 +516,8 @@ private:
         }
         if (opcode == Opcode::Input) {
             const auto context = fields.u64();
-            const auto target = valid && source->presented && context == source->context
+            // Same epoch pins window bounds so title or hover metadata updates never drop clicks.
+            const auto target = valid && source->presented && context <= source->context
                 ? observer_.registry().find_lifetime(id) : std::nullopt;
             unsigned outcome = 0;
             const auto result = observer_.checked_request(target ? target->observation.xid : 0, [&](Display*) {
@@ -491,7 +594,7 @@ private:
         }
         cursor_pending_ = true;
         ++total_in_flight_;
-        return write_all(header) && write_all(pixels);
+        return send_frame_packet(header, pixels);
     }
 
     bool capture_next(bool& emitted) {
@@ -508,7 +611,7 @@ private:
             if (!source.recovery.ready(now)) continue;
             if (source.in_flight > 0) {
                 const auto window_slots = std::min<std::uint32_t>(slots, max_window_small_in_flight);
-                const bool can_pipeline = allow_pipelined_ && source.presented &&
+                const bool can_pipeline = codecs_.allow_pipelined && source.presented &&
                     !source.full && !source.full_in_flight && !source.large_in_flight &&
                     source.in_flight < window_slots;
                 if (!can_pipeline) continue;
@@ -531,18 +634,70 @@ private:
                 ++window.generation;
                 window.sequence = 0;
             } else ++window.sequence;
+
+            const auto& raw_pixels = result.image->pixels();
+            const std::string_view raw_view(reinterpret_cast<const char*>(raw_pixels.data()), raw_pixels.size());
+            MediaCodec chosen_codec = MediaCodec::Raw;
+            std::optional<CompressedBlocks> encoded;
+            const bool any_codec = codecs_.allow_lz4 || codecs_.allow_zstd ||
+                                   codecs_.allow_zstd_delta || codecs_.allow_jpeg;
+            if (any_codec) {
+                const std::size_t motion_min_bytes = (quality_cfg_.mode == 2) ? 32768U : large_frame_bytes;
+                bool fast_motion = false;
+                bool use_jpeg = false;
+                if (raw_view.size() >= motion_min_bytes) {
+                    if (source.motion.last_large != std::chrono::steady_clock::time_point{} &&
+                        (now - source.motion.last_large) <= 180ms) {
+                        source.motion.streak = std::min(source.motion.streak + 1U, 100U);
+                        fast_motion = true;
+                    } else {
+                        source.motion.streak = 1U;
+                    }
+                    source.motion.last_large = now;
+                    if (codecs_.allow_jpeg && quality_cfg_.mode != 1 &&
+                        result.image->format() == s03::PixelFormat::Rgb24 && window.refresh == 0) {
+                        use_jpeg = (quality_cfg_.mode == 2 && source.motion.streak >= 1U) ||
+                                   (quality_cfg_.mode == 0 && source.motion.streak >= 3U);
+                    }
+                }
+                if (use_jpeg) {
+                    std::vector<JpegRect> rects;
+                    rects.reserve(result.image->regions().size());
+                    for (const auto& r : result.image->regions()) {
+                        rects.push_back({r.width, r.height, r.width * 3U});
+                    }
+                    encoded = jpeg_compress_rgb24(raw_view, result.image->width(), result.image->height(),
+                                                  rects, quality_cfg_.jpeg_quality, profile_.encoded, pool_);
+                    if (encoded) {
+                        chosen_codec = encoded->codec;
+                        source.motion.needs_settle = true;
+                        source.motion.settle_due = now + std::chrono::milliseconds(quality_cfg_.settle_ms);
+                    }
+                }
+                if (!encoded) {
+                    const unsigned ch = result.image->format() == s03::PixelFormat::Rgb24 ? 3U : 4U;
+                    encoded = compressor_.compress_auto(
+                        raw_view, profile_.encoded, pool_, codecs_.allow_lz4, codecs_.allow_zstd,
+                        codecs_.allow_zstd_delta, ch, fast_motion);
+                    if (encoded) chosen_codec = encoded->codec;
+                    if (sent_full) source.motion.needs_settle = false;
+                }
+            }
+
+            const std::string_view send_view = encoded ? std::string_view(encoded->bytes) : raw_view;
             auto header = local_header(*record, *result.image, managed_);
             append(header, window.generation);
             append(header, window.sequence);
             append(header, window.refresh);
-            const auto& pixels = result.image->pixels();
-            if (!write_all(header) || !write_all({reinterpret_cast<const char*>(pixels.data()), pixels.size()})) return false;
+            append(header, static_cast<std::uint8_t>(chosen_codec));
+            append(header, static_cast<std::uint32_t>(send_view.size()));
+            if (!send_frame_packet(header, send_view)) return false;
             last_ = window.id;
             ++source.in_flight;
             ++total_in_flight_;
             source.in_flight_epoch = window.epoch;
             if (sent_full) source.full_in_flight = true;
-            if (pixels.size() >= large_frame_bytes) source.large_in_flight = true;
+            if (raw_pixels.size() >= large_frame_bytes) source.large_in_flight = true;
             window.refresh = 0;
             source.full = false;
             emitted = true;
@@ -553,9 +708,12 @@ private:
 
     s02::X11WindowObserver& observer_;
     s03::FullCapture& capture_;
+    ReservationPool pool_;
+    BlockCompressor compressor_;
     DisplayInput input_;
     Profile profile_;
-    bool allow_pipelined_ = false;
+    HelperCodecs codecs_;
+    ParsedQualityConfig quality_cfg_{0, 82, 200};
     std::map<std::uint64_t, Source> sources_;
     std::uint64_t event_ = 0, last_ = 0;
     unsigned total_in_flight_ = 0;
@@ -565,10 +723,6 @@ private:
     bool cursor_dirty_ = true;
     bool cursor_pending_ = false, after_cursor_ = false;
 };
-
-} // namespace
-
-namespace {
 
 Profile read_helper_profile() {
     Profile profile = goyshell_profile();
@@ -589,12 +743,22 @@ Profile read_helper_profile() {
     return valid_profile(profile) ? profile : reference_profile;
 }
 
+bool env_flag(const char* name) {
+    const char* raw = std::getenv(name);
+    return raw && std::strcmp(raw, "1") == 0;
+}
+
 }  // namespace
 
 int run_capture_source() {
     const auto profile = read_helper_profile();
-    const char* pipe_env = std::getenv("XGSHELL_ALLOW_PIPELINED");
-    const bool allow_pipelined = pipe_env && std::strcmp(pipe_env, "1") == 0;
+    HelperCodecs codecs{
+        env_flag("XGSHELL_ALLOW_LZ4"),
+        env_flag("XGSHELL_ALLOW_ZSTD"),
+        env_flag("XGSHELL_ALLOW_ZSTD_DELTA"),
+        env_flag("XGSHELL_ALLOW_PIPELINED"),
+        env_flag("XGSHELL_ALLOW_JPEG") && jpeg_available(),
+    };
     auto observer = s02::X11WindowObserver::open(std::getenv("DISPLAY"));
     if (!observer) return 6;
     s03::CaptureLimits limits;
@@ -604,9 +768,10 @@ int run_capture_source() {
     limits.sources = profile.managed + profile.ephemeral;
     limits.max_regions = profile.regions;
     s03::CaptureStatus status{};
-    auto capture = s03::FullCapture::open(*observer, ReservationPool(capture_media_mib * 1024U * 1024U), status, limits);
+    ReservationPool pool(capture_media_mib * 1024U * 1024U);
+    auto capture = s03::FullCapture::open(*observer, pool, status, limits);
     if (!capture) return 13;
-    const auto result = DisplaySession(*observer, *capture, profile, allow_pipelined).run();
+    const auto result = DisplaySession(*observer, *capture, std::move(pool), profile, codecs).run();
     if (result == 11) notify(Opcode::Error, {});
     return result;
 }
@@ -622,7 +787,6 @@ bool CaptureBridge::start(const SessionResources& resources, const protocol::Pro
     allow_zstd_delta_ = allow_zstd_delta;
     allow_pipelined_ = allow_pipelined;
     allow_jpeg_ = allow_jpeg && protocol::jpeg_available();
-    compression_limit_ = (allow_lz4_ || allow_zstd_ || allow_zstd_delta_ || allow_jpeg_) ? profile_.encoded : 0;
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return false;
     const int sock_buf = 1024 * 1024;
@@ -643,7 +807,11 @@ bool CaptureBridge::start(const SessionResources& resources, const protocol::Pro
          {"XGSHELL_LIMIT_MANAGED", std::to_string(profile_.managed)},
          {"XGSHELL_LIMIT_EPHEMERAL", std::to_string(profile_.ephemeral)},
          {"XGSHELL_LIMIT_SLOTS", std::to_string(profile_.slots)},
-         {"XGSHELL_ALLOW_PIPELINED", allow_pipelined_ ? "1" : "0"}},
+         {"XGSHELL_ALLOW_LZ4", allow_lz4_ ? "1" : "0"},
+         {"XGSHELL_ALLOW_ZSTD", allow_zstd_ ? "1" : "0"},
+         {"XGSHELL_ALLOW_ZSTD_DELTA", allow_zstd_delta_ ? "1" : "0"},
+         {"XGSHELL_ALLOW_PIPELINED", allow_pipelined_ ? "1" : "0"},
+         {"XGSHELL_ALLOW_JPEG", allow_jpeg_ ? "1" : "0"}},
         -1, quota_fd, nullptr, &streams);
     ::close(fds[1]);
     if (started) pipe_ = fds[0];
@@ -652,8 +820,7 @@ bool CaptureBridge::start(const SessionResources& resources, const protocol::Pro
 }
 
 void CaptureBridge::set_quality(const protocol::ParsedQualityConfig& cfg) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    quality_cfg_ = cfg;
+    (void)command(Opcode::QualityConfig, payload_for(cfg));
 }
 
 bool CaptureBridge::trigger_full_resync() {
@@ -681,22 +848,6 @@ bool CaptureBridge::command(Opcode opcode, std::string_view bytes) {
 bool CaptureBridge::step() {
     if (pipe_ < 0) return false;
     {
-        // Trigger exact lossless settle once fast-motion video pauses.
-        const auto now = std::chrono::steady_clock::now();
-        for (auto& [wid, st] : motion_) {
-            if (st.needs_settle && now >= st.settle_due) {
-                st.needs_settle = false;
-                st.streak = 0;
-                std::string body;
-                append(body, wid);
-                append(body, st.epoch);
-                append(body, st.generation);
-                append(body, std::uint16_t{5});
-                (void)command(Opcode::ResyncRequired, body);
-            }
-        }
-    }
-    {
         std::lock_guard<std::mutex> lock(mutex_);
         while (!commands_.empty()) {
             const auto& packet = commands_.front();
@@ -707,18 +858,27 @@ bool CaptureBridge::step() {
         }
         if (completed_.size() >= 128) return true;
     }
-    // Packet boundaries keep lifecycle records distinct from raw pixel data.
+    // Packet boundaries keep lifecycle records distinct from compressed frame payloads.
     for (int turn = 0; turn < 512; ++turn) {
-        char buffer[packet_size];
-        const auto n = ::recv(pipe_, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC);
-        if (n < 0) return errno == EINTR || errno == EAGAIN;
-        if (!n || n > static_cast<ssize_t>(sizeof(buffer))) return false;
-        std::string_view bytes(buffer, static_cast<std::size_t>(n));
-        if (!incoming_) {
+        if (incoming_) {
+            const std::size_t rem = incoming_->pixels.size() - received_;
+            const auto n = ::recv(pipe_, incoming_->pixels.data() + received_, rem, MSG_DONTWAIT | MSG_TRUNC);
+            if (n < 0) return errno == EINTR || errno == EAGAIN;
+            if (!n || static_cast<std::size_t>(n) > rem) return false;
+            received_ += static_cast<std::size_t>(n);
+            if (received_ != incoming_->pixels.size()) continue;
+        } else {
+            char buffer[packet_size];
+            const auto n = ::recv(pipe_, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC);
+            if (n < 0) return errno == EINTR || errno == EAGAIN;
+            if (!n || n > static_cast<ssize_t>(sizeof(buffer))) return false;
+            std::string_view bytes(buffer, static_cast<std::size_t>(n));
             incoming_.emplace();
-            if (bytes.substr(0, 4) == "XGC2" || bytes.substr(0, 4) == "XGCU") {
-                if (!parse_header(bytes, profile_, *incoming_)) return false;
-                const auto size = static_cast<std::size_t>(incoming_->decoded_bytes());
+            if (bytes.substr(0, 4) == "XGC3" || bytes.substr(0, 4) == "XGCU") {
+                std::string_view inline_payload;
+                if (!parse_header(bytes, profile_, allow_lz4_, allow_zstd_, allow_zstd_delta_,
+                                  allow_jpeg_, *incoming_, inline_payload)) return false;
+                const auto size = static_cast<std::size_t>(incoming_->wire_bytes());
                 incoming_->charge = pool_.reserve(std::max(size, std::string{}.capacity()));
                 if (!incoming_->charge) return false;
                 if (size <= 64) {
@@ -731,93 +891,21 @@ bool CaptureBridge::step() {
                     incoming_->charge = pool_.reserve(incoming_->pixels.capacity());
                     if (!incoming_->charge) return false;
                 }
-                continue;
-            }
-            if (bytes.size() < 2) return false;
-            Reader reader(bytes);
-            incoming_->event = static_cast<Opcode>(reader.u16());
-            if (incoming_->event == Opcode::Error) {
-                error_code_ = 11;
-                return false;
-            }
-            incoming_->payload = bytes.substr(2);
-            if (incoming_->event == Opcode::ManagedCount) {
-                reader.u64();
-                managed_ = reader.u32();
-            } else if (incoming_->event == Opcode::WindowDestroy && incoming_->payload.size() >= 16) {
-                Reader destroy(incoming_->payload);
-                destroy.u64();
-                motion_.erase(destroy.u64());
-            }
-        } else {
-            if (bytes.size() > incoming_->pixels.size() - received_) return false;
-            std::memcpy(incoming_->pixels.data() + received_, bytes.data(), bytes.size());
-            received_ += bytes.size();
-            if (received_ != incoming_->pixels.size()) continue;
-            // Compress before publishing and keep raw pixels intact if the pool refuses extra memory.
-            if (compression_limit_) {
-                ParsedQualityConfig qcfg{};
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    qcfg = quality_cfg_;
+                if (inline_payload.empty()) continue;
+                std::memcpy(incoming_->pixels.data(), inline_payload.data(), inline_payload.size());
+                received_ = inline_payload.size();
+            } else {
+                if (bytes.size() < 2) return false;
+                Reader reader(bytes);
+                incoming_->event = static_cast<Opcode>(reader.u16());
+                if (incoming_->event == Opcode::Error) {
+                    error_code_ = 11;
+                    return false;
                 }
-                const auto now = std::chrono::steady_clock::now();
-                const std::size_t motion_min_bytes = (qcfg.mode == 2) ? 32768U : large_frame_bytes;
-                bool fast_motion = false;
-                bool use_jpeg = false;
-                if (!incoming_->cursor && incoming_->pixels.size() >= motion_min_bytes) {
-                    auto& st = motion_[incoming_->id];
-                    if (st.last_large != std::chrono::steady_clock::time_point{} && (now - st.last_large) <= 180ms) {
-                        st.streak = std::min(st.streak + 1U, 100U);
-                        fast_motion = true;
-                    } else {
-                        st.streak = 1U;
-                    }
-                    st.last_large = now;
-                    st.epoch = incoming_->epoch;
-                    st.generation = incoming_->generation;
-                    if (motion_.size() > 64) motion_.erase(motion_.begin());
-                    if (allow_jpeg_ && qcfg.mode != 1 && incoming_->format == 1 && incoming_->refresh == 0) {
-                        use_jpeg = (qcfg.mode == 2 && st.streak >= 1U) || (qcfg.mode == 0 && st.streak >= 3U);
-                    }
-                }
-                bool encoded_ok = false;
-                if (use_jpeg) {
-                    std::vector<protocol::JpegRect> rects;
-                    rects.reserve(incoming_->regions.size());
-                    for (const auto& r : incoming_->regions) {
-                        rects.push_back({r.width, r.height, r.width * 3U});
-                    }
-                    if (auto encoded = protocol::jpeg_compress_rgb24(
-                            incoming_->pixels, incoming_->width, incoming_->height, rects,
-                            qcfg.jpeg_quality, compression_limit_, pool_)) {
-                        incoming_->pixels = std::move(encoded->bytes);
-                        incoming_->charge = std::move(encoded->charge);
-                        incoming_->codec = encoded->codec;
-                        incoming_->compressed_size = static_cast<std::uint32_t>(incoming_->pixels.size());
-                        auto& st = motion_[incoming_->id];
-                        st.needs_settle = true;
-                        st.settle_due = now + std::chrono::milliseconds(qcfg.settle_ms);
-                        st.epoch = incoming_->epoch;
-                        st.generation = incoming_->generation;
-                        encoded_ok = true;
-                    }
-                }
-                if (!encoded_ok) {
-                    const unsigned ch = incoming_->cursor ? 4U : static_cast<unsigned>(incoming_->format) + 2U;
-                    if (auto encoded = compressor_.compress_auto(
-                            incoming_->pixels, compression_limit_, pool_, allow_lz4_, allow_zstd_,
-                            allow_zstd_delta_, ch, fast_motion)) {
-                        incoming_->pixels = std::move(encoded->bytes);
-                        incoming_->charge = std::move(encoded->charge);
-                        incoming_->codec = encoded->codec;
-                        incoming_->compressed_size = static_cast<std::uint32_t>(incoming_->pixels.size());
-                    }
-                    if (!incoming_->cursor && incoming_->regions.empty()) {
-                        if (auto it = motion_.find(incoming_->id); it != motion_.end()) {
-                            it->second.needs_settle = false;
-                        }
-                    }
+                incoming_->payload = bytes.substr(2);
+                if (incoming_->event == Opcode::ManagedCount) {
+                    reader.u64();
+                    managed_ = reader.u32();
                 }
             }
         }

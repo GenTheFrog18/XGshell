@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -102,7 +103,9 @@ int wait_for_status(const OwnedProcess& child) {
 
 std::string read_log(const fs::path& path) {
     std::ifstream input(path);
-    return {(std::istreambuf_iterator<char>(input)), {}};
+    std::ostringstream out;
+    out << input.rdbuf();
+    return out.str();
 }
 
 void verify(const std::string& program, const fs::path& scratch) {

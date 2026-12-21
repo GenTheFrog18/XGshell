@@ -118,6 +118,7 @@ private:
 
     struct Source {
         s02::Xid xid = 0;
+        int redirect_mode = 0;
         unsigned long damage = 0;
         bool changed = false;
         std::vector<s02::Rect> deferred_rects;
@@ -127,6 +128,7 @@ private:
 
     void drop_pixmap(Source& source) noexcept;
     void drop_shadow(Source& source) noexcept;
+    std::uint8_t* prepare_shadow_buffer(Source& source, std::size_t needed) noexcept;
     void store_shadow(Source& source, std::uint64_t epoch, unsigned width, unsigned height,
                       PixelFormat format, bool raw_bgr32, std::span<const std::uint8_t> pixels) noexcept;
 

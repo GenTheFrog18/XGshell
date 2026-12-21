@@ -347,7 +347,7 @@ bool send_launch(int fd, const LaunchOptions& options, Deadline until) {
         options.timing.first_content > std::chrono::hours(24) ||
         static_cast<std::uint8_t>(options.audio) > 2 ||
         static_cast<std::uint8_t>(options.quality) > 2 ||
-        options.renderer > 2 || options.reconnect_timeout > 3600 ||
+        options.renderer > 2 || options.scale_mode > 1 || options.reconnect_timeout > 3600 ||
         payload.size() + options.destination.size() + 30 > launch_limit) return false;
     std::string bytes("XGL1");
     append(bytes, static_cast<std::uint32_t>(payload.size() + options.destination.size() + 30));
@@ -355,14 +355,14 @@ bool send_launch(int fd, const LaunchOptions& options, Deadline until) {
     // Local launch flags never enter the remote LaunchRequest.
     const std::uint8_t flags = static_cast<std::uint8_t>(
         (options.detach ? 1 : 0) | (options.show_damage ? 2 : 0) |
-        (options.mic ? 4 : 0) | (options.no_tray ? 8 : 0));
+        (options.mic ? 4 : 0) | (options.no_tray ? 8 : 0) | (options.custom_geometry ? 16 : 0));
     append(bytes, flags);
     append(bytes, static_cast<std::uint8_t>(options.timing.wait_forever));
     append(bytes, static_cast<std::uint32_t>(options.timing.first_content.count()));
     append(bytes, static_cast<std::uint8_t>(options.audio));
     append(bytes, static_cast<std::uint8_t>(options.quality));
     append(bytes, options.renderer);
-    append(bytes, std::uint8_t{0});
+    append(bytes, options.scale_mode);
     append(bytes, options.reconnect_timeout);
     append(bytes, static_cast<std::uint16_t>(options.destination.size()));
     bytes.append(options.destination);
@@ -385,11 +385,11 @@ bool receive_launch(int fd, LaunchOptions& options, Deadline until) {
     std::memcpy(options.id.data(), id.data(), options.id.size());
     const auto flags = reader.u8(), wait = reader.u8();
     const auto first = reader.u32();
-    const auto audio = reader.u8(), quality = reader.u8(), renderer = reader.u8(), reserved = reader.u8();
+    const auto audio = reader.u8(), quality = reader.u8(), renderer = reader.u8(), scale_mode = reader.u8();
     const auto reconnect_timeout = reader.u16();
     const auto destination = reader.counted();
-    if (flags > 15 || wait > 1 || first < 1000 || first > 86400000 ||
-        audio > 2 || quality > 2 || renderer > 2 || reserved != 0 || reconnect_timeout > 3600 ||
+    if (flags > 31 || wait > 1 || first < 1000 || first > 86400000 ||
+        audio > 2 || quality > 2 || renderer > 2 || scale_mode > 1 || reconnect_timeout > 3600 ||
         destination.empty() || !valid_ssh_destination(destination) || 30 + destination.size() > size) return false;
     if (protocol::parse_launch(std::string_view(payload).substr(30 + destination.size()), protocol::reference_profile,
                                options.request) != protocol::WireError::None) return false;
@@ -397,9 +397,11 @@ bool receive_launch(int fd, LaunchOptions& options, Deadline until) {
     options.show_damage = (flags & 2) != 0;
     options.mic = (flags & 4) != 0;
     options.no_tray = (flags & 8) != 0;
+    options.custom_geometry = (flags & 16) != 0;
     options.audio = static_cast<AudioMode>(audio);
     options.quality = static_cast<QualityMode>(quality);
     options.renderer = renderer;
+    options.scale_mode = scale_mode;
     options.reconnect_timeout = reconnect_timeout;
     options.timing.wait_forever = wait != 0;
     options.timing.first_content = std::chrono::milliseconds(first);

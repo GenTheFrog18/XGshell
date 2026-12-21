@@ -177,24 +177,27 @@ void X11WindowObserver::intern_atoms() {
         "_NET_CLIENT_LIST", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_WINDOW_TYPE",
         "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_UTILITY",
         "_NET_WM_WINDOW_TYPE_TOOLBAR", "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_POPUP_MENU",
-        "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", "_NET_WM_WINDOW_TYPE_TOOLTIP",
-        "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_DOCK", "_NET_WM_WINDOW_TYPE_DESKTOP",
-        "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_STATE", "_NET_WM_STATE_MODAL",
-        "WM_STATE", "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_ACTIVE_WINDOW",
+        "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", "_NET_WM_WINDOW_TYPE_COMBO", "_NET_WM_WINDOW_TYPE_DND",
+        "_NET_WM_WINDOW_TYPE_TOOLTIP", "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_DOCK",
+        "_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_STATE",
+        "_NET_WM_STATE_MODAL", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT",
+        "_NET_MOVERESIZE_WINDOW", "WM_STATE", "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_ACTIVE_WINDOW",
     };
     constexpr auto count = static_cast<int>(std::size(names));
     Atom atoms[count]{};
-    // Batch all 22 atoms in a single X11 round-trip.
+    // Batch all EWMH and ICCCM atoms in a single X11 round-trip.
     XInternAtoms(display_, const_cast<char**>(names), count, False, atoms);
     unsigned long* const targets[] = {
         &atom_net_client_list_, &atom_net_wm_name_, &atom_utf8_string_, &atom_net_wm_window_type_,
         &atom_net_wm_window_type_normal_, &atom_net_wm_window_type_dialog_,
         &atom_net_wm_window_type_utility_, &atom_net_wm_window_type_toolbar_,
         &atom_net_wm_window_type_menu_, &atom_net_wm_window_type_popup_menu_,
-        &atom_net_wm_window_type_dropdown_menu_, &atom_net_wm_window_type_tooltip_,
+        &atom_net_wm_window_type_dropdown_menu_, &atom_net_wm_window_type_combo_,
+        &atom_net_wm_window_type_dnd_, &atom_net_wm_window_type_tooltip_,
         &atom_net_wm_window_type_splash_, &atom_net_wm_window_type_dock_,
         &atom_net_wm_window_type_desktop_, &atom_net_wm_window_type_notification_,
-        &atom_net_wm_state_, &atom_net_wm_state_modal_, &atom_wm_state_,
+        &atom_net_wm_state_, &atom_net_wm_state_modal_, &atom_net_wm_state_max_horz_,
+        &atom_net_wm_state_max_vert_, &atom_net_moveresize_window_, &atom_wm_state_,
         &atom_wm_protocols_, &atom_wm_delete_window_, &atom_net_active_window_,
     };
     for (int i = 0; i < count; ++i) *targets[i] = atoms[i];
@@ -258,26 +261,34 @@ std::optional<WindowObservation> X11WindowObserver::read_observation(Xid xid) {
 
         if (!previous) XSelectInput(display_, window, PropertyChangeMask | StructureNotifyMask);
 
-        Atom type = None;
         for_property(display_, window, atom_net_wm_window_type_, XA_ATOM,
-                     [&type](const unsigned char* data, int format, unsigned long count, unsigned long) {
-                         if (format == 32 && count != 0) type = read_prop<Atom>(data);
-                     }, 1);
-        if (type != None) {
-            observation.window_type = type;
-            if (type == atom_net_wm_window_type_normal_) observation.type = RemoteType::Normal;
-            else if (type == atom_net_wm_window_type_dialog_) observation.type = RemoteType::Dialog;
-            else if (type == atom_net_wm_window_type_utility_) observation.type = RemoteType::Utility;
-            else if (type == atom_net_wm_window_type_toolbar_) observation.type = RemoteType::Toolbar;
-            else if (type == atom_net_wm_window_type_menu_) observation.type = RemoteType::Menu;
-            else if (type == atom_net_wm_window_type_popup_menu_) observation.type = RemoteType::PopupMenu;
-            else if (type == atom_net_wm_window_type_dropdown_menu_) observation.type = RemoteType::DropdownMenu;
-            else if (type == atom_net_wm_window_type_tooltip_) observation.type = RemoteType::Tooltip;
-            else if (type == atom_net_wm_window_type_splash_) observation.type = RemoteType::Splash;
-            else if (type == atom_net_wm_window_type_dock_) observation.type = RemoteType::Dock;
-            else if (type == atom_net_wm_window_type_desktop_) observation.type = RemoteType::Desktop;
-            else if (type == atom_net_wm_window_type_notification_) observation.type = RemoteType::Notification;
-        }
+                     [this, &observation](const unsigned char* data, int format, unsigned long count, unsigned long) {
+                         if (format != 32 || count == 0) return;
+                         for (unsigned long i = 0; i < count; ++i) {
+                             const Atom type = read_prop<Atom>(data, i);
+                             RemoteType mapped = RemoteType::Unknown;
+                             if (type == atom_net_wm_window_type_normal_) mapped = RemoteType::Normal;
+                             else if (type == atom_net_wm_window_type_dialog_) mapped = RemoteType::Dialog;
+                             else if (type == atom_net_wm_window_type_utility_) mapped = RemoteType::Utility;
+                             else if (type == atom_net_wm_window_type_toolbar_) mapped = RemoteType::Toolbar;
+                             else if (type == atom_net_wm_window_type_menu_) mapped = RemoteType::Menu;
+                             else if (type == atom_net_wm_window_type_popup_menu_) mapped = RemoteType::PopupMenu;
+                             else if (type == atom_net_wm_window_type_dropdown_menu_) mapped = RemoteType::DropdownMenu;
+                             else if (type == atom_net_wm_window_type_combo_) mapped = RemoteType::Combo;
+                             else if (type == atom_net_wm_window_type_dnd_) mapped = RemoteType::Dnd;
+                             else if (type == atom_net_wm_window_type_tooltip_) mapped = RemoteType::Tooltip;
+                             else if (type == atom_net_wm_window_type_splash_) mapped = RemoteType::Splash;
+                             else if (type == atom_net_wm_window_type_dock_) mapped = RemoteType::Dock;
+                             else if (type == atom_net_wm_window_type_desktop_) mapped = RemoteType::Desktop;
+                             else if (type == atom_net_wm_window_type_notification_) mapped = RemoteType::Notification;
+                             if (mapped != RemoteType::Unknown) {
+                                 observation.window_type = type;
+                                 observation.type = mapped;
+                                 return;
+                             }
+                         }
+                         observation.window_type = read_prop<Atom>(data, 0);
+                     }, 16);
 
         for_property(display_, window, atom_wm_state_, atom_wm_state_,
                      [&observation](const unsigned char* data, int format,
@@ -593,11 +604,53 @@ bool X11WindowObserver::request_resize(LifetimeId lifetime_id, unsigned width,
     if (width == 0 || height == 0 || width > 65535 || height > 65535) return false;
     X11IoErrors io_errors(display_);
     X11Errors errors(display_, xid);
+    const int screen = DefaultScreen(display_);
+    const unsigned screen_w = static_cast<unsigned>(std::max(1, DisplayWidth(display_, screen)));
+    const unsigned screen_h = static_cast<unsigned>(std::max(1, DisplayHeight(display_, screen)));
+    const bool recenter =
+        record->observation.geometry.x < 0 || record->observation.geometry.y < 0 ||
+        static_cast<std::int64_t>(record->observation.geometry.x) + width > screen_w ||
+        static_cast<std::int64_t>(record->observation.geometry.y) + height > screen_h;
+
+    // Clear maximized state so Openbox honors programmatic resize requests cleanly.
+    if (atom_net_wm_state_ && atom_net_wm_state_max_horz_ && atom_net_wm_state_max_vert_) {
+        XEvent unmax{};
+        unmax.xclient.type = ClientMessage;
+        unmax.xclient.window = static_cast<Window>(xid);
+        unmax.xclient.message_type = static_cast<Atom>(atom_net_wm_state_);
+        unmax.xclient.format = 32;
+        unmax.xclient.data.l[0] = 0;
+        unmax.xclient.data.l[1] = static_cast<long>(atom_net_wm_state_max_horz_);
+        unmax.xclient.data.l[2] = static_cast<long>(atom_net_wm_state_max_vert_);
+        unmax.xclient.data.l[3] = 2;
+        XSendEvent(display_, static_cast<Window>(root_), False,
+                   SubstructureRedirectMask | SubstructureNotifyMask, &unmax);
+    }
+
+    if (atom_net_moveresize_window_) {
+        XEvent mr{};
+        mr.xclient.type = ClientMessage;
+        mr.xclient.window = static_cast<Window>(xid);
+        mr.xclient.message_type = static_cast<Atom>(atom_net_moveresize_window_);
+        mr.xclient.format = 32;
+        const long flags = (2L << 12) | (1L << 10) | (1L << 11) |
+                           (recenter ? ((1L << 8) | (1L << 9)) : 0L) | 1L;
+        mr.xclient.data.l[0] = flags;
+        mr.xclient.data.l[1] = recenter ? 0L : static_cast<long>(record->observation.geometry.x);
+        mr.xclient.data.l[2] = recenter ? 0L : static_cast<long>(record->observation.geometry.y);
+        mr.xclient.data.l[3] = static_cast<long>(width);
+        mr.xclient.data.l[4] = static_cast<long>(height);
+        XSendEvent(display_, static_cast<Window>(root_), False,
+                   SubstructureRedirectMask | SubstructureNotifyMask, &mr);
+    }
+
     XWindowChanges changes{};
+    changes.x = 0;
+    changes.y = 0;
     changes.width = static_cast<int>(width);
     changes.height = static_cast<int>(height);
-    XConfigureWindow(display_, static_cast<Window>(xid), CWWidth | CWHeight,
-                     &changes);
+    const unsigned mask = static_cast<unsigned>(CWWidth | CWHeight | (recenter ? (CWX | CWY) : 0));
+    XConfigureWindow(display_, static_cast<Window>(xid), mask, &changes);
     XSync(display_, False);
     failure_ = errors.failure("request X11 window operation");
     return failure_.empty() && !errors.disappeared() && !connection_lost_;

@@ -10,12 +10,9 @@
 #include <X11/extensions/Xrender.h>
 #include <algorithm>
 #include <array>
-#include <condition_variable>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <sys/shm.h>
-#include <thread>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -156,6 +153,98 @@ void bgrx32_to_rgb24_avx2(const std::uint8_t* src_base, std::size_t raw_stride,
             dst[2] = src[0];
         }
     }
+}
+
+__attribute__((target("avx2")))
+void bgrx32_to_rgb24_with_shadow_avx2(const std::uint8_t* __restrict src_base, std::size_t raw_stride,
+                                      unsigned width, unsigned height,
+                                      std::uint8_t* __restrict dst,
+                                      std::uint8_t* __restrict shadow_dst) noexcept {
+    const __m256i mask = _mm256_setr_epi8(
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    const bool large_frame = static_cast<std::uint64_t>(width) * height * 3U >= (4ULL * 1024 * 1024);
+    bool streamed = false;
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* src = src_base + y * raw_stride;
+        auto* sh = shadow_dst + static_cast<std::size_t>(y) * width * 4U;
+        const bool sh_nt = ((reinterpret_cast<std::uintptr_t>(sh) & 31U) == 0);
+        const bool dst_nt = large_frame && ((reinterpret_cast<std::uintptr_t>(dst) & 31U) == 0);
+        unsigned x = 0;
+        for (; x + 32 <= width; x += 32, src += 128, dst += 96, sh += 128) {
+            __m256i v0, v1, v2, v3;
+            std::memcpy(&v0, src, 32);
+            std::memcpy(&v1, src + 32, 32);
+            std::memcpy(&v2, src + 64, 32);
+            std::memcpy(&v3, src + 96, 32);
+            if (sh_nt) {
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(sh)), v0);
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(sh + 32)), v1);
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(sh + 64)), v2);
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(sh + 96)), v3);
+                streamed = true;
+            } else {
+                std::memcpy(sh, &v0, 32);
+                std::memcpy(sh + 32, &v1, 32);
+                std::memcpy(sh + 64, &v2, 32);
+                std::memcpy(sh + 96, &v3, 32);
+            }
+            const __m256i s0 = _mm256_shuffle_epi8(v0, mask);
+            const __m256i s1 = _mm256_shuffle_epi8(v1, mask);
+            const __m256i s2 = _mm256_shuffle_epi8(v2, mask);
+            const __m256i s3 = _mm256_shuffle_epi8(v3, mask);
+            const __m128i h0 = _mm256_extracti128_si256(s0, 1);
+            const __m128i h1 = _mm256_extracti128_si256(s1, 1);
+            const __m128i h2 = _mm256_extracti128_si256(s2, 1);
+            const __m128i h3 = _mm256_extracti128_si256(s3, 1);
+            const __m128i a0 = _mm_or_si128(_mm256_castsi256_si128(s0), _mm_slli_si128(h0, 12));
+            const __m128i b0 = _mm_srli_si128(h0, 4);
+            const __m128i a1 = _mm_or_si128(_mm256_castsi256_si128(s1), _mm_slli_si128(h1, 12));
+            const __m128i b1 = _mm_srli_si128(h1, 4);
+            const __m128i a2 = _mm_or_si128(_mm256_castsi256_si128(s2), _mm_slli_si128(h2, 12));
+            const __m128i b2 = _mm_srli_si128(h2, 4);
+            const __m128i a3 = _mm_or_si128(_mm256_castsi256_si128(s3), _mm_slli_si128(h3, 12));
+            const __m128i b3 = _mm_srli_si128(h3, 4);
+            const __m256i o0 = _mm256_inserti128_si256(_mm256_castsi128_si256(a0), _mm_unpacklo_epi64(b0, a1), 1);
+            const __m256i o1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_alignr_epi8(b1, a1, 8)), a2, 1);
+            const __m256i o2 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_unpacklo_epi64(b2, a3)), _mm_alignr_epi8(b3, a3, 8), 1);
+            if (dst_nt) {
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(dst)), o0);
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(dst + 32)), o1);
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(dst + 64)), o2);
+                streamed = true;
+            } else {
+                std::memcpy(dst, &o0, 32);
+                std::memcpy(dst + 32, &o1, 32);
+                std::memcpy(dst + 64, &o2, 32);
+            }
+        }
+        for (; x + 8 <= width; x += 8, src += 32, dst += 24, sh += 32) {
+            __m256i v;
+            std::memcpy(&v, src, 32);
+            if (sh_nt) {
+                _mm256_stream_si256(static_cast<__m256i*>(static_cast<void*>(sh)), v);
+                streamed = true;
+            } else {
+                std::memcpy(sh, &v, 32);
+            }
+            const __m256i shuf = _mm256_shuffle_epi8(v, mask);
+            const __m128i lo = _mm256_castsi256_si128(shuf);
+            const __m128i hi = _mm256_extracti128_si256(shuf, 1);
+            const __m128i out0 = _mm_or_si128(lo, _mm_slli_si128(hi, 12));
+            const auto out1 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hi, 4)));
+            std::memcpy(dst, &out0, 16);
+            std::memcpy(dst + 16, &out1, 8);
+        }
+        for (; x < width; ++x, src += 4, dst += 3, sh += 4) {
+            std::memcpy(sh, src, 4);
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+        }
+    }
+    if (streamed) _mm_sfence();
 }
 
 __attribute__((target("avx2")))
@@ -536,73 +625,6 @@ struct FullCapture::ShmCache {
     unsigned shm_width = 0;
     unsigned shm_height = 0;
 
-    // bounded 3-worker pool for parallel 1080p/4K pixel-diff stripes
-    std::mutex diff_mutex;
-    std::condition_variable diff_cv;
-    std::condition_variable diff_done_cv;
-    std::vector<std::thread> diff_threads;
-    void (*diff_fn)(void*, unsigned) = nullptr;
-    void* diff_ctx = nullptr;
-    unsigned diff_active = 0;
-    unsigned diff_remaining = 0;
-    std::size_t diff_gen = 0;
-    bool diff_stop = false;
-
-    unsigned max_diff_lanes() const noexcept {
-        static const unsigned cached = [] {
-            const unsigned hw = std::thread::hardware_concurrency();
-            return std::clamp(hw ? hw : 1U, 1U, 4U);
-        }();
-        return cached;
-    }
-
-    template <typename Fn>
-    void run_diff_lanes(unsigned lanes, Fn&& fn) {
-        if (lanes <= 1U) {
-            fn(0);
-            return;
-        }
-        const unsigned need = lanes - 1U;
-        while (diff_threads.size() < need) {
-            const unsigned id = static_cast<unsigned>(diff_threads.size()) + 1U;
-            diff_threads.emplace_back([this, id] {
-                std::size_t seen = 0;
-                for (;;) {
-                    void (*task)(void*, unsigned) = nullptr;
-                    void* ctx = nullptr;
-                    {
-                        std::unique_lock<std::mutex> lock(diff_mutex);
-                        diff_cv.wait(lock, [&] { return diff_gen != seen; });
-                        seen = diff_gen;
-                        if (diff_stop) return;
-                        if (id <= diff_active) {
-                            task = diff_fn;
-                            ctx = diff_ctx;
-                        }
-                    }
-                    if (task) {
-                        task(ctx, id);
-                        std::lock_guard<std::mutex> lock(diff_mutex);
-                        if (--diff_remaining == 0) diff_done_cv.notify_one();
-                    }
-                }
-            });
-        }
-        const auto thunk = [](void* ctx, unsigned lane) { (*static_cast<Fn*>(ctx))(lane); };
-        {
-            std::lock_guard<std::mutex> lock(diff_mutex);
-            diff_fn = thunk;
-            diff_ctx = &fn;
-            diff_active = need;
-            diff_remaining = need;
-            ++diff_gen;
-        }
-        diff_cv.notify_all();
-        fn(0);
-        std::unique_lock<std::mutex> lock(diff_mutex);
-        diff_done_cv.wait(lock, [&] { return diff_remaining == 0; });
-    }
-
     void drop_shm_image() noexcept {
         if (shm_image) {
             shm_image->data = nullptr;
@@ -641,17 +663,6 @@ struct FullCapture::ShmCache {
 
     explicit ShmCache(X11WindowObserver& display) : observer(display) { segment.shmid = -1; }
     ~ShmCache() {
-        if (!diff_threads.empty()) {
-            {
-                std::lock_guard<std::mutex> lock(diff_mutex);
-                diff_stop = true;
-                ++diff_gen;
-            }
-            diff_cv.notify_all();
-            for (auto& t : diff_threads) {
-                if (t.joinable()) t.join();
-            }
-        }
         if (damage_region) {
             observer.checked_request(0, [&](Display* d) { XFixesDestroyRegion(d, damage_region); });
             damage_region = 0;
@@ -758,14 +769,12 @@ void FullCapture::drop_shadow(Source& source) noexcept {
     source.shadow = {};
 }
 
-void FullCapture::store_shadow(Source& source, std::uint64_t epoch, unsigned width, unsigned height,
-                               PixelFormat format, bool raw_bgr32, std::span<const std::uint8_t> pixels) noexcept {
+std::uint8_t* FullCapture::prepare_shadow_buffer(Source& source, std::size_t needed) noexcept {
     constexpr std::size_t max_shadow_total = 64ULL * 1024 * 1024;
-    if (pixels.empty() || pixels.size() > max_shadow_total) {
+    if (needed == 0 || needed > max_shadow_total) {
         drop_shadow(source);
-        return;
+        return nullptr;
     }
-    const std::size_t needed = pixels.size();
     while (shadow_bytes_used_ - source.shadow.bytes + needed > max_shadow_total) {
         Source* victim = nullptr;
         for (auto& [_, candidate] : redirected_) {
@@ -774,7 +783,7 @@ void FullCapture::store_shadow(Source& source, std::uint64_t epoch, unsigned wid
         }
         if (!victim) {
             drop_shadow(source);
-            return;
+            return nullptr;
         }
         drop_shadow(*victim);
     }
@@ -782,14 +791,22 @@ void FullCapture::store_shadow(Source& source, std::uint64_t epoch, unsigned wid
         std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[needed]);
         if (!next) {
             drop_shadow(source);
-            return;
+            return nullptr;
         }
         drop_shadow(source);
         source.shadow.pixels = std::move(next);
         source.shadow.bytes = needed;
         shadow_bytes_used_ += needed;
     }
-    std::memcpy(source.shadow.pixels.get(), pixels.data(), needed);
+    source.shadow.epoch = 0;
+    return source.shadow.pixels.get();
+}
+
+void FullCapture::store_shadow(Source& source, std::uint64_t epoch, unsigned width, unsigned height,
+                               PixelFormat format, bool raw_bgr32, std::span<const std::uint8_t> pixels) noexcept {
+    auto* dst = prepare_shadow_buffer(source, pixels.size());
+    if (!dst) return;
+    std::memcpy(dst, pixels.data(), pixels.size());
     source.shadow.epoch = epoch;
     source.shadow.width = width;
     source.shadow.height = height;
@@ -805,11 +822,12 @@ void FullCapture::forget(s02::LifetimeId id) {
     drop_shadow(found->second);
     const auto xid = found->second.xid;
     const auto damage = found->second.damage;
+    const int mode = found->second.redirect_mode ? found->second.redirect_mode : CompositeRedirectAutomatic;
     redirected_.erase(found);
     if (damage) observer_.checked_request(damage, [&](Display* d) { XDamageDestroy(d, damage); });
     const auto current = observer_.registry().find(xid);
     if (current && current->lifetime_id == id) {
-        observer_.checked_request(xid, [&](Display* d) { XCompositeUnredirectWindow(d, xid, CompositeRedirectAutomatic); });
+        observer_.checked_request(xid, [&](Display* d) { XCompositeUnredirectWindow(d, xid, mode); });
     }
 }
 
@@ -840,10 +858,19 @@ CaptureStatus FullCapture::redirect(const s02::WindowRecord& record) {
     Source fresh;
     fresh.xid = xid;
     auto tracked = redirected_.emplace(id, std::move(fresh));
-    const auto result = observer_.checked_request(xid, [&](Display* d) {
-        XCompositeRedirectWindow(d, xid, CompositeRedirectAutomatic);
+    // Manual redirection skips Xvfb automatic root-screen blits we never read.
+    int mode = CompositeRedirectManual;
+    auto result = observer_.checked_request(xid, [&](Display* d) {
+        XCompositeRedirectWindow(d, xid, CompositeRedirectManual);
     });
+    if (result == X11Request::Failed) {
+        mode = CompositeRedirectAutomatic;
+        result = observer_.checked_request(xid, [&](Display* d) {
+            XCompositeRedirectWindow(d, xid, CompositeRedirectAutomatic);
+        });
+    }
     if (result != X11Request::Complete) redirected_.erase(tracked.first);
+    else tracked.first->second.redirect_mode = mode;
     return status_for(result);
 }
 
@@ -1081,6 +1108,7 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
     std::size_t write_offset = 0;
     bool used_shm = false;
     bool fell_back = false;
+    bool fused_shadow_filled = false;
 
     for (const auto& area : areas) {
         const auto raw_stride = stride_for(*layout, area.width);
@@ -1101,8 +1129,27 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
                         single_raw_stride = raw_stride;
                     } else if (use_raw_shadow) {
                         std::memcpy(dst, shm_cache_->segment.shmaddr, raw_stride * area.height);
-                    } else if (!normalize_into(*shm_img, *layout, area.width, area.height, raw_stride, dst)) {
-                        return {CaptureStatus::Unsupported, {}};
+                    } else {
+                        std::uint8_t* shadow_dst = nullptr;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+                        if (has_avx2 && !changed_only && fast_bgr32_layout && layout->channels == 3 &&
+                            areas.size() == 1) {
+                            if (const auto live = redirected_.find(id); live != redirected_.end()) {
+                                shadow_dst = prepare_shadow_buffer(live->second, raw_stride * area.height);
+                            }
+                        }
+                        if (shadow_dst) {
+                            // Fused 1-pass AVX2 streams raw shadow without polluting L3 cache.
+                            bgrx32_to_rgb24_with_shadow_avx2(
+                                reinterpret_cast<const std::uint8_t*>(shm_cache_->segment.shmaddr),
+                                raw_stride, area.width, area.height, dst, shadow_dst);
+                            fused_shadow_filled = true;
+                        } else
+#endif
+                        if (!normalize_into(*shm_img, *layout, area.width, area.height, raw_stride, dst)) {
+                            return {CaptureStatus::Unsupported, {}};
+                        }
                     }
                     copied = true;
                     used_shm = true;
@@ -1162,32 +1209,10 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
         std::vector<s02::Rect> exact_rects;
         if (single_raw_fast) {
             const auto& area = areas.front();
-            const unsigned lanes = (area.height >= 256 &&
-                                    static_cast<std::uint64_t>(area.width) * area.height >= 262144ULL)
-                ? shm_cache_->max_diff_lanes() : 1U;
-            if (lanes > 1U) {
-                std::array<std::vector<s02::Rect>, 4> stripe_rects;
-                const unsigned tile_rows = (area.height + 7U) / 8U;
-                shm_cache_->run_diff_lanes(lanes, [&](unsigned w) {
-                    const unsigned r0 = ((tile_rows * w) / lanes) * 8U;
-                    const unsigned r1 = std::min(area.height, ((tile_rows * (w + 1U)) / lanes) * 8U);
-                    if (r0 >= r1) return;
-                    const s02::Rect slice{area.x, area.y + static_cast<int>(r0), area.width, r1 - r0};
-                    stripe_rects[w] = diff_bgrx32_exact(
-                        shadow_span,
-                        std::span<const std::uint8_t>(single_raw_ptr + static_cast<std::size_t>(r0) * single_raw_stride,
-                                                      static_cast<std::size_t>(slice.height) * single_raw_stride),
-                        single_raw_stride, geometry.width, geometry.height, slice, layout->channels == 3);
-                });
-                for (unsigned w = 0; w < lanes; ++w) {
-                    exact_rects.insert(exact_rects.end(), stripe_rects[w].begin(), stripe_rects[w].end());
-                }
-            } else {
-                exact_rects = diff_bgrx32_exact(
-                    shadow_span,
-                    std::span<const std::uint8_t>(single_raw_ptr, single_raw_stride * area.height),
-                    single_raw_stride, geometry.width, geometry.height, area, layout->channels == 3);
-            }
+            exact_rects = diff_bgrx32_exact(
+                shadow_span,
+                std::span<const std::uint8_t>(single_raw_ptr, single_raw_stride * area.height),
+                single_raw_stride, geometry.width, geometry.height, area, layout->channels == 3);
         } else if (use_raw_shadow) {
             for (const auto& patch : patches) {
                 const std::size_t pstride = static_cast<std::size_t>(patch.rect.width) * 4U;
@@ -1219,12 +1244,12 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
             if (state != CaptureStatus::Captured) return {state, {}};
             return {CaptureStatus::Unchanged, {}};
         }
-        // Keep exact changed boxes crisp without merging across empty gaps.
+        // Never inflate exact changed rects with non-moving neighbor pixels.
         DamageMergePolicy tight_policy;
         tight_policy.max_regions = limits_.max_regions;
         tight_policy.free_merge_pixels = 0;
-        tight_policy.max_waste_percent = 5;
-        tight_policy.full_coverage_percent = 85;
+        tight_policy.max_waste_percent = 0;
+        tight_policy.full_coverage_percent = 100;
         const auto plan = plan_damage(exact_rects, geometry.width, geometry.height, tight_policy);
         if (plan.kind == DamagePlan::Kind::Empty) return {CaptureStatus::Unchanged, {}};
         final_areas = plan.rects;
@@ -1281,7 +1306,14 @@ CaptureResult FullCapture::read(s02::LifetimeId id, std::uint64_t epoch, ReadPre
 
     if (const auto live = redirected_.find(id); live != redirected_.end()) {
         if (!changed_only) {
-            if (fast_bgr32_layout && used_shm && !fell_back) {
+            if (fused_shadow_filled && live->second.shadow.pixels) {
+                live->second.shadow.epoch = epoch;
+                live->second.shadow.width = geometry.width;
+                live->second.shadow.height = geometry.height;
+                live->second.shadow.format = expected_format;
+                live->second.shadow.raw_bgr32 = true;
+                live->second.shadow.last_used = ++shadow_tick_;
+            } else if (fast_bgr32_layout && used_shm && !fell_back) {
                 const std::size_t raw_bytes = static_cast<std::size_t>(geometry.width) * geometry.height * 4U;
                 store_shadow(live->second, epoch, geometry.width, geometry.height, expected_format, true,
                              {reinterpret_cast<const std::uint8_t*>(shm_cache_->segment.shmaddr), raw_bytes});

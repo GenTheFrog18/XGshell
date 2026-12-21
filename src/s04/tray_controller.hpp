@@ -9,7 +9,7 @@ namespace xgshell::s04 {
 
 class TrayController {
 public:
-    TrayController(bool has_audio, bool has_mic);
+    TrayController(bool has_audio, bool has_mic, bool stretch_mode = false);
     ~TrayController();
     TrayController(const TrayController&) = delete;
     TrayController& operator=(const TrayController&) = delete;
@@ -17,6 +17,7 @@ public:
     [[nodiscard]] bool active() const noexcept;
     void set_callbacks(TrayCallbacks callbacks);
     void set_status(TrayStatus status, std::string_view detail);
+    void set_scale_stretch(bool stretch);
 
 private:
     struct Impl;

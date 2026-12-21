@@ -382,6 +382,21 @@ void verify_pipelining_and_popup_update() {
     check(client->cancel(p3.permit) == PresentStatus::Accepted, "cancel earlier pipelined region");
     check(client->commit(p4.permit, std::string("\xaa\xbb\xcc", 3)).status == PresentStatus::Stale,
           "canceling earlier region invalidates dependent later region");
+
+    // Verify popup focus/click-through, flicker-free resize, and stretch mode toggle.
+    check(client->announce({3, 1, SurfaceRole::Tooltip, 1, false, "Hover tip", 2, 12, 8}) == PresentStatus::Accepted &&
+          client->geometry(3, 1, 3, 2) == PresentStatus::Accepted, "announce hover tooltip");
+    auto* tip = widget(*client, 3);
+    check(tip->windowFlags().testFlag(Qt::WindowTransparentForInput),
+          "tooltip must stay transparent for input so it never steals toolbar clicks");
+    check(popup->focusPolicy() == Qt::NoFocus && popup->windowFlags().testFlag(Qt::WindowStaysOnTopHint),
+          "popup menu must float on top without stealing focus from main window");
+    client->set_scale_mode(ScaleMode::Stretch);
+    client->set_scale_mode(ScaleMode::Auto);
+    const auto before_resize = painted(*host).pixelColor(1, 0);
+    check(client->geometry(1, 2, 3, 2) == PresentStatus::Accepted, "advance host epoch for resize");
+    check(painted(*host).pixelColor(1, 0) == before_resize,
+          "active resize epoch keeps previous frame visible instead of flashing black");
 }
 
 }  // namespace

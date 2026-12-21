@@ -59,6 +59,7 @@ struct TrayController::Impl {
     QAction* status_action = nullptr;
     QAction* audio_mute_action = nullptr;
     QAction* mic_mute_action = nullptr;
+    QAction* scale_stretch_action = nullptr;
     QAction* reconnect_action = nullptr;
     QAction* refresh_action = nullptr;
     QAction* stats_action = nullptr;
@@ -67,7 +68,8 @@ struct TrayController::Impl {
     TrayStatus status = TrayStatus::Connecting;
 };
 
-TrayController::TrayController(bool has_audio, bool has_mic) : impl_(std::make_unique<Impl>()) {
+TrayController::TrayController(bool has_audio, bool has_mic, bool stretch_mode)
+    : impl_(std::make_unique<Impl>()) {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
     impl_->menu = std::make_unique<QMenu>();
     impl_->status_action = impl_->menu->addAction(status_label(TrayStatus::Connecting));
@@ -88,7 +90,13 @@ TrayController::TrayController(bool has_audio, bool has_mic) : impl_(std::make_u
             if (impl_->callbacks.on_mic_mute) impl_->callbacks.on_mic_mute(muted);
         });
     }
-    if (has_audio || has_mic) impl_->menu->addSeparator();
+    impl_->scale_stretch_action = impl_->menu->addAction(QStringLiteral("Stretch/Zoom mode"));
+    impl_->scale_stretch_action->setCheckable(true);
+    impl_->scale_stretch_action->setChecked(stretch_mode);
+    QObject::connect(impl_->scale_stretch_action, &QAction::toggled, [this](bool stretch) {
+        if (impl_->callbacks.on_scale_stretch) impl_->callbacks.on_scale_stretch(stretch);
+    });
+    impl_->menu->addSeparator();
 
     impl_->reconnect_action = impl_->menu->addAction(QStringLiteral("Reconnect now"));
     QObject::connect(impl_->reconnect_action, &QAction::triggered, [this] {
@@ -141,6 +149,15 @@ void TrayController::set_status(TrayStatus status, std::string_view detail) {
     impl_->status_action->setText(title);
     impl_->tray->setIcon(make_tray_icon(status));
     impl_->tray->setToolTip(title);
+}
+
+void TrayController::set_scale_stretch(bool stretch) {
+    if (!impl_ || !impl_->scale_stretch_action) return;
+    if (impl_->scale_stretch_action->isChecked() != stretch) {
+        const bool old = impl_->scale_stretch_action->blockSignals(true);
+        impl_->scale_stretch_action->setChecked(stretch);
+        impl_->scale_stretch_action->blockSignals(old);
+    }
 }
 
 }  // namespace xgshell::s04

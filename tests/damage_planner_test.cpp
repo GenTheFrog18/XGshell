@@ -158,6 +158,29 @@ void test_pixel_diff_exact() {
         check(exact.size() == 1 && exact.front() == Rect{37, 20, 1, 1},
               "BGRX32 trims single changed pixel even with padding noise");
     }
+    // Case 6: zero-waste tight policy keeps L-shaped hover and video+toolbar pixel-exact.
+    {
+        const unsigned w = 1920, h = 1080;
+        std::vector<std::uint8_t> shadow(static_cast<std::size_t>(w) * h * 4U, 0x18);
+        std::vector<std::uint8_t> patch = shadow;
+        // Video region crossing parallel stripe boundaries plus a disjoint popup hover highlight.
+        fill_box(patch, w, 4, {200, 180, 1280, 720}, 0x77);
+        fill_box(patch, w, 4, {1600, 40, 240, 24}, 0xcc);
+        fill_box(patch, w, 4, {1600, 64, 32, 160}, 0xdd);
+        const auto exact = diff_bgrx32_exact(shadow, patch, w * 4U, w, h, {0, 0, w, h}, true);
+        DamageMergePolicy strict;
+        strict.max_regions = 64;
+        strict.free_merge_pixels = 0;
+        strict.max_waste_percent = 0;
+        strict.full_coverage_percent = 100;
+        const auto plan = plan_damage(exact, w, h, strict);
+        check(plan.kind == DamagePlan::Kind::Regions, "strict policy keeps disjoint regions");
+        verify_non_overlapping(plan.rects, w, h);
+        std::uint64_t area = 0;
+        for (const auto& r : plan.rects) area += static_cast<std::uint64_t>(r.width) * r.height;
+        const std::uint64_t expected_area = 1280ULL * 720ULL + 240ULL * 24ULL + 32ULL * 160ULL;
+        check(area == expected_area, "zero non-moving pixels may be added across stripes or L-shapes");
+    }
 }
 
 }  // namespace

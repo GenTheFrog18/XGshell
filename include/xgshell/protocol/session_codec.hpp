@@ -25,6 +25,7 @@ public:
     WireError send_transfer(const MediaControl& message, std::string& frame);
     // Charges one full chunk in codec storage and requires writing it before marking done.
     WireError select_chunk(std::uint64_t id, std::string_view& frame);
+    WireError take_chunk(std::uint64_t id, std::string& frame);
     WireError chunk_written();
 
     // Chunk callbacks copy into reserved memory and drop canceled bytes here.
