@@ -2,7 +2,7 @@
 
 > My full security audit (`constantines`) for `GenTheFrog`, comparing `main` against `goyshell`.
 
-I read every C++ file by hand and threw 2.15 million+ attacks and random fuzz tests at XGshell under live memory checkers. I found 9 real bugs and fixed all 9 with automated tests. Zero bugs let anyone take over your PC or run their own code (zero RCE or ACE).
+I read every C++ file by hand. I also threw 2.15 million+ attacks and random fuzz tests at XGshell under live memory checkers. I found 9 real bugs and fixed all 9 with tests. Zero bugs let anyone take over your PC or run foreign code (zero RCE or ACE).
 
 | Severity | Found | Fixed | Notes |
 | --- | ---: | ---: | --- |
@@ -10,25 +10,25 @@ I read every C++ file by hand and threw 2.15 million+ attacks and random fuzz te
 | Medium | 5 | 5 | Path checks, scroll and popup math, RAM growth, box overlap |
 | Low | 4 | 4 | Helper pipes, clean exit, empty cursor, SSH config timing |
 
-I scored every bug with [FIRST CVSS v4.0](https://www.first.org/cvss/v4.0/specification-document) based on actual tested impact. None have public CVE IDs (`None`).
+I scored every bug with [FIRST CVSS v4.0](https://www.first.org/cvss/v4.0/specification-document) from real tested impact. None have public CVE IDs (`None`).
 
 ## What `main` did vs what I fixed
 
 I closed real gaps across five parts of XGshell.
 
-First, I checked SSH login and remote app paths. `main` already ran one fixed server command with no shell, yet app paths allowed `..` jumps and hidden bytes. A local app could also edit your SSH config right between XGshell's check and real login. I blocked dots, messy slashes, and hidden bytes on every app path (`d579b71`), and I locked all proxy and command rules on the real SSH launch (`9569ceb`).
+First, I checked SSH login and remote app paths. `main` ran one fixed server command with no shell. Still, app paths let `..` jumps and hidden bytes slip past. A local app could also edit your SSH config right before login. I blocked dots, double slashes, and hidden bytes on every path (`d579b71`). I also locked all proxy and command rules on the real SSH launch (`9569ceb`).
 
-Second, I audited message parsing and memory limits. `main` checked fields in separate places and kept closed window IDs in RAM forever. I moved checks to one front door before touching memory (`95511fd`) and deleted closed windows right away on both sides (`f451f61`). My 2.1M random fuzzer also caught a 6-box overlap bug in the screen planner, and I patched that loop counter (`9569ceb`).
+Second, I checked message parsing and memory limits. `main` checked fields in separate spots and kept closed window IDs forever. I moved all checks to one front door before touching memory (`95511fd`). I deleted closed windows right away on both sides (`f451f61`). My 2.1M fuzzer also caught a 6-box overlap bug in the planner. I patched that loop counter (`9569ceb`).
 
-Third, I checked window, scroll, and cursor math. `main` used 32-bit math for scroll steps and popup spots, and it read remote cursors with no empty-buffer check. I added limit checks first, moved scroll and popup math to 64-bit bounds (`f451f61`, `d579b71`), and added an empty-cursor fallback (`9569ceb`).
+Third, I checked window, scroll, and cursor math. `main` used 32-bit math for scroll steps and popup spots. It also read remote cursors without an empty-buffer check. I added limit checks first and moved scroll and popup math to 64-bit bounds (`f451f61`, `d579b71`). I added an empty-cursor fallback too (`9569ceb`).
 
-Fourth, I tested helper startup and sudden exits. In `main`, closed terminal pipes could break a helper on start or kill the desktop app before cleanup ran. I moved low helper pipes to safe slots above 3 (`95511fd`) and ignored broken-pipe kills in the desktop app so cleanup always finishes (`4407bd3`).
+Fourth, I tested helper startup and sudden exits. In `main`, closed terminal pipes could break a helper on start. A closed pipe could also kill the desktop app before cleanup ran. I moved low helper pipes above slot 3 (`95511fd`). I ignored broken-pipe kills in the desktop app so cleanup finishes (`4407bd3`).
 
-Fifth, I hardened the binaries. `main` pulled desktop packages into one build without extra memory-safety compile flags. I split the build so `xgshell-server` ships with zero Qt packages, and I turned on strict compile and memory guards on both programs (`95511fd`).
+Fifth, I hardened both binaries and fixed strict Qt6 builds. `main` pulled desktop packages into one build without extra memory guards. I split the build so `xgshell-server` ships with zero Qt or OpenGL libraries. Both final apps turn on strict memory guards and still build cleanly on strict Qt6 distros (`95511fd`, verified on latest `goyshell`).
 
 ## Findings summary
 
-All 9 bugs are fixed and backed by automated tests.
+All 9 bugs are fixed and backed by tests.
 
 | Bug | What happens to you | Score and CWE | Status |
 | --- | --- | --- | --- |
@@ -44,28 +44,28 @@ All 9 bugs are fixed and backed by automated tests.
 
 ## Bug details and fixes
 
-I put the 5 Medium bugs first. The 4 Low bugs sit inside the expandable section below.
+I put the 5 Medium bugs first. The 4 Low bugs sit inside the dropdown below.
 
-In `XGS-SEC-01` (5.3 Medium, CWE-22, CWE-20), a logged-in user could send paths like `/usr/bin/../../../tmp/app` or hidden newline bytes past the launch check. It never ran a shell and stayed inside their own login. I changed the check to inspect every path piece and block dots, double slashes, end slashes, and hidden bytes (`d579b71`).
+In `XGS-SEC-01` (5.3 Medium, CWE-22, CWE-20), a logged-in user could slip `/usr/bin/../../../tmp/app` or newline bytes past the path check. It never ran a shell and stayed in their own login. I changed the check to inspect every path part. Now dots, double slashes, end slashes, and hidden bytes get blocked (`d579b71`).
 
-In `XGS-SEC-03` (5.3 Medium, CWE-190), sending the lowest 32-bit scroll number (`-2147483648`) overflowed math when flipped and stopped that server session under checks. No memory broke. I added limit checks before math and moved scroll totals to 64-bit numbers (`f451f61`).
+In `XGS-SEC-03` (5.3 Medium, CWE-190), sending `-2147483648` for a scroll step overflowed math when flipped. That stopped the server session under checks, with zero memory damage. I added limit checks before math and moved scroll totals to 64-bit numbers (`f451f61`).
 
-In `XGS-SEC-02` (5.1 Medium, CWE-190), a hacked server could send opposite positions (`-2000000000` and `2000000000`) for a window and its popup. Subtracting them overflowed 32-bit math and stopped the client under checks or hid the popup off-screen with zero memory damage. I switched popup math to 64-bit numbers and clamped popups to safe screen bounds (`d579b71`).
+In `XGS-SEC-02` (5.1 Medium, CWE-190), a hacked server could send `-2000000000` and `2000000000` for a window and popup. Subtracting them overflowed 32-bit math. That stopped the client under checks or hid the popup, with zero memory damage. I moved popup math to 64-bit numbers and clamped popups to screen bounds (`d579b71`).
 
-In `XGS-SEC-04` (5.1 Medium, CWE-400), closed window IDs stayed in memory forever, so heavy popup use slowly grew RAM over hours. I deleted closed window entries right away on both sides (`f451f61`). Memory growth over 1,500 updates is now 0.000 KiB per update.
+In `XGS-SEC-04` (5.1 Medium, CWE-400), closed window IDs stayed in memory forever. Heavy popup use slowly grew RAM over hours. I deleted closed window entries right away on both sides (`f451f61`). Growth over 1,500 updates is now 0.000 KiB per update at 126.4 MiB peak.
 
-In `XGS-SEC-09` (5.1 Medium, CWE-670, CWE-754), my 2.1M random fuzzer hit a 6-box layout where merging early boxes pushed two crossing boxes past the loop counter. That sent overlapping boxes and dropped the session with zero memory damage. I updated the loop counter after each merge and added that exact 6-box layout as a permanent test (`9569ceb`).
+In `XGS-SEC-09` (5.1 Medium, CWE-670, CWE-754), my 2.1M fuzzer hit a 6-box layout where one merge pushed two crossing boxes past the loop counter. That sent overlapping boxes and dropped the session, with zero memory damage. I fixed the loop counter after each merge and saved that layout as a test (`9569ceb`).
 
 <details>
 <summary>Show all 4 Low bugs (`XGS-SEC-05` to `XGS-SEC-08`)</summary>
 
-In `XGS-SEC-05` (2.0 Low, CWE-403, CWE-772), starting XGshell with closed terminal inputs could let a pipe reuse a low slot (`0..3`) that stayed closed in the helper, making it quit right away. I moved low pipes above slot 3 before starting helpers (`95511fd`).
+In `XGS-SEC-05` (2.0 Low, CWE-403, CWE-772), starting with closed terminal inputs let a pipe reuse a low slot (`0..3`). That slot stayed closed in the helper, so it quit. I moved low pipes above slot 3 before starting helpers (`95511fd`).
 
-In `XGS-SEC-06` (2.0 Low, CWE-703, CWE-459), closing a terminal pipe (like `xgshell stats <id> | head -n 1`) killed the desktop app before it deleted its socket or stopped SSH. I ignored broken-pipe kills in the desktop app and worker so cleanup always runs (`4407bd3`).
+In `XGS-SEC-06` (2.0 Low, CWE-703, CWE-459), closing a terminal pipe like `xgshell stats <id> | head -n 1` killed the desktop app early. It left sockets or SSH running. I ignored broken-pipe kills in the client and worker so cleanup runs (`4407bd3`).
 
-In `XGS-SEC-08` (2.0 Low, CWE-476), the cursor reader checked cursor size before checking for an empty pixel buffer, which could crash that session. I added an empty-buffer guard first so it falls back cleanly to the normal arrow (`9569ceb`).
+In `XGS-SEC-08` (2.0 Low, CWE-476), the cursor reader checked size before checking for an empty buffer. An empty remote cursor could crash that session. I added an empty-buffer check first so it falls back to the normal arrow (`9569ceb`).
 
-In `XGS-SEC-07` (1.0 Low, CWE-367), a local app able to edit your SSH config between XGshell's check and launch could slip in a banned proxy rule. Anyone able to edit that file already has your local login. I locked proxy, jump, and command rules directly on the real SSH launch (`9569ceb`).
+In `XGS-SEC-07` (1.0 Low, CWE-367), a local app editing your SSH config mid-launch could slip in a banned proxy. Anyone able to edit that file already has your login. I locked proxy, jump, and command rules directly on the real SSH launch (`9569ceb`).
 
 </details>
 
@@ -98,13 +98,13 @@ In `XGS-SEC-07` (1.0 Low, CWE-367), a local app able to edit your SSH config bet
 
 ## How I tested security
 
-I ran every security test on a 4-core Linux PC with live memory and math checkers turned on.
+I ran every security test on a 4-core Linux PC with live memory and math checkers on.
 
-My attack suite (`xgshell-bench-security`) passed all 5 parts under live memory checkers. I sent 50,000 broken network messages including audio, quality, and resume frames (49,576 blocked, 0 crashes), 18 LZ4, Zstd, and JPEG memory bombs (0 leaked bytes), 6 credit and slot tricks, 32 SSH and launch path tricks, and 4 symlink, folder-rights, and 2 GiB cap tricks.
+My attack suite (`xgshell-bench-security`) passed all 5 parts. I sent 50,000 broken messages across video, audio, and resume frames (49,576 blocked, 0 crashes). I sent 18 LZ4, Zstd, and JPEG memory bombs (0 leaked bytes). I also tested 6 credit tricks, 32 SSH and path tricks, and 4 symlink and quota tricks.
 
-I also ran all 28 Debug tests and all 28 memory-checked tests (including audio codec and jitter, hybrid JPEG video, and reconnect handover), plus a 2.1M random fuzzer across input readers. Zero crashes, zero math errors, and zero XGshell memory leaks appeared.
+I ran all 28 Debug tests and all 28 memory-checked tests. A `cppcheck` scan across all 32 source files showed zero errors. A 2.1M random fuzzer across input readers also found zero crashes, math errors, or leaks.
 
-All 6 live crash tests also pass. I tested odd window sizes, 50 churning popups, stuck keys, one-way drops, and sudden forced kills with zero leftover apps or files. Split Release binary checks proved zero Qt and zero OpenGL libraries in `xgshell-server`.
+All 6 live crash tests pass too. I tested odd window sizes, 50 churning popups, stuck keys, one-way drops, and forced kills with zero leftover apps or files. Split Release checks proved zero Qt and zero OpenGL in `xgshell-server`. Both final binaries also keep PIE and read-only relocation locks on.
 
 <details>
 <summary>Run my security test suite yourself</summary>
@@ -118,4 +118,4 @@ ctest --test-dir ../build-asan --output-on-failure
 
 </details>
 
-Other docs are [README.md](../../README.md), my [branch report](../GOYSHELL-REPORT.md), my [speed walkthrough](../BENCHMARK-WALKTHROUGH.md), and our [security policy](../../SECURITY.md).
+See [README.md](../../README.md), my [branch report](../GOYSHELL-REPORT.md), my [speed walkthrough](../BENCHMARK-WALKTHROUGH.md), and our [security policy](../../SECURITY.md).
