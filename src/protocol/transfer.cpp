@@ -51,6 +51,13 @@ Reservation ReservationPool::reserve(std::uint64_t bytes) const {
     }
 }
 
+std::uint64_t ReservationPool::capacity() const { return state_->capacity; }
+
+std::uint64_t ReservationPool::available() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->capacity - state_->used;
+}
+
 std::uint64_t ReservationPool::used() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     return state_->used;

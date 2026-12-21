@@ -4,15 +4,11 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <mutex>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace xgshell::audio {
 namespace {
@@ -343,8 +339,9 @@ struct ByteAccum {
     }
 };
 
-// Lock-free single-producer single-consumer stereo PCM ring buffer with zero runtime heap allocations.
-class SpscStereoRing {
+// Lock-free single-producer single-consumer PCM ring buffer shared by stereo playback and mono mic.
+template <unsigned Channels>
+class SpscPcmRing {
 public:
     std::size_t available() const noexcept {
         return write_pos_.load(std::memory_order_acquire) - read_pos_.load(std::memory_order_acquire);
@@ -355,7 +352,7 @@ public:
         write_pos_.store(0, std::memory_order_release);
     }
 
-    std::size_t push(const std::int16_t* stereo, std::size_t frames) noexcept {
+    std::size_t push(const std::int16_t* samples, std::size_t frames) noexcept {
         const std::size_t w = write_pos_.load(std::memory_order_relaxed);
         const std::size_t r = read_pos_.load(std::memory_order_acquire);
         const std::size_t free_frames = spsc_ring_frames - (w - r);
@@ -363,9 +360,9 @@ public:
         if (take == 0) return 0;
         const std::size_t idx = w & spsc_ring_mask;
         const std::size_t first = std::min(take, spsc_ring_frames - idx);
-        std::memcpy(buf_.data() + idx * 2U, stereo, first * 2U * sizeof(std::int16_t));
+        std::memcpy(buf_.data() + idx * Channels, samples, first * Channels * sizeof(std::int16_t));
         if (take > first) {
-            std::memcpy(buf_.data(), stereo + first * 2U, (take - first) * 2U * sizeof(std::int16_t));
+            std::memcpy(buf_.data(), samples + first * Channels, (take - first) * Channels * sizeof(std::int16_t));
         }
         write_pos_.store(w + take, std::memory_order_release);
         return take;
@@ -378,13 +375,13 @@ public:
         const std::size_t take = std::min(frames, avail);
         if (take == 0) return 0;
         if (muted) {
-            std::memset(dst, 0, take * 2U * sizeof(std::int16_t));
+            std::memset(dst, 0, take * Channels * sizeof(std::int16_t));
         } else {
             const std::size_t idx = r & spsc_ring_mask;
             const std::size_t first = std::min(take, spsc_ring_frames - idx);
-            std::memcpy(dst, buf_.data() + idx * 2U, first * 2U * sizeof(std::int16_t));
+            std::memcpy(dst, buf_.data() + idx * Channels, first * Channels * sizeof(std::int16_t));
             if (take > first) {
-                std::memcpy(dst + first * 2U, buf_.data(), (take - first) * 2U * sizeof(std::int16_t));
+                std::memcpy(dst + first * Channels, buf_.data(), (take - first) * Channels * sizeof(std::int16_t));
             }
         }
         read_pos_.store(r + take, std::memory_order_release);
@@ -400,7 +397,7 @@ public:
 private:
     alignas(64) std::atomic<std::size_t> write_pos_{0};
     alignas(64) std::atomic<std::size_t> read_pos_{0};
-    std::array<std::int16_t, spsc_ring_frames * 2U> buf_{};
+    std::array<std::int16_t, spsc_ring_frames * Channels> buf_{};
 };
 
 }  // namespace
@@ -431,7 +428,7 @@ struct LocalAudioEngine::Impl {
     std::uint32_t pb_last_seq = 0;
     bool pb_have_seq = false;
 
-    SpscStereoRing pb_ring;
+    SpscPcmRing<2> pb_ring;
 
     // Consumer-only drift control state (touched only inside PulseAudio mainloop lock).
     double pb_ema_fill = 0.0;
@@ -443,7 +440,9 @@ struct LocalAudioEngine::Impl {
     std::mutex mic_mutex;
     std::deque<OutgoingAudioFrame> mic_out;
     std::unique_ptr<AudioEncoder> mic_encoder;
-    SilenceGate mic_gate{50, quiet_floor_pcm};
+    SilenceGate mic_gate{60, mic_quiet_floor_pcm};
+    std::array<std::int16_t, default_frame_samples> mic_preroll{};
+    bool mic_has_preroll = false;
     ByteAccum mic_accum;
     std::uint32_t mic_seq = 0;
     std::uint32_t mic_ts = 0;
@@ -552,6 +551,28 @@ struct LocalAudioEngine::Impl {
         static_cast<Impl*>(ud)->drain_to_pulse_locked(s, requested_bytes);
     }
 
+    void queue_mic_frame(const std::int16_t* samples, bool is_silence) {
+        OutgoingAudioFrame out;
+        out.stream = 2;
+        out.sequence = ++mic_seq;
+        out.timestamp = (mic_ts += default_frame_samples);
+        out.samples = default_frame_samples;
+        if (is_silence) {
+            out.codec = CodecId::Silence;
+        } else {
+            EncodedAudio enc;
+            if (!mic_encoder->encode(samples, default_frame_samples, enc)) return;
+            out.codec = enc.codec;
+            out.payload = std::move(enc.bytes);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mic_mutex);
+            if (mic_out.size() >= 32) mic_out.pop_front();
+            mic_out.push_back(std::move(out));
+        }
+        if (wake_io) wake_io();
+    }
+
     static void on_mic_read(PaStream* s, std::size_t, void* ud) {
         auto* self = static_cast<Impl*>(ud);
         if (self->stop_flag.load(std::memory_order_acquire)) return;
@@ -567,30 +588,25 @@ struct LocalAudioEngine::Impl {
             while (self->mic_accum.size() >= frame_bytes && !self->stop_flag.load(std::memory_order_acquire)) {
                 std::memcpy(pcm.data(), self->mic_accum.ptr(), frame_bytes);
                 self->mic_accum.consume(frame_bytes);
-                if (self->mic_muted.load(std::memory_order_acquire)) pcm.fill(0);
+                if (self->mic_muted.load(std::memory_order_acquire)) {
+                    pcm.fill(0);
+                } else {
+                    soft_limit_pcm(pcm.data(), pcm.size());
+                }
+                const bool was_idle = self->mic_gate.idle();
                 bool entered_idle = false;
                 const bool send = self->mic_gate.observe(pcm.data(), pcm.size(), entered_idle);
-                self->mic_ts += default_frame_samples;
-                if (!send && !entered_idle) continue;
-                OutgoingAudioFrame out;
-                out.stream = 2;
-                out.sequence = ++self->mic_seq;
-                out.timestamp = self->mic_ts;
-                out.samples = default_frame_samples;
-                if (entered_idle) {
-                    out.codec = CodecId::Silence;
-                } else {
-                    EncodedAudio enc;
-                    if (!self->mic_encoder->encode(pcm.data(), default_frame_samples, enc)) continue;
-                    out.codec = enc.codec;
-                    out.payload = std::move(enc.bytes);
+                if (!send && !entered_idle) {
+                    self->mic_preroll = pcm;
+                    self->mic_has_preroll = true;
+                    continue;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(self->mic_mutex);
-                    if (self->mic_out.size() >= 16) self->mic_out.pop_front();
-                    self->mic_out.push_back(std::move(out));
+                if (was_idle && send && self->mic_has_preroll) {
+                    // Emit 10 ms pre-roll on wake so sharp clap attacks never get chopped off.
+                    self->queue_mic_frame(self->mic_preroll.data(), false);
+                    self->mic_has_preroll = false;
                 }
-                if (self->wake_io) self->wake_io();
+                self->queue_mic_frame(pcm.data(), entered_idle);
             }
         }
     }
@@ -637,7 +653,8 @@ struct LocalAudioEngine::Impl {
         mic_encoder = std::make_unique<AudioEncoder>(default_sample_rate, 1, lossless, default_mic_bitrate);
         const std::uint32_t frame_bytes = default_frame_samples * sizeof(std::int16_t);
         const PaSampleSpec spec{pa_sample_s16le, default_sample_rate, 1};
-        const PaBufferAttr attr{frame_bytes * 6U, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, frame_bytes};
+        // Generous 240 ms maxlength prevents PipeWire/ALSA block overflows during loud bursts.
+        const PaBufferAttr attr{frame_bytes * 24U, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, frame_bytes};
         pulse.lock();
         PaStream* s = api.stream_new(pulse.context(), "XGshell Microphone", &spec, nullptr);
         if (!s) {
@@ -772,18 +789,21 @@ struct RemoteAudioEngine::Impl {
 
     PulseSession pulse;
     PaStream* capture_stream = nullptr;
+    PaStream* mic_play_stream = nullptr;
     std::string sink_name;
     std::uint32_t sink_module_id = pa_invalid_index;
+    std::string mic_sink_name;
+    std::uint32_t mic_sink_module_id = pa_invalid_index;
     std::string source_name;
     std::uint32_t source_module_id = pa_invalid_index;
-    std::string mic_fifo_path;
-    common::UniqueFd mic_fifo_fd;
 
     std::mutex out_mutex;
     std::deque<OutgoingAudioFrame> playback_out;
 
-    std::mutex mic_mutex;
+    // Producer-only mic decode state feeding a real-time clocked PulseAudio virtual mic.
     AudioDecoder mic_decoder{default_sample_rate, 1};
+    SpscPcmRing<1> mic_ring;
+    std::atomic<bool> mic_stream_open{false};
 
     std::unique_ptr<AudioEncoder> encoder;
     bool cur_lossless = false;
@@ -844,6 +864,64 @@ struct RemoteAudioEngine::Impl {
                 if (self->wake_io) self->wake_io();
             }
         }
+    }
+
+    static void on_mic_play_write(PaStream* s, std::size_t requested_bytes, void* ud) {
+        auto* self = static_cast<Impl*>(ud);
+        if (!s || self->stop_flag.load(std::memory_order_acquire) || requested_bytes < 2U) return;
+        const auto& api = pulse_api();
+        if (api.stream_get_state(s) != pa_stream_ready) return;
+        // Keep virtual mic clocked continuously (silence when idle, instant PCM on claps/voice).
+        const std::size_t avail = self->mic_ring.available();
+        if (avail > default_sample_rate / 5U) {
+            self->mic_ring.skip(avail - default_frame_samples * 2U);
+        }
+        std::size_t rem_frames = requested_bytes / sizeof(std::int16_t);
+        while (rem_frames > 0 && !self->stop_flag.load(std::memory_order_acquire)) {
+            void* dst_void = nullptr;
+            std::size_t chunk_bytes = rem_frames * sizeof(std::int16_t);
+            if (api.stream_begin_write(s, &dst_void, &chunk_bytes) < 0 || !dst_void || chunk_bytes < 2U) break;
+            const std::size_t want_frames = std::min(rem_frames, chunk_bytes / sizeof(std::int16_t));
+            auto* dst = static_cast<std::int16_t*>(dst_void);
+            const std::size_t got = self->mic_ring.pop(dst, want_frames, false);
+            if (got < want_frames) {
+                std::memset(dst + got, 0, (want_frames - got) * sizeof(std::int16_t));
+            }
+            if (api.stream_write(s, dst_void, want_frames * sizeof(std::int16_t), nullptr, 0, pa_seek_relative) < 0) {
+                (void)api.stream_cancel_write(s);
+                break;
+            }
+            rem_frames -= want_frames;
+        }
+    }
+
+    bool start_mic_playback(const std::string& target_sink) {
+        if (!pulse.active()) return false;
+        const auto& api = pulse_api();
+        const std::uint32_t frame_bytes = default_frame_samples * sizeof(std::int16_t);
+        const PaSampleSpec spec{pa_sample_s16le, default_sample_rate, 1};
+        const PaBufferAttr attr{frame_bytes * 10U, frame_bytes * 3U, frame_bytes, frame_bytes, 0xFFFFFFFFU};
+        pulse.lock();
+        PaStream* s = api.stream_new(pulse.context(), "XGshell Virtual Mic Feed", &spec, nullptr);
+        if (!s) {
+            pulse.unlock();
+            return false;
+        }
+        api.stream_set_state_cb(s, &on_stream_state, pulse.mainloop());
+        api.stream_set_write_cb(s, &on_mic_play_write, this);
+        if (api.stream_connect_playback(s, target_sink.c_str(), &attr, pa_stream_adjust_latency, nullptr, nullptr) < 0 ||
+            !wait_stream_ready(pulse, s)) {
+            api.stream_set_state_cb(s, nullptr, nullptr);
+            api.stream_set_write_cb(s, nullptr, nullptr);
+            (void)api.stream_disconnect(s);
+            api.stream_unref(s);
+            pulse.unlock();
+            return false;
+        }
+        mic_play_stream = s;
+        mic_stream_open.store(true, std::memory_order_release);
+        pulse.unlock();
+        return true;
     }
 
     bool start_capture(const std::string& monitor) {
@@ -912,19 +990,33 @@ bool RemoteAudioEngine::start() {
             }
         }
     }
-    if (impl_->want_mic && !impl_->runtime_dir.empty()) {
-        const std::string fifo = impl_->runtime_dir + "/mic.fifo";
-        if (::mkfifo(fifo.c_str(), 0600) == 0) {
-            const std::string name = "xgshell_mic_" + tag;
-            const std::string args = "source_name=" + name + " file=" + fifo + " rate=48000 channels=1 format=s16le";
-            const auto id = impl_->pulse.load_module("module-pipe-source", args.c_str());
-            if (id != pa_invalid_index) {
-                impl_->source_name = name;
-                impl_->source_module_id = id;
-                impl_->mic_fifo_path = fifo;
-                impl_->mic_fifo_fd = common::UniqueFd(::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC));
+    if (impl_->want_mic) {
+        // Real-time null-sink + remap-source works on PulseAudio and PipeWire with zero FIFO drops.
+        const std::string sink_n = "xgshell_mic_sink_" + tag;
+        const std::string sink_args = "sink_name=" + sink_n + " rate=48000 channels=1 format=s16le";
+        const auto sid = impl_->pulse.load_module("module-null-sink", sink_args.c_str());
+        if (sid != pa_invalid_index) {
+            impl_->mic_sink_name = sink_n;
+            impl_->mic_sink_module_id = sid;
+            const std::string src_n = "xgshell_mic_" + tag;
+            const std::string src_args =
+                "master=" + sink_n + ".monitor source_name=" + src_n + " rate=48000 channels=1";
+            const auto rid = impl_->pulse.load_module("module-remap-source", src_args.c_str());
+            if (rid != pa_invalid_index) {
+                impl_->source_name = src_n;
+                impl_->source_module_id = rid;
             } else {
-                ::unlink(fifo.c_str());
+                impl_->source_name = sink_n + ".monitor";
+            }
+            if (!impl_->start_mic_playback(sink_n)) {
+                if (impl_->source_module_id != pa_invalid_index) {
+                    impl_->pulse.unload_module(impl_->source_module_id);
+                    impl_->source_module_id = pa_invalid_index;
+                }
+                impl_->pulse.unload_module(sid);
+                impl_->mic_sink_module_id = pa_invalid_index;
+                impl_->mic_sink_name.clear();
+                impl_->source_name.clear();
             }
         }
     }
@@ -944,7 +1036,7 @@ bool RemoteAudioEngine::active_playback() const noexcept {
 }
 
 bool RemoteAudioEngine::active_mic() const noexcept {
-    return impl_ && impl_->source_module_id != pa_invalid_index;
+    return impl_ && impl_->mic_sink_module_id != pa_invalid_index && impl_->mic_stream_open.load(std::memory_order_acquire);
 }
 
 void RemoteAudioEngine::configure(const protocol::ParsedAudioConfig& cfg) {
@@ -961,18 +1053,13 @@ void RemoteAudioEngine::configure(const protocol::ParsedAudioConfig& cfg) {
 void RemoteAudioEngine::receive_mic(const protocol::ParsedAudioFrame& frame) {
     if (!impl_ || !active_mic() || frame.stream != 2) return;
     if (frame.codec == static_cast<std::uint8_t>(CodecId::Silence)) return;
-    std::vector<std::int16_t> pcm;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mic_mutex);
-        if (!impl_->mic_decoder.decode(static_cast<CodecId>(frame.codec), frame.payload, frame.samples, pcm)) return;
+    if (frame.samples == 0 || frame.samples > hifi_frame_samples) return;
+    std::array<std::int16_t, hifi_frame_samples> pcm{};
+    if (!impl_->mic_decoder.decode_into(static_cast<CodecId>(frame.codec), frame.payload,
+                                        frame.samples, pcm.data(), pcm.size())) {
+        return;
     }
-    if (!impl_->mic_fifo_fd && !impl_->mic_fifo_path.empty()) {
-        impl_->mic_fifo_fd = common::UniqueFd(::open(impl_->mic_fifo_path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC));
-    }
-    if (impl_->mic_fifo_fd && !pcm.empty()) {
-        const auto wrote = ::write(impl_->mic_fifo_fd.get(), pcm.data(), pcm.size() * sizeof(std::int16_t));
-        if (wrote < 0 && errno != EAGAIN && errno != EINTR) impl_->mic_fifo_fd.reset();
-    }
+    (void)impl_->mic_ring.push(pcm.data(), frame.samples);
 }
 
 bool RemoteAudioEngine::pop_playback_frame(OutgoingAudioFrame& out) {
@@ -987,21 +1074,22 @@ bool RemoteAudioEngine::pop_playback_frame(OutgoingAudioFrame& out) {
 void RemoteAudioEngine::stop() {
     if (!impl_) return;
     impl_->stop_flag.store(true, std::memory_order_release);
+    impl_->mic_stream_open.store(false, std::memory_order_release);
     impl_->pulse.stop_stream(impl_->capture_stream);
+    impl_->pulse.stop_stream(impl_->mic_play_stream);
     if (impl_->sink_module_id != pa_invalid_index) {
         impl_->pulse.unload_module(impl_->sink_module_id);
         impl_->sink_module_id = pa_invalid_index;
     }
-    impl_->mic_fifo_fd.reset();
     if (impl_->source_module_id != pa_invalid_index) {
         impl_->pulse.unload_module(impl_->source_module_id);
         impl_->source_module_id = pa_invalid_index;
     }
-    impl_->pulse.close();
-    if (!impl_->mic_fifo_path.empty()) {
-        ::unlink(impl_->mic_fifo_path.c_str());
-        impl_->mic_fifo_path.clear();
+    if (impl_->mic_sink_module_id != pa_invalid_index) {
+        impl_->pulse.unload_module(impl_->mic_sink_module_id);
+        impl_->mic_sink_module_id = pa_invalid_index;
     }
+    impl_->pulse.close();
 }
 
 }  // namespace xgshell::audio

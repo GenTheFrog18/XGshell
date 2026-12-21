@@ -121,8 +121,8 @@ void terminal_controls_keep_queue_capacity() {
     append(body, std::uint32_t{0});
     append(body, std::uint32_t{0});
     unsigned count = 0;
-    while (count < 65 && client.request(Opcode::WindowRequest, body)) ++count;
-    check(count == 56, "ordinary frames stop before consuming the reserve");
+    while (count < 260 && client.request(Opcode::WindowRequest, body)) ++count;
+    check(count == 224, "ordinary frames stop before consuming the reserve");
     client.tick(zero + 50ms); // Queue a scheduled heartbeat into the reserve.
     check(client.failure() == SessionFailure::None && client.request_stop(1, zero + 50ms),
           "heartbeat and STOP fit despite ordinary backlog");

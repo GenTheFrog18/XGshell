@@ -1144,7 +1144,7 @@ private:
                         audio_started = true;
                     }
                     if (audio_started && !peer->stopping() && !peer->ended()) {
-                        for (int i = 0; i < 4; ++i) {
+                        for (int i = 0; i < 4 && peer->can_batch_control(); ++i) {
                             audio::OutgoingAudioFrame pkt;
                             {
                                 std::lock_guard<std::mutex> lock(audio_mutex_);

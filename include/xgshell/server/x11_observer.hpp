@@ -89,6 +89,7 @@ private:
     unsigned long atom_net_wm_state_modal_ = 0;
     unsigned long atom_net_wm_state_max_horz_ = 0;
     unsigned long atom_net_wm_state_max_vert_ = 0;
+    unsigned long atom_net_wm_state_fullscreen_ = 0;
     unsigned long atom_net_moveresize_window_ = 0;
     unsigned long atom_wm_state_ = 0;
     unsigned long atom_wm_protocols_ = 0;

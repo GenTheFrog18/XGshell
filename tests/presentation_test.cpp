@@ -397,6 +397,11 @@ void verify_pipelining_and_popup_update() {
     check(client->geometry(1, 2, 3, 2) == PresentStatus::Accepted, "advance host epoch for resize");
     check(painted(*host).pixelColor(1, 0) == before_resize,
           "active resize epoch keeps previous frame visible instead of flashing black");
+    check(client->announce({4, 1, SurfaceRole::Normal, 0, true, "Desktop App"}) == PresentStatus::Accepted &&
+          client->geometry(4, 1, 640, 480) == PresentStatus::Accepted, "announce desktop-sized window");
+    auto* desktop = widget(*client, 4);
+    check(desktop->minimumSize() == QSize(160, 120),
+          "normal desktop window enforces 160x120 minimum resize floor");
 }
 
 }  // namespace

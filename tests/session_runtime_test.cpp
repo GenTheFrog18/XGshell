@@ -3,6 +3,7 @@
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -230,6 +231,30 @@ void verify_observer(const std::string& display, const std::string& authority,
     const auto resized = observer->registry().find(window).value();
     check(resized.observation.geometry.x == root_x && resized.observation.geometry.y == root_y &&
           resized.geometry_epoch > first.geometry_epoch, "geometry was not reported in root coordinates");
+
+    XSizeHints hints{};
+    hints.flags = PMinSize | PMaxSize;
+    hints.min_width = 160;
+    hints.min_height = 120;
+    hints.max_width = 240;
+    hints.max_height = 180;
+    XSetWMNormalHints(connection, window, &hints);
+    XSync(connection, False);
+    check(observer->request_resize(first.lifetime_id, 1, 1), "min-clamped resize request accepted");
+    until([&] {
+        const auto record = observer->registry().find(window);
+        return record && record->observation.geometry.width == 160 &&
+               record->observation.geometry.height == 120 && !observer->has_pending_updates();
+    }, "resize did not respect WM_NORMAL_HINTS minimum size");
+    check(observer->request_resize(first.lifetime_id, 500, 400), "max-clamped resize request accepted");
+    until([&] {
+        const auto record = observer->registry().find(window);
+        return record && record->observation.geometry.width == 240 &&
+               record->observation.geometry.height == 180 && !observer->has_pending_updates();
+    }, "resize did not respect WM_NORMAL_HINTS maximum size");
+    hints.flags = 0;
+    XSetWMNormalHints(connection, window, &hints);
+    XSync(connection, False);
 
     XIconifyWindow(connection, window, DefaultScreen(connection));
     XFlush(connection);

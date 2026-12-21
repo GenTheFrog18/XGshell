@@ -14,10 +14,10 @@ namespace {
 
 using common::fill_random;
 using namespace protocol;
-constexpr std::size_t control_bytes = 256 * 1024;
-constexpr std::size_t control_frames = 64;
-constexpr std::size_t critical_bytes = 64 * 1024;
-constexpr std::size_t critical_frames = 8;
+constexpr std::size_t control_bytes = 512 * 1024;
+constexpr std::size_t control_frames = 256;
+constexpr std::size_t critical_bytes = 128 * 1024;
+constexpr std::size_t critical_frames = 32;
 
 bool critical_control(Opcode opcode) {
     switch (opcode) {

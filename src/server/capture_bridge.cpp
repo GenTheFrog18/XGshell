@@ -950,7 +950,7 @@ bool CaptureBridge::command(Opcode opcode, std::string_view bytes) {
     packet.append(bytes);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (commands_.size() >= 128) return false;
+        if (commands_.size() >= 512) return false;
         commands_.push_back(std::move(packet));
     }
     cmd_wake_.notify();
@@ -971,7 +971,9 @@ bool CaptureBridge::step() {
         if (completed_.size() >= 128) return true;
     }
     // Packet boundaries keep lifecycle records distinct from compressed frame payloads.
+    const std::uint64_t reserve_floor = std::min<std::uint64_t>(16U * 1024U * 1024U, pool_.capacity() / 4U);
     for (int turn = 0; turn < 512; ++turn) {
+        if (!incoming_ && pool_.available() < reserve_floor) break;
         if (incoming_) {
             const std::size_t rem = incoming_->pixels.size() - received_;
             const auto n = ::recv(pipe_, incoming_->pixels.data() + received_, rem, MSG_DONTWAIT | MSG_TRUNC);

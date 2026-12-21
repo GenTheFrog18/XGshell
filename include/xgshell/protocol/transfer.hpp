@@ -26,6 +26,8 @@ class ReservationPool {
 public:
     explicit ReservationPool(std::uint64_t capacity);
     Reservation reserve(std::uint64_t bytes) const;
+    std::uint64_t capacity() const;
+    std::uint64_t available() const;
     std::uint64_t used() const;
     std::uint64_t peak() const;
     bool owns(const Reservation& reservation) const;

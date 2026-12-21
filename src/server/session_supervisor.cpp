@@ -274,7 +274,8 @@ bool SessionSupervisor::start_xvfb(unsigned width, unsigned height, unsigned dep
                                  std::to_string(height) + "x" + std::to_string(depth);
     OwnedProcess child{-1, -1, 0, ProcessKind::Xvfb, "Xvfb"};
     const bool launched = spawn_child(
-        child, {"Xvfb", "-displayfd", "3", "-screen", "0", geometry, "+extension", "RANDR",
+        child, {"Xvfb", "-displayfd", "3", "-screen", "0", geometry, "+extension", "GLX",
+                "+extension", "RENDER", "+extension", "RANDR",
                 "-auth", resources_.xauthority, "-nolisten", "tcp", "-noreset"},
         {{"XAUTHORITY", resources_.xauthority}}, log_fd, display_pipe[1], error);
     ::close(display_pipe[1]);
@@ -405,6 +406,8 @@ bool SessionSupervisor::launch_application(const std::vector<std::string>& argv,
         {"SDL_RENDER_DRIVER", "software"},
         {"GDK_BACKEND", "x11"},
         {"QT_QPA_PLATFORM", "xcb"},
+        {"MOZ_ENABLE_WAYLAND", "0"},
+        {"MOZ_X11_EGL", "0"},
         {"EGL_PLATFORM", "x11"},
         {"LIBGL_DRI3_DISABLE", "1"},
     };

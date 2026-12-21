@@ -146,7 +146,10 @@ private:
                    bool allow_zstd_delta, bool allow_pipelined,
                    bool allow_audio_pb, bool allow_audio_mic, bool allow_jpeg) {
         const auto canceled = [&] { return canceled_.load(); };
-        if (!supervisor.start_xvfb(launch.width, launch.height, 24, nullptr, canceled) ||
+        // Give Xvfb a 4K-capable virtual screen so Openbox never traps resized windows at startup size.
+        const unsigned screen_w = std::min(profile.axis, std::max(launch.width, 3840U));
+        const unsigned screen_h = std::min(profile.axis, std::max(launch.height, 2160U));
+        if (!supervisor.start_xvfb(screen_w, screen_h, 24, nullptr, canceled) ||
             !supervisor.check_readiness(false, canceled) || canceled() ||
             !supervisor.start_openbox(nullptr) || !supervisor.check_readiness(true, canceled)) {
             result_.error_stage = 3;
@@ -327,7 +330,7 @@ public:
         using namespace protocol;
         if (!peer.transfers() || peer.stage() < 5 || peer.ended()) return;
         if (!peer.stopping() && !runtime.result()) {
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 8 && peer.can_batch_control(); ++i) {
                 audio::OutgoingAudioFrame pkt;
                 if (!runtime.pop_playback_audio(pkt)) break;
                 ParsedAudioFrame wire_fr{pkt.stream, static_cast<std::uint8_t>(pkt.codec),
@@ -352,6 +355,27 @@ public:
                 }
                 if (!peer.publish(window->event, window->payload, now)) return;
             } else {
+                // Drop offers for a source whose earlier transfer is already fenced or canceled to prevent protocol error.
+                bool blocked_by_fenced = false;
+                if (!window->cursor) {
+                    for (const auto& [aid, item] : active_) {
+                        if (!item.cursor && item.source == window->id) {
+                            const auto prog = peer.transfers()->progress(aid);
+                            if (item.fenced || (prog && prog->canceled)) {
+                                blocked_by_fenced = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (blocked_by_fenced) {
+                    std::string ack;
+                    append(ack, window->id);
+                    append(ack, static_cast<std::uint8_t>(0));
+                    append(ack, static_cast<std::uint8_t>(0));
+                    (void)runtime.capture().command(Opcode::Settled, ack);
+                    continue;
+                }
                 const auto id = ++transfer_;
                 const auto descriptor = image_offer(*window, id, window->generation, window->sequence);
                 if (!peer.offer(descriptor, std::move(window->charge), std::move(window->pixels), now)) return;

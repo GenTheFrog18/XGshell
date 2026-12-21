@@ -1,7 +1,9 @@
 #include "xgshell/audio/audio_codec.hpp"
 #include "xgshell/protocol/wire.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -124,6 +126,54 @@ void test_silence_gate_and_jitter() {
     check(jb.pop(out) && out.size() == default_frame_samples * 2U, "pop primed frame");
 }
 
+void test_mic_limiter_and_claps() {
+    std::vector<std::int16_t> quiet{0, 1000, -12000, 24576, -24576};
+    auto copy = quiet;
+    soft_limit_pcm(copy.data(), copy.size());
+    check(copy == quiet, "soft limiter keeps normal speech bit-exact");
+
+    std::vector<std::int16_t> peaks{28000, 32767, -28000, -32767, -32768};
+    soft_limit_pcm(peaks.data(), peaks.size());
+    check(peaks[0] > 24576 && peaks[1] > peaks[0] && peaks[1] < 31500,
+          "positive clap peaks compress smoothly without clipping");
+    check(peaks[2] < -24576 && peaks[3] < peaks[2] && peaks[3] > -31500 && peaks[4] > -31500,
+          "negative clap peaks compress smoothly without wrapping");
+
+    if (!opus_runtime_available()) return;
+    AudioEncoder enc(default_sample_rate, 1, false, default_mic_bitrate);
+    AudioDecoder dec(default_sample_rate, 1);
+    check(enc.using_opus(), "mono mic Opus VOIP encoder active");
+
+    std::vector<std::int16_t> out(default_frame_samples, 0);
+    int clap_peak = 0;
+    for (std::uint32_t f = 0; f < 6; ++f) {
+        std::vector<std::int16_t> pcm(default_frame_samples, 0);
+        if (f == 1) {
+            for (std::size_t i = 0; i < pcm.size(); ++i) {
+                pcm[i] = (i % 2U == 0U) ? 32767 : -32767;
+            }
+        } else if (f >= 2) {
+            for (std::size_t i = 0; i < pcm.size(); ++i) {
+                const double t = static_cast<double>(f * default_frame_samples + i) /
+                                 static_cast<double>(default_sample_rate);
+                pcm[i] = static_cast<std::int16_t>(std::sin(2.0 * 3.1415926535 * 1200.0 * t) * 32000.0);
+            }
+        }
+        soft_limit_pcm(pcm.data(), pcm.size());
+        EncodedAudio pkt;
+        check(enc.encode(pcm.data(), default_frame_samples, pkt), "mono mic encode");
+        check(pkt.codec == CodecId::Opus && pkt.bytes.size() < 400, "compact mono mic frame");
+        check(dec.decode_into(CodecId::Opus, pkt.bytes, default_frame_samples, out.data(), out.size()),
+              "mono mic decode_into");
+        if (f >= 1) {
+            for (const auto s : out) {
+                clap_peak = std::max(clap_peak, std::abs(static_cast<int>(s)));
+            }
+        }
+    }
+    check(clap_peak > 15000, "loud claps and screams preserve strong level through mic Opus");
+}
+
 void test_wire_audio_roundtrip() {
     ParsedAudioConfig cfg{1, 1, 48000, 2, 480, 160000};
     const auto cfg_bytes = payload_for(cfg);
@@ -144,6 +194,7 @@ int main() {
         test_lossless_bit_exact();
         test_opus_low_latency();
         test_silence_gate_and_jitter();
+        test_mic_limiter_and_claps();
         test_wire_audio_roundtrip();
         std::cout << "Audio codec, silence gate, jitter buffer, and wire tests passed\n";
     } catch (const std::exception& e) {

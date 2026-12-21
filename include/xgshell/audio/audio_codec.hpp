@@ -15,8 +15,9 @@ constexpr std::uint16_t default_frame_samples = 480; // 10 ms at 48 kHz (low-lat
 constexpr std::uint16_t hifi_frame_samples = 960;    // 20 ms at 48 kHz (high-fidelity playback mode)
 constexpr std::uint32_t default_stereo_bitrate = 160000;
 constexpr std::uint32_t hifi_stereo_bitrate = 192000;
-constexpr std::uint32_t default_mic_bitrate = 64000;
+constexpr std::uint32_t default_mic_bitrate = 96000;
 constexpr std::int16_t quiet_floor_pcm = 8;          // -72 dBFS gate catches digital dither noise
+constexpr std::int16_t mic_quiet_floor_pcm = 4;      // -78 dBFS mic gate preserves soft speech and clap attacks
 
 enum class CodecId : std::uint8_t {
     Opus = 1,
@@ -34,6 +35,8 @@ struct EncodedAudio {
 [[nodiscard]] bool is_digital_silence(const std::int16_t* pcm, std::size_t sample_count) noexcept;
 [[nodiscard]] bool is_quiet_audio(const std::int16_t* pcm, std::size_t sample_count,
                                   std::int16_t threshold = quiet_floor_pcm) noexcept;
+// Smooth soft-knee peak limiter leaves normal speech untouched and tames sudden claps/screams cleanly.
+void soft_limit_pcm(std::int16_t* pcm, std::size_t sample_count) noexcept;
 
 // Keeps reverb and music tails intact for 500 ms before pausing wire traffic on quiet audio.
 class SilenceGate {

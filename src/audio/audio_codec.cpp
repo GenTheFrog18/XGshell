@@ -18,6 +18,7 @@
 namespace xgshell::audio {
 namespace {
 
+constexpr int opus_app_voip = 2048;
 constexpr int opus_app_audio = 2049;
 constexpr int opus_set_bitrate_req = 4002;
 constexpr int opus_set_vbr_req = 4006;
@@ -27,6 +28,7 @@ constexpr int opus_set_inband_fec_req = 4012;
 constexpr int opus_set_packet_loss_req = 4014;
 constexpr int opus_set_dtx_req = 4016;
 constexpr int opus_set_signal_req = 4024;
+constexpr int opus_signal_voice = 3001;
 constexpr int opus_signal_music = 3002;
 constexpr int opus_bandwidth_fullband = 1105;
 
@@ -357,6 +359,21 @@ bool is_quiet_audio(const std::int16_t* pcm, std::size_t sample_count, std::int1
     return true;
 }
 
+void soft_limit_pcm(std::int16_t* pcm, std::size_t sample_count) noexcept {
+    if (!pcm || sample_count == 0) return;
+    constexpr float knee = 24576.0f;    // -2.5 dBFS: untouched below this level
+    constexpr float headroom = 6224.0f; // Maps extreme peaks smoothly up to 30800 (-0.5 dBFS)
+    for (std::size_t i = 0; i < sample_count; ++i) {
+        const float x = static_cast<float>(pcm[i]);
+        const float ax = std::abs(x);
+        if (ax <= knee) continue;
+        const float over = (ax - knee) / headroom;
+        const float limited = knee + headroom * std::tanh(over);
+        const float signed_out = x < 0.0f ? -limited : limited;
+        pcm[i] = static_cast<std::int16_t>(std::clamp(signed_out, -32767.0f, 32767.0f));
+    }
+}
+
 bool SilenceGate::observe(const std::int16_t* pcm, std::size_t sample_count, bool& entered_idle) noexcept {
     entered_idle = false;
     const bool quiet = floor_ > 0 ? is_quiet_audio(pcm, sample_count, floor_)
@@ -410,21 +427,21 @@ AudioEncoder::AudioEncoder(std::uint32_t sample_rate, std::uint8_t channels, boo
 #endif
     if (!lossless && opus_api().loaded) {
         int err = 0;
+        const int app = state_->channels == 1 ? opus_app_voip : opus_app_audio;
         state_->opus = opus_api().encoder_create(static_cast<std::int32_t>(sample_rate),
-                                                 static_cast<int>(state_->channels), opus_app_audio, &err);
+                                                 static_cast<int>(state_->channels), app, &err);
         if (state_->opus && err == 0) {
             const auto clamped_br = std::clamp<std::uint32_t>(bitrate, 16000, 510000);
             opus_api().encoder_ctl(state_->opus, opus_set_bitrate_req, static_cast<std::int32_t>(clamped_br));
             opus_api().encoder_ctl(state_->opus, opus_set_vbr_req, 1);
             opus_api().encoder_ctl(state_->opus, opus_set_bandwidth_req, opus_bandwidth_fullband);
-            // SSH runs over reliable TCP, so skip in-band FEC overhead and put all bits into music fidelity.
-            opus_api().encoder_ctl(state_->opus, opus_set_complexity_req, state_->channels == 2 ? 6 : 4);
+            // SSH runs over reliable TCP, so skip in-band FEC overhead and put all bits into fidelity.
+            opus_api().encoder_ctl(state_->opus, opus_set_complexity_req, state_->channels == 2 ? 6 : 5);
             opus_api().encoder_ctl(state_->opus, opus_set_inband_fec_req, 0);
             opus_api().encoder_ctl(state_->opus, opus_set_packet_loss_req, 0);
             opus_api().encoder_ctl(state_->opus, opus_set_dtx_req, 0);
-            if (state_->channels == 2) {
-                opus_api().encoder_ctl(state_->opus, opus_set_signal_req, opus_signal_music);
-            }
+            opus_api().encoder_ctl(state_->opus, opus_set_signal_req,
+                                   state_->channels == 2 ? opus_signal_music : opus_signal_voice);
         } else if (state_->opus) {
             opus_api().encoder_destroy(state_->opus);
             state_->opus = nullptr;

@@ -420,7 +420,12 @@ public:
                 }
             }
             resize(initial);
+            apply_size_bounds(static_cast<unsigned>(remote_size_.width()),
+                              static_cast<unsigned>(remote_size_.height()));
             initial_size_ = true;
+        } else {
+            apply_size_bounds(static_cast<unsigned>(remote_size_.width()),
+                              static_cast<unsigned>(remote_size_.height()));
         }
         if (!ordinary(target_.role) && anchor_) apply_anchor_geometry();
         if (!isVisible()) show();
@@ -646,6 +651,23 @@ public:
         refreshing_ = pending;
         setWindowTitle(QString::fromStdString(target_.title) + " - " + message);
     }
+    void apply_size_bounds(unsigned remote_w, unsigned remote_h) {
+        if (!ordinary(target_.role) || !remote_w || !remote_h) return;
+        const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+        const int logical_w = std::max(1, static_cast<int>(std::lround(remote_w / dpr)));
+        const int logical_h = std::max(1, static_cast<int>(std::lround(remote_h / dpr)));
+        // Floor normal desktop apps at 160x120 so windows can never be crushed into a 1-pixel line.
+        if (logical_w >= 160 && logical_h >= 120) {
+            min_logical_w_ = std::max(min_logical_w_, 160);
+            min_logical_h_ = std::max(min_logical_h_, 120);
+        }
+        const int min_w = std::max(1, min_logical_w_);
+        const int min_h = std::max(1, min_logical_h_);
+        const int max_axis = std::max(std::max(min_w, min_h),
+                                      static_cast<int>(std::floor(profile_.axis / dpr)));
+        if (minimumWidth() != min_w || minimumHeight() != min_h) setMinimumSize(min_w, min_h);
+        if (maximumWidth() != max_axis || maximumHeight() != max_axis) setMaximumSize(max_axis, max_axis);
+    }
     void fit_remote(unsigned width, unsigned height) {
         remote_size_ = QSize(static_cast<int>(width), static_cast<int>(height));
         if (!ordinary(target_.role)) {
@@ -653,12 +675,13 @@ public:
             else resize(remote_size_);
             return;
         }
+        apply_size_bounds(width, height);
         if (!initial_size_) return;
         if (scale_mode_ == ScaleMode::Stretch || isMaximized() || isFullScreen()) return;
         if (std::chrono::steady_clock::now() < suppress_fit_until_) return;
         const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
-        const QSize target_logical(std::max(1, static_cast<int>(std::lround(width / dpr))),
-                                   std::max(1, static_cast<int>(std::lround(height / dpr))));
+        const QSize target_logical(std::max(minimumWidth(), static_cast<int>(std::lround(width / dpr))),
+                                   std::max(minimumHeight(), static_cast<int>(std::lround(height / dpr))));
         if (std::abs(target_logical.width() - this->width()) <= 4 &&
             std::abs(target_logical.height() - this->height()) <= 4) return;
         resize(target_logical);
@@ -728,8 +751,10 @@ public:
     void focusInEvent(QFocusEvent*) override { if (ordinary(target_.role)) post(ActionKind::Activate); }
     QSize target_remote_size() const {
         const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
-        unsigned w = static_cast<unsigned>(std::max<long>(1, std::lround(width() * dpr)));
-        unsigned h = static_cast<unsigned>(std::max<long>(1, std::lround(height() * dpr)));
+        const unsigned floor_w = static_cast<unsigned>(std::max<long>(1, std::lround(std::max(1, minimumWidth()) * dpr)));
+        const unsigned floor_h = static_cast<unsigned>(std::max<long>(1, std::lround(std::max(1, minimumHeight()) * dpr)));
+        unsigned w = static_cast<unsigned>(std::max<long>(floor_w, std::lround(width() * dpr)));
+        unsigned h = static_cast<unsigned>(std::max<long>(floor_h, std::lround(height() * dpr)));
         w = std::min(w, profile_.axis);
         h = std::min(h, profile_.axis);
         const auto area = static_cast<std::uint64_t>(w) * h;
@@ -744,7 +769,7 @@ public:
         if (!send_ || !initial_size_ || !ordinary(target_.role) || scale_mode_ == ScaleMode::Stretch) return;
         const QSize desired = target_remote_size();
         if (desired == remote_size_) return;
-        suppress_fit_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+        suppress_fit_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(450);
         if (!resize_timer_) {
             resize_timer_ = new QTimer(this);
             resize_timer_->setSingleShot(true);
@@ -752,11 +777,18 @@ public:
                 if (scale_mode_ == ScaleMode::Stretch || !isVisible() || isMinimized()) return;
                 const QSize req = target_remote_size();
                 if (req == remote_size_) return;
-                suppress_fit_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+                suppress_fit_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(450);
                 Action request{target_.id, target_.epoch, target_.context, ActionKind::Resize};
                 request.x = req.width();
                 request.y = req.height();
                 send_(request);
+                // Re-sync local size if the remote app clamped to its own WM_NORMAL_HINTS minimum.
+                QTimer::singleShot(500, this, [this] {
+                    if (!remote_size_.isEmpty() && std::chrono::steady_clock::now() >= suppress_fit_until_) {
+                        fit_remote(static_cast<unsigned>(remote_size_.width()),
+                                   static_cast<unsigned>(remote_size_.height()));
+                    }
+                });
             });
         }
         resize_timer_->start(40);
@@ -843,6 +875,8 @@ private:
     QMetaObject::Connection dpi_conn_;
     bool screen_connected_ = false;
     QSize remote_size_;
+    int min_logical_w_ = 1;
+    int min_logical_h_ = 1;
     std::chrono::steady_clock::time_point suppress_fit_until_{};
     bool refreshing_ = false;
     Backing backing_;

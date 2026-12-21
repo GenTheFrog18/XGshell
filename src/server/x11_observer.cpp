@@ -181,7 +181,8 @@ void X11WindowObserver::intern_atoms() {
         "_NET_WM_WINDOW_TYPE_TOOLTIP", "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_DOCK",
         "_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_STATE",
         "_NET_WM_STATE_MODAL", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT",
-        "_NET_MOVERESIZE_WINDOW", "WM_STATE", "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_ACTIVE_WINDOW",
+        "_NET_WM_STATE_FULLSCREEN", "_NET_MOVERESIZE_WINDOW", "WM_STATE", "WM_PROTOCOLS",
+        "WM_DELETE_WINDOW", "_NET_ACTIVE_WINDOW",
     };
     constexpr auto count = static_cast<int>(std::size(names));
     Atom atoms[count]{};
@@ -197,8 +198,8 @@ void X11WindowObserver::intern_atoms() {
         &atom_net_wm_window_type_splash_, &atom_net_wm_window_type_dock_,
         &atom_net_wm_window_type_desktop_, &atom_net_wm_window_type_notification_,
         &atom_net_wm_state_, &atom_net_wm_state_modal_, &atom_net_wm_state_max_horz_,
-        &atom_net_wm_state_max_vert_, &atom_net_moveresize_window_, &atom_wm_state_,
-        &atom_wm_protocols_, &atom_wm_delete_window_, &atom_net_active_window_,
+        &atom_net_wm_state_max_vert_, &atom_net_wm_state_fullscreen_, &atom_net_moveresize_window_,
+        &atom_wm_state_, &atom_wm_protocols_, &atom_wm_delete_window_, &atom_net_active_window_,
     };
     for (int i = 0; i < count; ++i) *targets[i] = atoms[i];
 }
@@ -607,25 +608,63 @@ bool X11WindowObserver::request_resize(LifetimeId lifetime_id, unsigned width,
     const int screen = DefaultScreen(display_);
     const unsigned screen_w = static_cast<unsigned>(std::max(1, DisplayWidth(display_, screen)));
     const unsigned screen_h = static_cast<unsigned>(std::max(1, DisplayHeight(display_, screen)));
+    width = std::clamp(width, 1U, screen_w);
+    height = std::clamp(height, 1U, screen_h);
+
+    // Honor ICCCM WM_NORMAL_HINTS (min/max bounds and terminal cell steps) before resizing.
+    XSizeHints hints{};
+    long supplied = 0;
+    if (XGetWMNormalHints(display_, static_cast<Window>(xid), &hints, &supplied)) {
+        if ((hints.flags & PMinSize) && hints.min_width > 0 && hints.min_height > 0) {
+            width = std::max(width, static_cast<unsigned>(hints.min_width));
+            height = std::max(height, static_cast<unsigned>(hints.min_height));
+        }
+        if ((hints.flags & PMaxSize) && hints.max_width > 0 && hints.max_height > 0) {
+            width = std::min(width, static_cast<unsigned>(hints.max_width));
+            height = std::min(height, static_cast<unsigned>(hints.max_height));
+        }
+        if ((hints.flags & PResizeInc) && hints.width_inc > 1 && hints.height_inc > 1) {
+            const unsigned base_w = (hints.flags & PBaseSize) && hints.base_width >= 0
+                ? static_cast<unsigned>(hints.base_width)
+                : ((hints.flags & PMinSize) && hints.min_width > 0 ? static_cast<unsigned>(hints.min_width) : 0U);
+            const unsigned base_h = (hints.flags & PBaseSize) && hints.base_height >= 0
+                ? static_cast<unsigned>(hints.base_height)
+                : ((hints.flags & PMinSize) && hints.min_height > 0 ? static_cast<unsigned>(hints.min_height) : 0U);
+            if (width > base_w) {
+                width = base_w + ((width - base_w) / static_cast<unsigned>(hints.width_inc)) *
+                                 static_cast<unsigned>(hints.width_inc);
+            }
+            if (height > base_h) {
+                height = base_h + ((height - base_h) / static_cast<unsigned>(hints.height_inc)) *
+                                  static_cast<unsigned>(hints.height_inc);
+            }
+        }
+        width = std::clamp(width, 1U, screen_w);
+        height = std::clamp(height, 1U, screen_h);
+    }
+
     const bool recenter =
         record->observation.geometry.x < 0 || record->observation.geometry.y < 0 ||
         static_cast<std::int64_t>(record->observation.geometry.x) + width > screen_w ||
         static_cast<std::int64_t>(record->observation.geometry.y) + height > screen_h;
 
-    // Clear maximized state so Openbox honors programmatic resize requests cleanly.
-    if (atom_net_wm_state_ && atom_net_wm_state_max_horz_ && atom_net_wm_state_max_vert_) {
-        XEvent unmax{};
-        unmax.xclient.type = ClientMessage;
-        unmax.xclient.window = static_cast<Window>(xid);
-        unmax.xclient.message_type = static_cast<Atom>(atom_net_wm_state_);
-        unmax.xclient.format = 32;
-        unmax.xclient.data.l[0] = 0;
-        unmax.xclient.data.l[1] = static_cast<long>(atom_net_wm_state_max_horz_);
-        unmax.xclient.data.l[2] = static_cast<long>(atom_net_wm_state_max_vert_);
-        unmax.xclient.data.l[3] = 2;
+    // Clear maximized and fullscreen states so Openbox honors programmatic resize requests cleanly.
+    const auto clear_wm_state = [&](unsigned long a1, unsigned long a2) {
+        if (!atom_net_wm_state_ || !a1) return;
+        XEvent ev{};
+        ev.xclient.type = ClientMessage;
+        ev.xclient.window = static_cast<Window>(xid);
+        ev.xclient.message_type = static_cast<Atom>(atom_net_wm_state_);
+        ev.xclient.format = 32;
+        ev.xclient.data.l[0] = 0;
+        ev.xclient.data.l[1] = static_cast<long>(a1);
+        ev.xclient.data.l[2] = static_cast<long>(a2);
+        ev.xclient.data.l[3] = 2;
         XSendEvent(display_, static_cast<Window>(root_), False,
-                   SubstructureRedirectMask | SubstructureNotifyMask, &unmax);
-    }
+                   SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+    };
+    clear_wm_state(atom_net_wm_state_max_horz_, atom_net_wm_state_max_vert_);
+    clear_wm_state(atom_net_wm_state_fullscreen_, 0);
 
     if (atom_net_moveresize_window_) {
         XEvent mr{};

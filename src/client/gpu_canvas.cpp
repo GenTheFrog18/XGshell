@@ -396,11 +396,16 @@ bool GpuCanvas::ensure_persistent_slot(unsigned slot, std::size_t needed) {
 }
 
 bool GpuCanvas::upload_persistent_batch(const QImage& img, const std::vector<RegionRect>& rects, bool full) {
+    const unsigned img_w = static_cast<unsigned>(std::max(0, img.width()));
+    const unsigned img_h = static_cast<unsigned>(std::max(0, img.height()));
     std::size_t total = 0;
     for (const auto& r : rects) {
+        if (!r.width || !r.height || r.x >= img_w || r.y >= img_h ||
+            r.width > img_w - r.x || r.height > img_h - r.y) return false;
         total += static_cast<std::size_t>(r.width) * 4U * r.height;
     }
     if (total == 0) return true;
+    if (total > 32U * 1024U * 1024U) return false;
     const unsigned slot = pbo_index_;
     if (!ensure_persistent_slot(slot, total)) return false;
 
