@@ -1,6 +1,6 @@
-#include "s01/local_worker.hpp"
-#include "s01/capture_bridge.hpp"
-#include "xgshell/s01/session_supervisor.hpp"
+#include "client/local_worker.hpp"
+#include "server/capture_bridge.hpp"
+#include "xgshell/server/session_supervisor.hpp"
 
 #include "protocol/bytes.hpp"
 
@@ -25,8 +25,10 @@ namespace {
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
-using namespace xgshell::s01;
-using namespace xgshell::s01::local;
+using namespace xgshell::common;
+using namespace xgshell::transport;
+using namespace xgshell::server;
+using namespace xgshell::client;
 using namespace xgshell::protocol;
 
 void check(bool result, const char* reason) {

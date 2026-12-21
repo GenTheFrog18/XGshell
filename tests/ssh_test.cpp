@@ -1,7 +1,7 @@
-#include "xgshell/s01/ssh_transport.hpp"
+#include "xgshell/transport/ssh_channel.hpp"
 
 #include "protocol/bytes.hpp"
-#include "s01/child_process.hpp"
+#include "common/child_process.hpp"
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -19,7 +19,8 @@ namespace {
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 using namespace xgshell::protocol;
-using namespace xgshell::s01;
+using namespace xgshell::common;
+using namespace xgshell::transport;
 using Clock = std::chrono::steady_clock;
 
 void require(bool ok, const char* context) {

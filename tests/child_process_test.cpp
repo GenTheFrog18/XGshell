@@ -1,4 +1,5 @@
-#include "child_process.hpp"
+#include "common/child_process.hpp"
+#include "common/terminal_ui.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -16,7 +17,7 @@
 
 namespace {
 
-using namespace xgshell::s01;
+using namespace xgshell::common;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
@@ -200,6 +201,27 @@ void verify(const std::string& program, const fs::path& scratch) {
     const auto issue = stop_child(lost.child, 10, 10);
     require(issue && issue->reason == StopFailure::OwnershipLost, "lost ownership must fail closed");
     lost.child.cleanup_complete = true;
+
+    // Verify fast pidfd reaping and clean terminal UI helpers.
+    OwnedProcess fast;
+    fast.kind = ProcessKind::LocalWorker;
+    fast.label = "fast-reap";
+    std::string fast_err;
+    const auto t0 = std::chrono::steady_clock::now();
+    require(spawn_child(fast, {"/bin/true"}, {}, -1, -1, &fast_err), fast_err);
+    std::optional<int> fast_status;
+    require(reap_child(fast, 1000, &fast_status) && fast_status && WIFEXITED(*fast_status) && WEXITSTATUS(*fast_status) == 0,
+            "pidfd reap_child must reap cleanly with exit 0");
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    require(elapsed_ms < 500, "pidfd reap took unexpectedly long");
+
+    set_color_disabled(true);
+    require(!color_enabled(STDOUT_FILENO), "disabled color must stay off");
+    require(std::string_view(ansi(Tone::Red, false)).empty(), "ansi disabled returns empty");
+    require(!std::string_view(ansi(Tone::Green, true)).empty(), "ansi enabled returns escape");
+    require(!hint_for_error("SSH stream closed").empty(), "known errors return actionable hints");
+    set_color_disabled(false);
 }
 
 }  // namespace

@@ -1,5 +1,5 @@
-#include "xgshell/s01/session_supervisor.hpp"
-#include "xgshell/s04/presentation.hpp"
+#include "xgshell/server/session_supervisor.hpp"
+#include "xgshell/client/presentation.hpp"
 
 #include <QApplication>
 #include <QImage>
@@ -22,10 +22,10 @@ extern "C" const char* __lsan_default_suppressions() {
 
 namespace {
 
-using namespace xgshell::s04;
+using namespace xgshell::client;
 using namespace xgshell::protocol;
 namespace fs = std::filesystem;
-using xgshell::s01::SessionResources;
+using xgshell::common::SessionResources;
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -54,7 +54,7 @@ SessionResources resources_for(const fs::path& path) {
 }
 
 struct PrivateDisplay {
-    xgshell::s01::SessionSupervisor owner;
+    xgshell::server::SessionSupervisor owner;
     explicit PrivateDisplay(const fs::path& path) : owner(resources_for(path)) {}
     ~PrivateDisplay() {
         if (owner.stop_ordered(1000, 1000).complete) owner.cleanup_owned_files();
@@ -441,6 +441,9 @@ int main(int argc, char** argv) {
                     gpu_client->set_tray_status(TrayStatus::Reconnecting, "retry 1");
                     gpu_client->set_connection_banner("reconnecting");
                     gpu_client->set_connection_banner({});
+                    gpu_client->set_hud_visible(true);
+                    gpu_client->update_hud({TrayStatus::Connected, "GPU", 2.0, 60.0, 0.08, 128.0});
+                    gpu_client->set_hud_visible(false);
                 }
             }
         }

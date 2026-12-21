@@ -1,5 +1,5 @@
-#include "xgshell/s01/session_supervisor.hpp"
-#include "xgshell/s02/x11_window_observer.hpp"
+#include "xgshell/server/session_supervisor.hpp"
+#include "xgshell/server/x11_observer.hpp"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -21,8 +21,8 @@
 
 namespace {
 namespace fs = std::filesystem;
-using xgshell::s01::SessionResources;
-using xgshell::s01::SessionSupervisor;
+using xgshell::common::SessionResources;
+using xgshell::server::SessionSupervisor;
 
 void check(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -141,7 +141,7 @@ bool can_connect(const std::string& display, const std::string& authority) {
 
 void verify_observer(const std::string& display, const std::string& authority,
                      const std::string& wm_log) {
-    using namespace xgshell::s02;
+    using namespace xgshell::server;
     check(::setenv("XAUTHORITY", authority.c_str(), 1) == 0, "set observer authority");
     std::unique_ptr<Display, decltype(&XCloseDisplay)> client(XOpenDisplay(display.c_str()), XCloseDisplay);
     check(client != nullptr, "open test client display");
@@ -337,7 +337,7 @@ void verify_live_startup(const fs::path& scratch, const fs::path& config) {
 
     a.stop_and_clean();
     check(can_connect(other_display, second.xauthority), "first cleanup stopped the second display");
-    auto disconnected = xgshell::s02::X11WindowObserver::open(other_display.c_str());
+    auto disconnected = xgshell::server::X11WindowObserver::open(other_display.c_str());
     check(disconnected != nullptr, "open observer for display-loss check");
     b.stop_and_clean();
     check(!disconnected->poll(&error) && error.find("connection lost") != std::string::npos,

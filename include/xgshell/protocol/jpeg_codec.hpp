@@ -1,6 +1,6 @@
 #pragma once
 
-#include "xgshell/protocol/lz4_blocks.hpp"
+#include "xgshell/protocol/block_codec.hpp"
 #include "xgshell/protocol/wire.hpp"
 
 #include <cstddef>

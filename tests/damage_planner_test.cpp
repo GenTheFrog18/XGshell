@@ -1,5 +1,5 @@
-#include "xgshell/s03/damage_planner.hpp"
-#include "xgshell/s03/pixel_diff.hpp"
+#include "xgshell/server/damage_planner.hpp"
+#include "xgshell/server/pixel_diff.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -9,8 +9,7 @@
 
 namespace {
 
-using namespace xgshell::s02;
-using namespace xgshell::s03;
+using namespace xgshell::server;
 
 void check(bool ok, const char* msg) {
     if (!ok) throw std::runtime_error(msg);

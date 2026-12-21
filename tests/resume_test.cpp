@@ -1,4 +1,4 @@
-#include "s01/session_resume.hpp"
+#include "server/session_resume.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -11,7 +11,8 @@
 
 namespace {
 
-using namespace xgshell::s01;
+using namespace xgshell::common;
+using namespace xgshell::server;
 using namespace xgshell::protocol;
 namespace fs = std::filesystem;
 

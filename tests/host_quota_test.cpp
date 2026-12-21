@@ -1,4 +1,4 @@
-#include "s01/host_quota.hpp"
+#include "common/host_quota.hpp"
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace {
-using namespace xgshell::s01;
+using namespace xgshell::common;
 namespace fs = std::filesystem;
 
 void check(bool result, const char* reason) {

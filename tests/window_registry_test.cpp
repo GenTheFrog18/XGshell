@@ -1,11 +1,11 @@
-#include "xgshell/s02/window_registry.hpp"
+#include "xgshell/server/window_registry.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <vector>
 
-using namespace xgshell::s02;
+using namespace xgshell::server;
 
 namespace {
 

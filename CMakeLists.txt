@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(XGshellProduction VERSION 1.0.0 LANGUAGES CXX)
+project(XGshell VERSION 1.0.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 
@@ -7,34 +7,42 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(XGSHELL_BUILD_CLIENT "Build the Qt6 client binary and local IPC libraries" ON)
-option(XGSHELL_BUILD_SERVER "Build the remote server binary and X11 capture libraries" ON)
-option(XGSHELL_ENABLE_LZ4 "Enable LZ4 graphics when development files are available" ON)
-option(XGSHELL_ENABLE_ZSTD "Enable Zstd graphics when development files are available" ON)
-option(XGSHELL_ENABLE_JPEG "Enable libjpeg-turbo fast-motion video mode when development files are available" ON)
-option(XGSHELL_WERROR "Treat compiler warnings as errors" ON)
-option(XGSHELL_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
-option(XGSHELL_ENABLE_CLANG_TIDY "Run clang-tidy during compilation when available" OFF)
-option(XGSHELL_BUILD_BENCHMARKS "Build the XGshell brutal qualification benchmark suite" OFF)
+macro(xgshell_option new_name legacy_name doc default_val)
+    if(DEFINED ${legacy_name} AND NOT DEFINED ${new_name})
+        set(${new_name} "${${legacy_name}}" CACHE BOOL "${doc}")
+    else()
+        option(${new_name} "${doc}" ${default_val})
+    endif()
+endmacro()
 
-if(XGSHELL_ENABLE_CLANG_TIDY)
+xgshell_option(XGSHELL_CLIENT XGSHELL_BUILD_CLIENT "Build the Qt6 desktop client binary" ON)
+xgshell_option(XGSHELL_SERVER XGSHELL_BUILD_SERVER "Build the remote X11 server binary" ON)
+xgshell_option(XGSHELL_LZ4 XGSHELL_ENABLE_LZ4 "Enable LZ4 compression when available" ON)
+xgshell_option(XGSHELL_ZSTD XGSHELL_ENABLE_ZSTD "Enable Zstd compression when available" ON)
+xgshell_option(XGSHELL_JPEG XGSHELL_ENABLE_JPEG "Enable libjpeg-turbo fast-motion video mode when available" ON)
+xgshell_option(XGSHELL_STRICT_WARNINGS XGSHELL_WERROR "Treat compiler warnings as errors" ON)
+option(XGSHELL_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+xgshell_option(XGSHELL_CLANG_TIDY XGSHELL_ENABLE_CLANG_TIDY "Run clang-tidy during compilation" OFF)
+xgshell_option(XGSHELL_BENCHMARKS XGSHELL_BUILD_BENCHMARKS "Build micro, e2e, and security benchmarks" OFF)
+
+if(XGSHELL_CLANG_TIDY)
     find_program(XGSHELL_CLANG_TIDY_EXE NAMES clang-tidy)
     if(XGSHELL_CLANG_TIDY_EXE)
         set(CMAKE_CXX_CLANG_TIDY "${XGSHELL_CLANG_TIDY_EXE}")
     else()
-        message(FATAL_ERROR "XGSHELL_ENABLE_CLANG_TIDY is ON but clang-tidy was not found")
+        message(FATAL_ERROR "XGSHELL_CLANG_TIDY is ON but clang-tidy was not found")
     endif()
 endif()
 
-if(NOT XGSHELL_BUILD_CLIENT AND NOT XGSHELL_BUILD_SERVER)
-    message(FATAL_ERROR "Enable at least one of XGSHELL_BUILD_CLIENT or XGSHELL_BUILD_SERVER")
+if(NOT XGSHELL_CLIENT AND NOT XGSHELL_SERVER)
+    message(FATAL_ERROR "Enable at least one of XGSHELL_CLIENT or XGSHELL_SERVER")
 endif()
 
 find_package(Threads REQUIRED)
-if(XGSHELL_BUILD_SERVER)
+if(XGSHELL_SERVER)
     find_package(X11 REQUIRED COMPONENTS Xcomposite Xdamage Xfixes Xrender Xext Xtst)
 endif()
-if(XGSHELL_BUILD_CLIENT)
+if(XGSHELL_CLIENT)
     find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets)
 endif()
 
@@ -48,7 +56,7 @@ target_compile_options(xgshell_warnings INTERFACE
     -Wdouble-promotion -Wimplicit-fallthrough -Wcast-align=strict -Wnon-virtual-dtor -Woverloaded-virtual
     -fPIC
     $<$<CXX_COMPILER_ID:GNU>:-Wlogical-op -Wduplicated-cond -Wduplicated-branches>
-    $<$<BOOL:${XGSHELL_WERROR}>:-Werror>
+    $<$<BOOL:${XGSHELL_STRICT_WARNINGS}>:-Werror>
     $<$<CONFIG:Release>:-fstack-protector-strong -fstack-clash-protection -ftrivial-auto-var-init=pattern>
     $<$<BOOL:${XGSHELL_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all>
 )
@@ -72,9 +80,18 @@ if(XGSHELL_CPPCHECK_EXE)
     )
 endif()
 
+add_library(xgshell_common
+    src/common/child_process.cpp
+    src/common/host_quota.cpp
+    src/common/terminal_ui.cpp
+)
+target_include_directories(xgshell_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
+target_compile_features(xgshell_common PUBLIC cxx_std_23)
+target_link_libraries(xgshell_common PRIVATE xgshell_warnings)
+
 add_library(xgshell_protocol
+    src/protocol/block_codec.cpp
     src/protocol/jpeg_codec.cpp
-    src/protocol/lz4_blocks.cpp
     src/protocol/session_codec.cpp
     src/protocol/transfer.cpp
     src/protocol/wire.cpp
@@ -83,7 +100,7 @@ target_include_directories(xgshell_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_compile_features(xgshell_protocol PUBLIC cxx_std_23)
 target_link_libraries(xgshell_protocol PRIVATE xgshell_warnings Threads::Threads)
 
-if(XGSHELL_ENABLE_LZ4)
+if(XGSHELL_LZ4)
     find_path(LZ4_INCLUDE_DIR NAMES lz4.h)
     find_library(LZ4_LIBRARY NAMES lz4)
     if(LZ4_INCLUDE_DIR AND LZ4_LIBRARY)
@@ -95,7 +112,7 @@ if(XGSHELL_ENABLE_LZ4)
     endif()
 endif()
 
-if(XGSHELL_ENABLE_ZSTD)
+if(XGSHELL_ZSTD)
     find_path(ZSTD_INCLUDE_DIR NAMES zstd.h)
     find_library(ZSTD_LIBRARY NAMES zstd)
     if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
@@ -107,7 +124,7 @@ if(XGSHELL_ENABLE_ZSTD)
     endif()
 endif()
 
-if(XGSHELL_ENABLE_JPEG)
+if(XGSHELL_JPEG)
     find_path(JPEG_INCLUDE_DIR NAMES jpeglib.h)
     find_library(JPEG_LIBRARY NAMES jpeg)
     if(JPEG_INCLUDE_DIR AND JPEG_LIBRARY)
@@ -125,85 +142,80 @@ add_library(xgshell_audio
 )
 target_include_directories(xgshell_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
 target_compile_features(xgshell_audio PUBLIC cxx_std_23)
-target_link_libraries(xgshell_audio PUBLIC xgshell_protocol PRIVATE xgshell_process Threads::Threads ${CMAKE_DL_LIBS} xgshell_warnings)
+target_link_libraries(xgshell_audio PUBLIC xgshell_protocol PRIVATE xgshell_common Threads::Threads ${CMAKE_DL_LIBS} xgshell_warnings)
 if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
     target_include_directories(xgshell_audio PRIVATE "${ZSTD_INCLUDE_DIR}")
     target_link_libraries(xgshell_audio PRIVATE "${ZSTD_LIBRARY}")
     target_compile_definitions(xgshell_audio PRIVATE XGSHELL_HAVE_ZSTD)
 endif()
 
-add_library(xgshell_process
-    src/s01/child_process.cpp
-    src/s01/host_quota.cpp
+add_library(xgshell_transport
+    src/transport/bootstrap.cpp
+    src/transport/session_controller.cpp
+    src/transport/ssh_channel.cpp
 )
-target_include_directories(xgshell_process PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
-target_link_libraries(xgshell_process PRIVATE xgshell_warnings)
+target_include_directories(xgshell_transport PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
+target_compile_features(xgshell_transport PUBLIC cxx_std_23)
+target_link_libraries(xgshell_transport PUBLIC xgshell_protocol PRIVATE xgshell_common xgshell_warnings)
 
-add_library(xgshell_ssh
-    src/s01/bootstrap.cpp
-    src/s01/session_controller.cpp
-    src/s01/ssh_transport.cpp
-)
-target_include_directories(xgshell_ssh PRIVATE src)
-target_link_libraries(xgshell_ssh PUBLIC xgshell_protocol PRIVATE xgshell_process xgshell_warnings)
-
-if(XGSHELL_BUILD_SERVER)
-    add_library(xgshell_s02
-        src/s01/session_runtime.cpp
-        src/s01/session_supervisor.cpp
-        src/s02/window_registry.cpp
-        src/s02/x11_window_observer.cpp
+if(XGSHELL_SERVER)
+    add_library(xgshell_server_core
+        src/server/session_runtime.cpp
+        src/server/session_supervisor.cpp
+        src/server/window_registry.cpp
+        src/server/x11_observer.cpp
     )
-    target_include_directories(xgshell_s02 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
-    target_link_libraries(xgshell_s02 PUBLIC X11::X11 PRIVATE xgshell_process xgshell_warnings)
-    target_compile_features(xgshell_s02 PUBLIC cxx_std_23)
+    target_include_directories(xgshell_server_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE src)
+    target_link_libraries(xgshell_server_core PUBLIC X11::X11 xgshell_transport PRIVATE xgshell_common xgshell_warnings)
+    target_compile_features(xgshell_server_core PUBLIC cxx_std_23)
 
-    add_library(xgshell_capture
-        src/s03/damage_planner.cpp
-        src/s03/full_capture.cpp
-        src/s03/pixel_diff.cpp
+    add_library(xgshell_server_capture
+        src/server/damage_planner.cpp
+        src/server/screen_capture.cpp
+        src/server/pixel_diff.cpp
     )
-    target_link_libraries(xgshell_capture PUBLIC xgshell_s02 xgshell_protocol
+    target_link_libraries(xgshell_server_capture PUBLIC xgshell_server_core xgshell_protocol
         PRIVATE X11::Xcomposite X11::Xdamage X11::Xfixes X11::Xrender X11::Xext Threads::Threads xgshell_warnings)
 
-    add_library(xgshell_remote_session
-        src/s01/controlled_stdio.cpp
-        src/s01/capture_bridge.cpp
-        src/s01/display_input.cpp
-        src/s01/session_resume.cpp
+    add_library(xgshell_server_session
+        src/server/stdio_session.cpp
+        src/server/capture_bridge.cpp
+        src/server/display_input.cpp
+        src/server/session_resume.cpp
     )
-    target_include_directories(xgshell_remote_session PRIVATE src)
-    target_link_libraries(xgshell_remote_session PRIVATE
-        X11::Xtst xgshell_capture xgshell_audio xgshell_ssh xgshell_process Threads::Threads xgshell_warnings)
+    target_include_directories(xgshell_server_session PRIVATE src)
+    target_link_libraries(xgshell_server_session PRIVATE
+        X11::Xtst xgshell_server_capture xgshell_audio xgshell_transport xgshell_common Threads::Threads xgshell_warnings)
 
-    add_executable(xgshell-server src/server_main.cpp)
-    target_link_libraries(xgshell-server PRIVATE xgshell_s02 xgshell_ssh xgshell_remote_session xgshell_warnings)
+    add_executable(xgshell-server src/server/main.cpp)
+    target_link_libraries(xgshell-server PRIVATE xgshell_server_core xgshell_transport xgshell_server_session xgshell_warnings)
     install(TARGETS xgshell-server RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 endif()
 
-if(XGSHELL_BUILD_CLIENT)
-    add_library(xgshell_presentation
-        src/s04/gpu_canvas.cpp
-        src/s04/presentation.cpp
-        src/s04/tray_controller.cpp
+if(XGSHELL_CLIENT)
+    add_library(xgshell_client_ui
+        src/client/debug_hud.cpp
+        src/client/gpu_canvas.cpp
+        src/client/presentation.cpp
+        src/client/tray_controller.cpp
     )
-    target_include_directories(xgshell_presentation PRIVATE src)
-    target_link_libraries(xgshell_presentation PUBLIC xgshell_protocol
+    target_include_directories(xgshell_client_ui PRIVATE src)
+    target_link_libraries(xgshell_client_ui PUBLIC xgshell_protocol
         PRIVATE Qt6::Widgets Qt6::OpenGL Qt6::OpenGLWidgets xgshell_warnings)
 
-    add_library(xgshell_local
-        src/s01/session_stats.cpp
-        src/s01/local_ipc.cpp
-        src/s01/local_worker.cpp
-        src/s01/graphical_worker.cpp
+    add_library(xgshell_client_session
+        src/client/session_stats.cpp
+        src/client/local_ipc.cpp
+        src/client/local_worker.cpp
+        src/client/session_worker.cpp
     )
-    target_include_directories(xgshell_local PRIVATE src)
-    target_link_libraries(xgshell_local PUBLIC xgshell_ssh
-        PRIVATE xgshell_presentation xgshell_audio Qt6::Widgets Threads::Threads xgshell_warnings)
+    target_include_directories(xgshell_client_session PRIVATE src)
+    target_link_libraries(xgshell_client_session PUBLIC xgshell_transport
+        PRIVATE xgshell_client_ui xgshell_audio xgshell_common Qt6::Widgets Threads::Threads xgshell_warnings)
 
-    add_executable(xgshell src/client_main.cpp)
+    add_executable(xgshell src/client/main.cpp)
     target_include_directories(xgshell PRIVATE src)
-    target_link_libraries(xgshell PRIVATE xgshell_local xgshell_process xgshell_warnings)
+    target_link_libraries(xgshell PRIVATE xgshell_client_session xgshell_common xgshell_warnings)
     install(TARGETS xgshell RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
@@ -211,13 +223,13 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(xgshell-host-quota-test tests/host_quota_test.cpp)
     target_include_directories(xgshell-host-quota-test PRIVATE src)
-    target_link_libraries(xgshell-host-quota-test PRIVATE xgshell_process xgshell_warnings)
+    target_link_libraries(xgshell-host-quota-test PRIVATE xgshell_common xgshell_warnings)
     add_test(NAME host_quota_leases COMMAND xgshell-host-quota-test)
     set_tests_properties(host_quota_leases PROPERTIES TIMEOUT 15)
 
-    add_executable(xgshell-lz4-blocks-test tests/lz4_blocks_test.cpp)
-    target_link_libraries(xgshell-lz4-blocks-test PRIVATE xgshell_protocol xgshell_warnings)
-    add_test(NAME protocol_lz4_blocks COMMAND xgshell-lz4-blocks-test)
+    add_executable(xgshell-block-codec-test tests/block_codec_test.cpp)
+    target_link_libraries(xgshell-block-codec-test PRIVATE xgshell_protocol xgshell_warnings)
+    add_test(NAME protocol_block_codec COMMAND xgshell-block-codec-test)
 
     add_executable(xgshell-audio-test tests/audio_test.cpp)
     target_link_libraries(xgshell-audio-test PRIVATE xgshell_audio xgshell_protocol xgshell_warnings)
@@ -241,69 +253,69 @@ if(BUILD_TESTING)
 
     add_executable(xgshell-raw-deadline-test tests/raw_deadline_test.cpp)
     target_include_directories(xgshell-raw-deadline-test PRIVATE src)
-    target_link_libraries(xgshell-raw-deadline-test PRIVATE xgshell_ssh xgshell_warnings)
+    target_link_libraries(xgshell-raw-deadline-test PRIVATE xgshell_transport xgshell_warnings)
     add_test(NAME raw_transfer_safety COMMAND xgshell-raw-deadline-test)
 
-    if(XGSHELL_BUILD_SERVER)
+    if(XGSHELL_SERVER)
         add_executable(xgshell-ssh-test tests/ssh_test.cpp)
         target_include_directories(xgshell-ssh-test PRIVATE src)
-        target_link_libraries(xgshell-ssh-test PRIVATE xgshell_ssh xgshell_process xgshell_warnings)
+        target_link_libraries(xgshell-ssh-test PRIVATE xgshell_transport xgshell_common xgshell_warnings)
         add_test(NAME ssh_bootstrap COMMAND xgshell-ssh-test "$<TARGET_FILE:xgshell-server>")
         set_tests_properties(ssh_bootstrap PROPERTIES TIMEOUT 20)
 
         add_executable(xgshell-session-controller-test tests/session_controller_test.cpp)
         target_include_directories(xgshell-session-controller-test PRIVATE src)
         target_link_libraries(xgshell-session-controller-test PRIVATE
-            xgshell_remote_session xgshell_s02 xgshell_ssh xgshell_process xgshell_warnings)
+            xgshell_server_session xgshell_server_core xgshell_transport xgshell_common xgshell_warnings)
         add_test(NAME session_controller COMMAND xgshell-session-controller-test)
         add_test(NAME session_stalled_display COMMAND xgshell-session-controller-test
                  --live "$<TARGET_FILE:xgshell-server>" stall)
         set_tests_properties(session_controller session_stalled_display PROPERTIES TIMEOUT 20)
 
         add_executable(xgshell-window-registry-test tests/window_registry_test.cpp)
-        target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_s02 xgshell_warnings)
+        target_link_libraries(xgshell-window-registry-test PRIVATE xgshell_server_core xgshell_warnings)
         add_test(NAME window_registry_owner_lifecycle COMMAND xgshell-window-registry-test)
 
         add_executable(xgshell-damage-planner-test tests/damage_planner_test.cpp)
-        target_link_libraries(xgshell-damage-planner-test PRIVATE xgshell_capture xgshell_warnings)
+        target_link_libraries(xgshell-damage-planner-test PRIVATE xgshell_server_capture xgshell_warnings)
         add_test(NAME capture_damage_planner COMMAND xgshell-damage-planner-test)
 
         add_executable(xgshell-session-runtime-test tests/session_runtime_test.cpp)
-        target_link_libraries(xgshell-session-runtime-test PRIVATE xgshell_s02 xgshell_warnings)
+        target_link_libraries(xgshell-session-runtime-test PRIVATE xgshell_server_core xgshell_warnings)
         add_test(NAME session_runtime_paths COMMAND xgshell-session-runtime-test)
 
         add_executable(xgshell-child-process-test tests/child_process_test.cpp)
-        target_include_directories(xgshell-child-process-test PRIVATE src/s01)
-        target_link_libraries(xgshell-child-process-test PRIVATE xgshell_s02 xgshell_warnings)
+        target_include_directories(xgshell-child-process-test PRIVATE src)
+        target_link_libraries(xgshell-child-process-test PRIVATE xgshell_common xgshell_warnings)
         add_test(NAME session_child_processes COMMAND xgshell-child-process-test)
         set_tests_properties(session_child_processes PROPERTIES
             TIMEOUT 20 FAIL_REGULAR_EXPRESSION "stdout marker|stderr marker")
 
         add_executable(xgshell-resume-test tests/resume_test.cpp)
         target_include_directories(xgshell-resume-test PRIVATE src)
-        target_link_libraries(xgshell-resume-test PRIVATE xgshell_remote_session xgshell_protocol xgshell_warnings)
+        target_link_libraries(xgshell-resume-test PRIVATE xgshell_server_session xgshell_protocol xgshell_common xgshell_warnings)
         add_test(NAME session_resume_handover COMMAND xgshell-resume-test)
         set_tests_properties(session_resume_handover PROPERTIES TIMEOUT 15)
     endif()
 
-    if(XGSHELL_BUILD_CLIENT)
+    if(XGSHELL_CLIENT)
         add_executable(xgshell-local-ipc-test tests/local_ipc_test.cpp)
         target_include_directories(xgshell-local-ipc-test PRIVATE src)
-        target_link_libraries(xgshell-local-ipc-test PRIVATE xgshell_local xgshell_process Qt6::Core xgshell_warnings)
+        target_link_libraries(xgshell-local-ipc-test PRIVATE xgshell_client_session xgshell_common Qt6::Core xgshell_warnings)
         add_test(NAME local_ipc_worker COMMAND xgshell-local-ipc-test "$<TARGET_FILE:xgshell>")
         set_tests_properties(local_ipc_worker PROPERTIES TIMEOUT 25)
     endif()
 
-    if(XGSHELL_BUILD_CLIENT AND XGSHELL_BUILD_SERVER)
+    if(XGSHELL_CLIENT AND XGSHELL_SERVER)
         add_executable(xgshell-presentation-test tests/presentation_test.cpp)
-        target_link_libraries(xgshell-presentation-test PRIVATE xgshell_presentation xgshell_s02 Qt6::Widgets xgshell_warnings)
+        target_link_libraries(xgshell-presentation-test PRIVATE xgshell_client_ui xgshell_server_core Qt6::Widgets xgshell_warnings)
         add_test(NAME presentation_rejects_non_xcb COMMAND xgshell-presentation-test non-xcb)
         set_tests_properties(presentation_rejects_non_xcb PROPERTIES TIMEOUT 15)
     endif()
 
-    option(XGSHELL_TEST_PRIVATE_DISPLAY "Run a disposable Xvfb/Openbox integration test" OFF)
-    if(XGSHELL_TEST_PRIVATE_DISPLAY AND XGSHELL_BUILD_SERVER)
-        if(XGSHELL_BUILD_CLIENT)
+    xgshell_option(XGSHELL_PRIVATE_DISPLAY_TESTS XGSHELL_TEST_PRIVATE_DISPLAY "Run disposable Xvfb/Openbox integration tests" OFF)
+    if(XGSHELL_PRIVATE_DISPLAY_TESTS AND XGSHELL_SERVER)
+        if(XGSHELL_CLIENT)
             add_executable(xgshell-menu-fixture tests/menu_fixture.cpp)
             target_link_libraries(xgshell-menu-fixture PRIVATE Qt6::Widgets xgshell_warnings)
             configure_file(tests/menu_fixture.py menu_fixture.py COPYONLY)
@@ -311,20 +323,20 @@ if(BUILD_TESTING)
             add_executable(xgshell-raw-slice-test tests/raw_slice_test.cpp)
             target_include_directories(xgshell-raw-slice-test PRIVATE src)
             target_link_libraries(xgshell-raw-slice-test PRIVATE
-                xgshell_remote_session xgshell_local xgshell_s02 xgshell_process
+                xgshell_server_session xgshell_client_session xgshell_server_core xgshell_common
                 X11::X11 X11::Xtst X11::Xfixes xgshell_warnings)
 
             add_test(NAME presentation_native_xcb COMMAND xgshell-presentation-test)
             set_tests_properties(presentation_native_xcb PROPERTIES TIMEOUT 25)
         endif()
 
-        add_executable(xgshell-full-capture-test tests/full_capture_test.cpp)
-        target_link_libraries(xgshell-full-capture-test PRIVATE xgshell_capture X11::Xrender xgshell_warnings)
-        target_link_options(xgshell-full-capture-test PRIVATE -Wl,--wrap=XShmAttach)
-        add_test(NAME capture_pixels COMMAND xgshell-full-capture-test)
-        add_test(NAME capture_pixels_without_shm COMMAND xgshell-full-capture-test no-shm)
-        add_test(NAME capture_pixels_shm_attach_failure COMMAND xgshell-full-capture-test attach-failure)
-        add_test(NAME capture_requires_composite COMMAND xgshell-full-capture-test no-composite)
+        add_executable(xgshell-screen-capture-test tests/screen_capture_test.cpp)
+        target_link_libraries(xgshell-screen-capture-test PRIVATE xgshell_server_capture X11::Xrender xgshell_warnings)
+        target_link_options(xgshell-screen-capture-test PRIVATE -Wl,--wrap=XShmAttach)
+        add_test(NAME capture_pixels COMMAND xgshell-screen-capture-test)
+        add_test(NAME capture_pixels_without_shm COMMAND xgshell-screen-capture-test no-shm)
+        add_test(NAME capture_pixels_shm_attach_failure COMMAND xgshell-screen-capture-test attach-failure)
+        add_test(NAME capture_requires_composite COMMAND xgshell-screen-capture-test no-composite)
         set_tests_properties(capture_pixels capture_pixels_without_shm capture_pixels_shm_attach_failure
             capture_requires_composite PROPERTIES TIMEOUT 30)
 
@@ -339,9 +351,9 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-if(XGSHELL_BUILD_BENCHMARKS)
-    if(NOT XGSHELL_BUILD_CLIENT OR NOT XGSHELL_BUILD_SERVER)
-        message(FATAL_ERROR "XGSHELL_BUILD_BENCHMARKS requires both XGSHELL_BUILD_CLIENT and XGSHELL_BUILD_SERVER")
+if(XGSHELL_BENCHMARKS)
+    if(NOT XGSHELL_CLIENT OR NOT XGSHELL_SERVER)
+        message(FATAL_ERROR "XGSHELL_BENCHMARKS requires both XGSHELL_CLIENT and XGSHELL_SERVER")
     endif()
 
     add_library(xgshell_bench_common
@@ -355,17 +367,17 @@ if(XGSHELL_BUILD_BENCHMARKS)
     add_executable(xgshell-bench-micro benchmarks/micro_bench.cpp)
     target_include_directories(xgshell-bench-micro PRIVATE src)
     target_link_libraries(xgshell-bench-micro PRIVATE
-        xgshell_bench_common xgshell_capture xgshell_audio xgshell_s02 xgshell_protocol X11::X11 xgshell_warnings)
+        xgshell_bench_common xgshell_server_capture xgshell_audio xgshell_server_core xgshell_protocol X11::X11 xgshell_warnings)
 
     add_executable(xgshell-bench-security benchmarks/security_bench.cpp)
     target_include_directories(xgshell-bench-security PRIVATE src)
     target_link_libraries(xgshell-bench-security PRIVATE
-        xgshell_bench_common xgshell_local xgshell_ssh xgshell_process xgshell_protocol xgshell_warnings)
+        xgshell_bench_common xgshell_client_session xgshell_transport xgshell_common xgshell_protocol xgshell_warnings)
 
     add_executable(xgshell-bench-e2e benchmarks/e2e_bench.cpp)
     target_include_directories(xgshell-bench-e2e PRIVATE src)
     target_link_libraries(xgshell-bench-e2e PRIVATE
-        xgshell_bench_common xgshell_local xgshell_s02 xgshell_process
+        xgshell_bench_common xgshell_client_session xgshell_server_core xgshell_common
         X11::X11 X11::Xtst X11::Xrender Threads::Threads xgshell_warnings)
 
     add_executable(xgshell-bench-compare benchmarks/compare_bench.cpp)

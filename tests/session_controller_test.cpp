@@ -1,7 +1,8 @@
-#include "xgshell/s01/session_controller.hpp"
+#include "xgshell/server/session_supervisor.hpp"
+#include "xgshell/transport/session_controller.hpp"
 
 #include "protocol/bytes.hpp"
-#include "s01/child_process.hpp"
+#include "common/child_process.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -19,7 +20,10 @@ namespace {
 
 using namespace std::chrono_literals;
 using namespace xgshell::protocol;
-using namespace xgshell::s01;
+using namespace xgshell::common;
+using namespace xgshell::transport;
+using xgshell::server::run_controlled_stdio_session;
+using xgshell::server::run_readiness_probe;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 

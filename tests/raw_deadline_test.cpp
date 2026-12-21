@@ -1,5 +1,5 @@
-#include "s01/recovery_episode.hpp"
-#include "s01/transfer_deadline.hpp"
+#include "transport/recovery_episode.hpp"
+#include "transport/transfer_deadline.hpp"
 
 #include "protocol/bytes.hpp"
 
@@ -10,7 +10,7 @@
 namespace {
 
 using namespace std::chrono_literals;
-using namespace xgshell::s01;
+using namespace xgshell::transport;
 using namespace xgshell::protocol;
 
 void check(bool result, const char* message) {

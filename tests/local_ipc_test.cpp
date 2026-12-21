@@ -1,7 +1,7 @@
-#include "s01/local_worker.hpp"
+#include "client/local_worker.hpp"
 
 #include "protocol/bytes.hpp"
-#include "s01/child_process.hpp"
+#include "common/child_process.hpp"
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -21,8 +21,9 @@
 namespace {
 
 using namespace std::chrono_literals;
-using namespace xgshell::s01;
-using namespace xgshell::s01::local;
+using namespace xgshell::common;
+using namespace xgshell::transport;
+using namespace xgshell::client;
 using xgshell::protocol::append;
 using xgshell::protocol::Reader;
 namespace fs = std::filesystem;

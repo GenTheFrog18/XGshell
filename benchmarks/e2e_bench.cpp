@@ -2,7 +2,7 @@
 #include "proc_probe.hpp"
 #include "stats.hpp"
 
-#include "xgshell/s01/session_supervisor.hpp"
+#include "xgshell/server/session_supervisor.hpp"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -577,7 +577,7 @@ struct LiveSession {
     std::string session_id;
     std::string title;
     std::string display_num;
-    std::unique_ptr<xgshell::s01::SessionSupervisor> local_sup;
+    std::unique_ptr<xgshell::server::SessionSupervisor> local_sup;
     Display* local_disp = nullptr;
     Window local_win = 0;
 
@@ -596,12 +596,12 @@ struct LiveSession {
         ::chmod(ctrl.c_str(), 0700);
         sshd.write_client_ssh_config(root, shaper_port);
 
-        xgshell::s01::SessionResources res;
+        xgshell::common::SessionResources res;
         res.runtime_directory = (root / "xgshell-display").string();
         res.xauthority = res.runtime_directory + "/authority";
         res.wm_config = res.runtime_directory + "/openbox.xml";
         res.private_wm_config = true;
-        local_sup = std::make_unique<xgshell::s01::SessionSupervisor>(res);
+        local_sup = std::make_unique<xgshell::server::SessionSupervisor>(res);
         std::string sup_err;
         if (!local_sup->start_xvfb(geom_w + 128, geom_h + 128, 24, &sup_err) ||
             !local_sup->wait_for_x_ready(4000, &sup_err) ||

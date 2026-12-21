@@ -4,14 +4,14 @@
 #include "protocol/bytes.hpp"
 #include "xgshell/audio/audio_codec.hpp"
 #include "xgshell/protocol/jpeg_codec.hpp"
-#include "xgshell/protocol/lz4_blocks.hpp"
+#include "xgshell/protocol/block_codec.hpp"
 #include "xgshell/protocol/session_codec.hpp"
 #include "xgshell/protocol/wire.hpp"
-#include "xgshell/s01/session_supervisor.hpp"
-#include "xgshell/s02/x11_window_observer.hpp"
-#include "xgshell/s03/damage_planner.hpp"
-#include "xgshell/s03/full_capture.hpp"
-#include "xgshell/s03/pixel_diff.hpp"
+#include "xgshell/server/session_supervisor.hpp"
+#include "xgshell/server/x11_observer.hpp"
+#include "xgshell/server/damage_planner.hpp"
+#include "xgshell/server/screen_capture.hpp"
+#include "xgshell/server/pixel_diff.hpp"
 
 #include <X11/Xlib.h>
 #undef None
@@ -32,8 +32,7 @@ namespace {
 
 using namespace xgshell::bench;
 using namespace xgshell::protocol;
-using namespace xgshell::s02;
-using namespace xgshell::s03;
+using namespace xgshell::server;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
@@ -479,12 +478,12 @@ void bench_xvfb_capture(BenchReport& report) {
         ~Guard() { std::error_code ec; fs::remove_all(d, ec); }
     } guard{dir};
 
-    xgshell::s01::SessionResources res;
+    xgshell::common::SessionResources res;
     res.runtime_directory = (dir / "xgshell-display").string();
     res.xauthority = res.runtime_directory + "/authority";
     res.wm_config = res.runtime_directory + "/openbox.xml";
     res.private_wm_config = true;
-    xgshell::s01::SessionSupervisor sup(res);
+    xgshell::server::SessionSupervisor sup(res);
     std::string sup_err;
     if (!sup.start_xvfb(1920, 1080, 24, &sup_err) || !sup.wait_for_x_ready(3000, &sup_err) ||
         !sup.start_openbox(&sup_err) || !sup.wait_for_wm_ready(3000, &sup_err)) {

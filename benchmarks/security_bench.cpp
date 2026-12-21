@@ -2,14 +2,14 @@
 #include "stats.hpp"
 
 #include "protocol/bytes.hpp"
-#include "s01/host_quota.hpp"
-#include "s01/local_ipc.hpp"
+#include "common/host_quota.hpp"
+#include "client/local_ipc.hpp"
 #include "xgshell/protocol/jpeg_codec.hpp"
-#include "xgshell/protocol/lz4_blocks.hpp"
+#include "xgshell/protocol/block_codec.hpp"
 #include "xgshell/protocol/session_codec.hpp"
 #include "xgshell/protocol/transfer.hpp"
 #include "xgshell/protocol/wire.hpp"
-#include "xgshell/s01/ssh_transport.hpp"
+#include "xgshell/transport/ssh_channel.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -30,7 +30,9 @@ namespace {
 
 using namespace xgshell::bench;
 using namespace xgshell::protocol;
-using namespace xgshell::s01;
+using namespace xgshell::common;
+using namespace xgshell::transport;
+namespace local = xgshell::client;
 namespace fs = std::filesystem;
 
 std::string make_frame(Opcode op, std::string_view payload) {
