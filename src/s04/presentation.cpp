@@ -15,8 +15,10 @@
 #include <QImage>
 #include <QPainter>
 #include <QThread>
+#include <QVariant>
 #include <QWidget>
 #include <QWindow>
+#include <QtGlobal>
 
 #include <algorithm>
 #include <chrono>
@@ -531,11 +533,27 @@ public:
         });
         auto* open = new QShortcut(QKeySequence("Ctrl+Alt+M"), this);
         connect(open, &QShortcut::activated, this, [this] { menu_->popup(mapToGlobal(QPoint(0, 0))); });
-        if (QWindow* win = windowHandle()) {
-            connect(win, &QWindow::screenChanged, this, [this](QScreen*) {
+        connect_screen_watcher();
+    }
+    void connect_screen_watcher() {
+        if (screen_connected_ || !ordinary(target_.role)) return;
+        QWindow* win = windowHandle();
+        if (!win) return;
+        screen_connected_ = true;
+        auto bind_screen = [this](QScreen* sc) {
+            QObject::disconnect(dpi_conn_);
+            if (!sc) return;
+            dpi_conn_ = connect(sc, &QScreen::logicalDotsPerInchChanged, this, [this](qreal) {
+                if (gpu_active_ && gpu_) gpu_->update();
                 if (scale_mode_ == ScaleMode::Auto && initial_size_) schedule_remote_resize();
             });
-        }
+        };
+        bind_screen(win->screen());
+        connect(win, &QWindow::screenChanged, this, [this, bind_screen](QScreen* sc) {
+            bind_screen(sc);
+            if (gpu_active_ && gpu_) gpu_->update();
+            if (scale_mode_ == ScaleMode::Auto && initial_size_) schedule_remote_resize();
+        });
     }
     void refresh_status(const QString& message, bool pending) {
         refreshing_ = pending;
@@ -659,11 +677,13 @@ public:
     void changeEvent(QEvent* event) override {
         QWidget::changeEvent(event);
         if (!ordinary(target_.role)) return;
+#if defined(QT_VERSION) && (QT_VERSION >= 0x060600)
         if (event->type() == QEvent::DevicePixelRatioChange) {
             if (gpu_active_ && gpu_) gpu_->update();
             schedule_remote_resize();
             return;
         }
+#endif
         if (event->type() != QEvent::WindowStateChange) return;
         const auto previous = static_cast<QWindowStateChangeEvent*>(event)->oldState();
         if (previous.testFlag(Qt::WindowMinimized) != isMinimized()) {
@@ -728,6 +748,8 @@ private:
     QMenu* menu_ = nullptr;
     QAction* stretch_action_ = nullptr;
     QTimer* resize_timer_ = nullptr;
+    QMetaObject::Connection dpi_conn_;
+    bool screen_connected_ = false;
     QSize remote_size_;
     std::chrono::steady_clock::time_point suppress_fit_until_{};
     bool refreshing_ = false;
@@ -1012,6 +1034,7 @@ PresentStatus Presentation::announce(const Surface& surface) {
     entry.widget->setCursor(state_->active_cursor.cursor);
     entry.widget->setWindowTitle(QString::fromUtf8(surface.title.data(), static_cast<qsizetype>(surface.title.size())));
     if (!entry.widget->winId() || !entry.widget->windowHandle()) return PresentStatus::Platform;
+    entry.widget->connect_screen_watcher();
     if (const auto owner = state_->entries.find(surface.owner); owner != state_->entries.end()) {
         entry.widget->windowHandle()->setTransientParent(owner->second.widget->windowHandle());
     }
