@@ -1,4 +1,7 @@
 #include "client/local_worker.hpp"
+#include "client/monitor.hpp"
+#include <algorithm>
+#include <set>
 
 #include "protocol/bytes.hpp"
 #include "common/child_process.hpp"
@@ -343,6 +346,89 @@ void stats_samples() {
     check(pool.used() == 0 && pool.peak() == 80, "peak survives release");
 }
 
+void monitor_measurement() {
+    using S = SessionStats;
+    using M = MonitorStats;
+    auto id = *make_id();
+    M stats, decoded;
+    stats[M::Damage] = 1;
+    stats.codecs[2] = {7, 100, 125};
+    auto packet = monitor_reply(id, stats);
+    check(valid_message(packet, true) && !valid_message(packet, false) &&
+          !read_monitor(packet, *make_id(), decoded) && read_monitor(packet, id, decoded) &&
+          decoded[M::Damage] && decoded.codecs[2].encoded == 125, "bounded extended snapshot");
+    packet.body += 'x';
+    check(!valid_message(packet, true) && !read_monitor(packet, id, decoded), "no trailing fields");
+    stats[M::Damage] = 2;
+    check(!read_monitor(monitor_reply(id, stats), id, decoded), "invalid damage readback");
+    Message set{Kind::SetDamageV1, id_body(id)};
+    check(!valid_message(set, false), "boolean required");
+    set.body += char(1);
+    check(valid_message(set, false) && !valid_message(set, true), "damage set direction");
+    set.body.back() = char(2);
+    check(!valid_message(set, false), "canonical boolean required");
+    set.body += char(0);
+    check(!valid_message(set, false), "no trailing control bytes");
+
+    Measurement m;
+    m.session = id_text(id);
+    m.id = "test";
+    Reading r;
+    r.valid = r.extended = true;
+    r.stats = decoded;
+    auto& s = r.stats.base;
+    s[S::Uptime] = 500000;
+    m.add(r);
+    check(!m.rows.back().interval.rx, "first observation has no rate");
+    s[S::Uptime] += 1250000;
+    s[S::Received] = 1000;
+    s[S::Raw] = 100;
+    s[S::Encoded] = 125;
+    for (int i = 0; i < 129; ++i) s.times[S::Commit].add(i * 1us);
+    r.elapsed = 1.25;
+    m.add(r);
+    auto v = m.rows.back().interval;
+    check(v.seconds == 1.25 && v.rx == 800 && v.reduction == -25 && v.ratio == .8 && v.lost_samples,
+          "elapsed time, expansion and sample loss");
+    r.elapsed += 1;
+    s[S::Received] = 0;
+    s[S::Uptime] += 1000000;
+    m.add(r);
+    check(m.rows.back().interval.reset && !m.rows.back().interval.rx, "counter reset");
+    m.add({});
+    m.add(r);
+    check(m.rows.back().gap && !m.rows.back().interval.rx, "no bridging missing samples");
+    r.elapsed += 5;
+    s[S::Uptime] += 5000000;
+    m.add(r);
+    check(m.rows.back().gap && !m.rows.back().interval.seconds, "slow observer");
+    for (int i = 0; i < 301; ++i) {
+        ++r.elapsed;
+        s[S::Uptime] += 1000000;
+        m.add(r);
+    }
+    check(m.truncated && m.rows.size() == 300, "bounded rolling history");
+    auto csv = export_csv(m);
+    std::istringstream lines(csv);
+    std::string line;
+    std::getline(lines, line);
+    const auto columns = std::count(line.begin(), line.end(), ',');
+    check(line.starts_with("schema_version,utc,elapsed_s") && line.find("damage_transitions") != std::string::npos,
+          "versioned CSV");
+    std::set<std::string> unique;
+    std::istringstream header(line);
+    while (std::getline(header, line, ',')) check(unique.insert(line).second, "unique CSV fields");
+    unsigned count = 0;
+    while (std::getline(lines, line)) {
+        check(std::count(line.begin(), line.end(), ',') == columns && line.find(m.session) != std::string::npos,
+              "consistent CSV columns and session");
+        ++count;
+    }
+    check(count == 300, "export retained samples only");
+    m = {};
+    check(m.rows.empty() && !m.truncated && s[S::Raw] == 100, "observer reset leaves worker alone");
+}
+
 void monitor_cli(const char* test, const char* cli) {
     Scratch scratch;
     Running run(test, false, "hold");
@@ -350,6 +436,8 @@ void monitor_cli(const char* test, const char* cli) {
     const auto& id = run.options.id;
     Directory directory;
     check(directory.open(false), "monitor lookup");
+    auto legacy = request(directory, id, id, Kind::MonitorQueryV1);
+    receive(legacy, Kind::Reject);
     auto stale = request(directory, id, *make_id(), Kind::StatsQuery);
     receive(stale, Kind::Reject);
     const auto path = scratch.dir / "sample";
@@ -414,11 +502,16 @@ void filesystem_fences() {
     fs::remove(target);
     auto listener = directory.listen(id);
     check(static_cast<bool>(listener), "publish checked socket");
+    bool truncated = false;
+    fs::create_symlink(target, target.parent_path() / id_text(*make_id()));
+    check(directory.candidates(truncated) == std::vector<SessionId>{id} && !truncated,
+          "enumerate only canonical owner sockets without following symlinks");
     struct stat info{};
     check(::lstat(target.c_str(), &info) == 0 && S_ISSOCK(info.st_mode) && (info.st_mode & 0777) == 0600,
           "socket mode is 0600");
     check(::chmod(target.c_str(), 0666) == 0 && !directory.connect(id, Clock::now() + 1s),
           "client refuses an overly broad socket");
+    check(directory.candidates(truncated).empty(), "exclude overly broad socket");
     fs::remove(target);
     std::ofstream(target) << "replacement";
     check(!directory.remove() && fs::is_regular_file(target), "cleanup must preserve replaced socket path");
@@ -451,6 +544,7 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--production-worker") return worker_main(3, argv[2]);
         check(argc == 2, "client program required");
         stats_samples();
+        monitor_measurement();
         monitor_cli(argv[0], argv[1]);
         frame_bounds();
         filesystem_fences();

@@ -121,11 +121,31 @@ Close the window to quit the app. Press `Ctrl+C` in the terminal to stop cleanly
 | Turn off terminal colors | `--no-color` (also honors `NO_COLOR`) |
 | Hide system tray icon | `--no-tray` |
 | Run in background | `xgshell --detach DEST -- PROGRAM [ARG ...]` |
+| Open the Qt session monitor | `xgshell stats` |
 | Check status or live stats | `xgshell status SESSION_ID` or `xgshell stats SESSION_ID` |
 | Re-open a session | `xgshell attach SESSION_ID` |
 | Window menu or full redraw | `Ctrl+Alt+M` or `Ctrl+Shift+F5` |
 
 If no window opens, run `xgshell` in your desktop terminal. If SSH fails, check the hint printed under the error, or run `ssh -G DEST` and turn off forwarding or proxies. If a window freezes, press `Ctrl+Shift+F5` or click Refresh screen in the tray.
+
+## Measure a session
+
+Run `xgshell stats` on the client. Select a running session or paste its ID and press Return.
+Use **Show damage** to highlight committed rectangles for 200 ms. The setting applies only to
+the selected session and stays in effect after you close the monitor. Older workers support
+read-only statistics.
+
+Use **Start / Reset measurement** to begin a new observation. **Pause plots** keeps collecting
+samples. **Export CSV** saves up to the last 300 samples, including the overlay state.
+For headless use, replace `SESSION_ID` with the 32 lowercase hex digits printed by the launcher.
+
+```sh
+xgshell stats SESSION_ID
+xgshell stats SESSION_ID --once
+xgshell stats SESSION_ID --jsonl > session.jsonl
+```
+
+See the [measurement dictionary](docs/performance.md) for units, missing values and limitations.
 
 ## Code layout
 
@@ -170,7 +190,7 @@ cmake --build --preset bench
 | [Branch report](docs/GOYSHELL-REPORT.md) | What I built on `goyshell`, shutdown postmortem, and next steps |
 | [Speed walkthrough](docs/BENCHMARK-WALKTHROUGH.md) | How I got 65x speed, 445x faster shutdown, and all 32 gates |
 | [Security audit](docs/security/SECURITY-REPORT.md) | Threat map, 12 bugs and gaps I fixed, and attack test results |
-| [Live stats](docs/performance.md) | How I use color-coded `xgshell stats` and the live corner HUD |
+| [Live stats](docs/performance.md) | Session monitor, CSV export, timing windows and metric definitions |
 | [Security policy](SECURITY.md) | How to report a security bug to `GenTheFrog` or me privately |
 
 <details>

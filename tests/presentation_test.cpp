@@ -330,6 +330,7 @@ void verify_pipelining_and_popup_update() {
     ReservationPool pool(4096);
     auto client = Presentation::open(session, goyshell_profile(), pool, status);
     check(client && status == PresentStatus::Accepted, "open multi-slot presentation owner");
+    check(client->set_damage(true), "enable before popup creation");
     check(client->announce({1, 1, SurfaceRole::Normal, 0, true, "Host"}) == PresentStatus::Accepted &&
           client->announce({2, 1, SurfaceRole::Popup, 1, false, "Menu"}) == PresentStatus::Accepted,
           "announce host and popup");
@@ -341,6 +342,8 @@ void verify_pipelining_and_popup_update() {
     auto* host = widget(*client, 1);
     auto* popup = widget(*client, 2);
     check(popup->isVisible(), "popup visible after initial commit");
+    check(painted(*popup).pixelColor(1, 1) != QColor(40, 50, 60) && client->set_damage(false) &&
+          painted(*popup).pixelColor(1, 1) == QColor(40, 50, 60), "future popup inherits and clears tint");
     // Updating live popup metadata must not hide an already visible popup.
     client->update_surface({2, 1, SurfaceRole::Popup, 1, false, "Menu updated", 10, 20, true});
     check(popup->isVisible(), "live popup remains visible after metadata update");

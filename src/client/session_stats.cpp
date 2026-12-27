@@ -157,7 +157,8 @@ void print_stats(std::ostream &out, const SessionId &id, const S &stats, const S
     out << std::fixed << std::setprecision(3);
     const auto state = stats[S::Failure] ? "failed" : stats[S::Stopping] ? "stopping" : "running";
     const auto m = measure(stats, previous);
-    const Number ratio = stats[S::Encoded] ? Number(double(stats[S::Raw]) / stats[S::Encoded]) : Number{};
+    Number ratio;
+    if (stats[S::Encoded]) ratio = double(stats[S::Raw]) / stats[S::Encoded];
     auto number = [&](Number n, double scale = 1.) {
         if (n)
             out << *n * scale;

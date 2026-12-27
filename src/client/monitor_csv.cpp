@@ -35,8 +35,11 @@ std::string export_csv(const Measurement &measurement) {
     out << "schema_version,utc,elapsed_s,session,measurement,truncated,stale,gap,reset,ring_loss,extended,"
            "interval_s,rx_protocol_Mbps,tx_protocol_Mbps,updates_s,raw_MB_s,encoded_MB_s,interval_ratio,"
            "interval_reduction_pct,session_ratio,session_reduction_pct";
-    for (auto name : stat_fields)
-        out << ',' << name;
+    for (unsigned i = 0; i < S::FieldCount; ++i) {
+        if (i == S::Lz4Raw) out << ",compressed_raw_B";
+        else if (i == S::Lz4Encoded) out << ",compressed_encoded_B";
+        else out << ',' << stat_fields[i];
+    }
     for (auto name : extra_names)
         out << ',' << name;
     out << ",capture_strategy,reported_px,read_px,compared_px,exact_changed_px";

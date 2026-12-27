@@ -155,7 +155,7 @@ class Plot final : public QWidget {
 
 class Monitor final : public QWidget {
     QComboBox sessions, history;
-    QPushButton reload{"&Refresh"}, reset{"Start / &Reset measurement"}, pause{"&Pause plots"},
+    QPushButton reload{"&Refresh"}, reset{"&Start / Reset measurement"}, pause{"&Pause plots"},
         save{"&Export CSV"};
     QCheckBox damage{"Show &damage"};
     QLabel status, warning;
@@ -237,7 +237,7 @@ class Monitor final : public QWidget {
                         return;
                     }
                     r.elapsed = std::chrono::duration<double>(at - start).count();
-                    if (r.valid) legacy = !r.extended;
+                    legacy = r.valid && !r.extended;
                     measurement.add(std::move(r));
                     render();
                 },
@@ -310,8 +310,10 @@ class Monitor final : public QWidget {
             graphics.refresh(measurement, span);
         }
         save.setEnabled(!exporting && !measurement.rows.empty());
-        table.setRowCount(0);
-        if (measurement.rows.empty()) return;
+        if (measurement.rows.empty()) {
+            table.setRowCount(0);
+            return;
+        }
         const auto &r = measurement.rows.back();
         const auto &e = r.stats;
         const auto &s = e.base;
@@ -330,15 +332,24 @@ class Monitor final : public QWidget {
                                 : m.lost_samples ? "Timing ring wrapped"
                                                  : "")
                            .arg(measurement.truncated ? "    Export limited to last 300 samples" : ""));
-        if (!r.valid) return;
+        if (!r.valid) {
+            table.setRowCount(0);
+            return;
+        }
+        int next = 0;
         auto row = [&](QString name, QString current, QString mean = {}, QString p95 = {}) {
-            int i = table.rowCount();
-            table.insertRow(i);
+            int i = next++;
+            if (i == table.rowCount()) table.insertRow(i);
             int j = 0;
             for (auto text : {name, current, mean, p95}) {
-                auto *cell = new QTableWidgetItem(text);
-                if (j) cell->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-                table.setItem(i, j++, cell);
+                auto *cell = table.item(i, j);
+                if (!cell) {
+                    cell = new QTableWidgetItem;
+                    if (j) cell->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                    table.setItem(i, j, cell);
+                }
+                cell->setText(text);
+                ++j;
             }
         };
         auto extra = [&](M::Field f) { return r.extended ? QString::number(e[f]) : QString("N/A"); };
@@ -430,6 +441,7 @@ class Monitor final : public QWidget {
             row("Configured bitrate (bit/s)", e[M::Bitrate] ? extra(M::Bitrate) : "N/A");
             row("Buffer occupancy / underruns / drops", "N/A");
         }
+        table.setRowCount(next);
     }
 
   public:
@@ -509,6 +521,7 @@ class Monitor final : public QWidget {
         connect(&history, &QComboBox::currentIndexChanged, this, &Monitor::render);
         connect(&tabs, &QTabBar::currentChanged, this, &Monitor::render);
         connect(&timer, &QTimer::timeout, this, &Monitor::poll);
+        timer.setTimerType(Qt::PreciseTimer);
         timer.start(1000);
         discover();
     }
