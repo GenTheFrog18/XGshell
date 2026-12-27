@@ -22,9 +22,11 @@ struct SshResult {
 // Config path stays local-only and the deadline covers ssh -G inspection too.
 class SshChannel {
 public:
+    enum class Command { Session, Check };
     static std::unique_ptr<SshChannel> open(std::string_view destination, Deadline deadline,
                                            SshResult& result, const std::string& config = {},
-                                           const std::function<bool()>& canceled = {});
+                                           const std::function<bool()>& canceled = {},
+                                           Command command = Command::Session);
     ~SshChannel();
 
     SshResult read(std::string& bytes, Deadline deadline);

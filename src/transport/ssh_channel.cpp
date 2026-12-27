@@ -87,7 +87,7 @@ std::vector<std::string> ssh_args(const std::string& dest, const std::string& co
         for (const char* lock : {
                 "ProxyCommand=none", "ProxyJump=none", "KnownHostsCommand=none",
                 "LocalCommand=none", "RemoteCommand=none", "ProxyUseFdpass=no",
-                "VerifyHostKeyDNS=no", "GSSAPIKeyExchange=no"}) {
+                "VerifyHostKeyDNS=no", "IgnoreUnknown=GSSAPIKeyExchange", "GSSAPIKeyExchange=no"}) {
             args.emplace_back("-o");
             args.emplace_back(lock);
         }
@@ -256,7 +256,7 @@ bool valid_ssh_destination(std::string_view destination) { return destination_ar
 
 std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadline deadline,
                                              SshResult& result, const std::string& config,
-                                             const std::function<bool()>& canceled) {
+                                             const std::function<bool()>& canceled, Command command) {
     const auto interrupted = [&] {
         if (!canceled || !canceled()) return false;
         result = {SshStatus::Canceled, "SSH startup canceled"};
@@ -321,7 +321,13 @@ std::unique_ptr<SshChannel> SshChannel::open(std::string_view destination, Deadl
         return {};
     }
     auto channel = std::unique_ptr<SshChannel>(new SshChannel(std::make_unique<State>()));
-    result = channel->state_->start(ssh_args(*dest, config, false));
+    auto args = ssh_args(*dest, config, false);
+    if (command == Command::Check) {
+        args.insert(args.begin()+1, {"-o", "PreferredAuthentications=publickey", "-o", "UpdateHostKeys=no"});
+        args.back() = "if test -x /usr/libexec/xgshell-server; then echo XG_PRESENT; "
+                      "exec /usr/libexec/xgshell-server --check-v1; else echo XG_MISSING; fi";
+    }
+    result = channel->state_->start(args);
     return result.status == SshStatus::Ok ? std::move(channel) : nullptr;
 }
 

@@ -59,20 +59,21 @@ void usage(std::ostream& out, int fd) {
         << ansi(Tone::Bold, c) << "Usage" << ansi(Tone::Reset, c) << "\n"
         << "  xgshell [options] DEST -- PROGRAM [ARG ...]\n"
         << "  xgshell [options] --exec-path /abs/PATH DEST -- [ARG ...]\n"
-        << "  xgshell attach | status SESSION_ID\n  xgshell stats                 Open session monitor\n  xgshell stats SESSION_ID [--jsonl] [--once] [--no-color]\n\n"
+        << "  xgshell check DEST          Verify installation and SSH\n  xgshell list                List local sessions\n  xgshell attach SESSION_ID\n  xgshell status SESSION_ID\n  xgshell stats                 Open session monitor\n  xgshell stats SESSION_ID [--jsonl] [--once] [--no-color]\n\n"
         << ansi(Tone::Bold, c) << "Display and sound" << ansi(Tone::Reset, c) << "\n"
         << "  --resize=auto|stretch      Resize remote app or zoom window (default: auto, alias: --scale)\n"
         << "  --size=WxH                 Set remote display size (alias: --geometry)\n"
-        << "  --quality=auto|lossless|video  Smart video or lossless pixels (default: auto, alias: --video)\n"
+        << "  --quality=auto|lossless|video  Smart video or lossless pixels (default: lossless, --video selects video)\n"
         << "  --renderer=auto|gpu|cpu    Pick GPU or CPU drawing (default: auto)\n"
-        << "  --sound=opus|lossless|off  App audio mode (default: opus, alias: --audio)\n"
+        << "  --sound=opus|lossless|off  App audio mode (default: off, alias: --audio)\n"
         << "  --mic                      Forward local microphone (off by default)\n\n"
         << ansi(Tone::Bold, c) << "Connection and session" << ansi(Tone::Reset, c) << "\n"
-        << "  --reconnect=SECONDS|off    Auto-reconnect window (default: 300, aliases: --reconnect-timeout, --no-reconnect)\n"
+        << "  --reconnect=SECONDS|off    Auto-reconnect window (default: off, aliases: --reconnect-timeout, --no-reconnect)\n"
         << "  --detach                   Run in the background and print session ID\n"
         << "  --no-tray                  Hide system tray icon\n"
         << "  --startup-timeout SECONDS  Wait limit for first window (or --wait-forever)\n\n"
         << ansi(Tone::Bold, c) << "Diagnostics" << ansi(Tone::Reset, c) << "\n"
+        << "  --app-output               Request remote program output\n"
         << "  --hud                      Show live corner HUD overlay (toggle anytime with Ctrl+Alt+D)\n"
         << "  --damage-overlay           Flash updated pixel boxes green (alias: --show-damage)\n"
         << "  -v, --verbose              Show live SSH diagnostic lines (alias: --debug)\n"
@@ -423,8 +424,14 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-V")) {
-            std::cout << "goyslop experimental\n";
+            std::cout << "XGshell client " XGSHELL_BUILD "\n";
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "list") return list_sessions();
+        if (argc == 3 && std::string_view(argv[1]) == "check") {
+            if (!valid_ssh_destination(argv[2])) return fail_msg("usage: xgshell check DEST", 2);
+            if (!signals()) return fail_msg("cannot install signal handlers");
+            return check_destination(argv[2], [] { return interrupted != 0; });
         }
         if (argc >= 2 && std::string_view(argv[1]) == "stats") return argc == 2 ? open_monitor(argc, argv) : monitor(argc, argv);
         if (argc >= 2 && (std::string_view(argv[1]) == "attach" || std::string_view(argv[1]) == "status")) {

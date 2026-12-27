@@ -1,3 +1,4 @@
+#include "common/diagnostics.hpp"
 #include "client/local_worker.hpp"
 #include "common/host_quota.hpp"
 #include "common/posix_utils.hpp"
@@ -1112,11 +1113,7 @@ private:
 
     void run(std::unique_ptr<SshChannel> channel, const LaunchOptions& launch, Deadline start) {
         try {
-            Hello capabilities;
-            capabilities.ceiling = goyshell_profile();
-            capabilities.supported |= pipelined_regions_capability | fast_small_push_capability;
-            if (lz4_available()) capabilities.supported |= lz4_capability;
-            if (zstd_available()) capabilities.supported |= zstd_capability | zstd_delta_capability;
+            auto capabilities = common::graphics_hello();
             if (launch.audio != AudioMode::Off && audio::pulse_runtime_available()) {
                 capabilities.supported |= audio_playback_capability;
             }

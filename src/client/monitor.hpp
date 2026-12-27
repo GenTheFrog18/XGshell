@@ -17,5 +17,12 @@ struct Measurement {
     void add(Reading row);
 };
 std::string export_csv(const Measurement &measurement);
+struct SessionList {
+    std::vector<SessionId> ids;
+    bool limited = false, unavailable = false;
+};
+SessionList discover_sessions();
+int list_sessions();
+int check_destination(std::string_view dest, const std::function<bool()>& canceled);
 int open_monitor(int argc, char **argv);
 } // namespace xgshell::client

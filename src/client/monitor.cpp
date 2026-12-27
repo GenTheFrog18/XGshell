@@ -172,20 +172,10 @@ class Monitor final : public QWidget {
     void discover() {
         reload.setEnabled(false);
         pool.start([this] {
-            Directory directory;
+            const auto found = discover_sessions();
             QStringList list;
-            bool limited = false;
-            const auto end = Clock::now() + 1200ms;
-            if (directory.open(false)) {
-                for (const auto &id : directory.candidates(limited)) {
-                    if (Clock::now() >= end) {
-                        limited = true;
-                        break;
-                    }
-                    auto reply = query(directory, id, Kind::StatusQuery, std::min(end, Clock::now() + 180ms));
-                    if (reply && reply->kind == Kind::Status) list.append(str(id_text(id)));
-                }
-            }
+            for (const auto& id : found.ids) list.append(str(id_text(id)));
+            const bool limited = found.limited || found.unavailable;
             QMetaObject::invokeMethod(
                 this,
                 [this, list, limited] {

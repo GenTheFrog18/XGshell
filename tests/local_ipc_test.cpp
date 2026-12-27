@@ -95,6 +95,10 @@ bool attached_status(const Message& status, const SessionId& id) {
 
 LaunchOptions launch(bool detach) {
     LaunchOptions options;
+    check(options.quality == QualityMode::Lossless && options.audio == AudioMode::Off &&
+          !options.mic && !options.show_damage && !options.show_hud && !options.reconnect_timeout &&
+          !options.request.debug && !options.custom_geometry && !options.scale_mode && !options.renderer,
+          "M8 launch defaults");
     const auto id = make_id();
     check(id.has_value() && parse_id(id_text(*id)) == id, "generate a canonical session ID");
     options.id = *id;
@@ -156,7 +160,9 @@ int fixture(std::string_view mode) {
     LaunchOptions options;
     check(receive_launch(fd.get(), options, Clock::now() + 1s), "decode inherited structured launch");
     check(xgshell::protocol::payload_for(options.request) == xgshell::protocol::payload_for(launch(false).request) &&
-          options.destination == "test-alias" && options.show_damage, "local damage option preserves remote launch");
+          options.destination == "test-alias" && options.show_damage &&
+          options.quality == QualityMode::Lossless && options.audio == AudioMode::Off &&
+          !options.mic && !options.reconnect_timeout, "local damage option preserves remote launch");
     FixtureBackend backend(mode);
     return serve_worker(Connection(std::move(fd), false), options, backend);
 }

@@ -1,3 +1,4 @@
+#include "common/diagnostics.hpp"
 #include "xgshell/server/session_supervisor.hpp"
 #include "xgshell/audio/audio_device.hpp"
 #include "xgshell/protocol/block_codec.hpp"
@@ -435,23 +436,7 @@ void publish_progress(RuntimeOwner& runtime, SessionController& peer, Deadline n
 
 int run_controlled_stdio_session(SessionTiming timing, bool graphics) {
     if (!configure_stdio()) return 1;
-    protocol::Hello capabilities;
-    if (graphics) {
-        capabilities.ceiling = protocol::goyshell_profile();
-        capabilities.supported |= protocol::pipelined_regions_capability |
-                                  protocol::fast_small_push_capability;
-        if (protocol::lz4_available()) capabilities.supported |= protocol::lz4_capability;
-        if (protocol::zstd_available()) {
-            capabilities.supported |= protocol::zstd_capability | protocol::zstd_delta_capability;
-        }
-        if (audio::pulse_runtime_available()) {
-            capabilities.supported |= protocol::audio_playback_capability | protocol::audio_mic_capability;
-        }
-        if (protocol::jpeg_available()) {
-            capabilities.supported |= protocol::video_jpeg_capability;
-        }
-        capabilities.supported |= protocol::session_resume_capability;
-    }
+    auto capabilities = graphics ? common::server_hello() : protocol::Hello{};
     auto peer = std::make_unique<SessionController>(
         protocol::Role::Server, Clock::now(), timing, std::nullopt, capabilities);
     protocol::ReservationPool pool(remote_media_mib * 1024U * 1024U);

@@ -6,6 +6,27 @@ include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("#include <expected>
+#include <bit>
+int main() { std::expected<int,int> n{1}; return std::byteswap(*n); }" XGSHELL_CPP23)
+if(NOT XGSHELL_CPP23)
+    message(FATAL_ERROR "Use a C++23 compiler and standard library with expected and byteswap (GCC 12+).")
+endif()
+set(XGSHELL_REVISION "" CACHE STRING "Full source commit")
+if(NOT XGSHELL_REVISION)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/REVISION")
+        file(STRINGS "${CMAKE_SOURCE_DIR}/REVISION" XGSHELL_REVISION LIMIT_COUNT 1)
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/.git")
+        execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+                        OUTPUT_VARIABLE XGSHELL_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+endif()
+if(NOT XGSHELL_REVISION MATCHES "^[0-9a-f]+$")
+    set(XGSHELL_REVISION unknown)
+endif()
+add_compile_definitions(XGSHELL_BUILD="${PROJECT_VERSION}-rc1+${XGSHELL_REVISION}")
+option(XGSHELL_PACKAGE "Require all release codecs" OFF)
 
 macro(xgshell_option new_name legacy_name doc default_val)
     if(DEFINED ${legacy_name} AND NOT DEFINED ${new_name})
@@ -65,6 +86,12 @@ target_link_options(xgshell_warnings INTERFACE
     $<$<AND:$<CONFIG:Release>,$<NOT:$<BOOL:${XGSHELL_SANITIZERS}>>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>>:-pie>
     $<$<BOOL:${XGSHELL_SANITIZERS}>:-fsanitize=address,undefined>
 )
+
+# GCC 16 diagnoses compiler-generated branches of nothrow array new in these files.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+    set_property(SOURCE src/protocol/block_codec.cpp src/server/screen_capture.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS -Wno-error=duplicated-branches)
+endif()
 
 find_program(XGSHELL_CPPCHECK_EXE NAMES cppcheck)
 if(XGSHELL_CPPCHECK_EXE)
@@ -136,6 +163,14 @@ if(XGSHELL_JPEG)
     endif()
 endif()
 
+if(XGSHELL_PACKAGE)
+    foreach(codec LZ4 ZSTD JPEG)
+        if(NOT XGSHELL_${codec} OR NOT ${codec}_INCLUDE_DIR OR NOT ${codec}_LIBRARY)
+            message(FATAL_ERROR "Package requires ${codec} development files")
+        endif()
+    endforeach()
+endif()
+
 add_library(xgshell_audio
     src/audio/audio_codec.cpp
     src/audio/audio_device.cpp
@@ -189,7 +224,8 @@ if(XGSHELL_SERVER)
         X11::Xtst xgshell_server_capture xgshell_audio xgshell_transport xgshell_common Threads::Threads xgshell_warnings)
 
     add_executable(xgshell-server src/server/main.cpp)
-    target_link_libraries(xgshell-server PRIVATE xgshell_server_core xgshell_transport xgshell_server_session xgshell_warnings)
+    target_include_directories(xgshell-server PRIVATE src)
+    target_link_libraries(xgshell-server PRIVATE xgshell_audio xgshell_server_core xgshell_transport xgshell_server_session xgshell_warnings)
     install(TARGETS xgshell-server RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 endif()
 
@@ -206,6 +242,7 @@ if(XGSHELL_CLIENT)
 
     add_library(xgshell_client_session
         src/client/session_stats.cpp
+        src/client/check.cpp
         src/client/monitor.cpp
         src/client/monitor_csv.cpp
         src/client/local_ipc.cpp
@@ -310,6 +347,8 @@ if(BUILD_TESTING)
     endif()
 
     if(XGSHELL_CLIENT AND XGSHELL_SERVER)
+        add_test(NAME installation_cli COMMAND bash "${CMAKE_SOURCE_DIR}/tests/m8.sh"
+                 "$<TARGET_FILE:xgshell>" "$<TARGET_FILE:xgshell-server>")
         add_executable(xgshell-presentation-test tests/presentation_test.cpp)
         target_link_libraries(xgshell-presentation-test PRIVATE xgshell_client_ui xgshell_server_core Qt6::Widgets xgshell_warnings)
         add_test(NAME presentation_rejects_non_xcb COMMAND xgshell-presentation-test non-xcb)
