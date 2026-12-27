@@ -9,12 +9,12 @@
 #include <ostream>
 
 namespace xgshell::client {
-namespace {
+
 using S = SessionStats;
 using common::Tone;
 using common::ansi;
 
-constexpr const char* fields[] = {
+const char* const fields[] = {
     "uptime_us", "stopping", "failure_code", "rx_protocol_B", "tx_protocol_B",
     "full", "region", "raw_B", "encoded_B", "lz4_raw_B", "lz4_encoded_B",
     "pending", "pending_encoded_B", "pending_age_us", "credit_outstanding_B", "credit_available_B",
@@ -22,49 +22,53 @@ constexpr const char* fields[] = {
     "heartbeat_attempts", "heartbeat_timeouts", "refresh_requests", "refresh_pending",
     "remote_warnings", "remote_error_code", "worker_first_commit_us"
 };
-constexpr const char* timers[] = {
+const char* const timers[] = {
     "heartbeat_rtt_ms", "admission_ms", "assembly_ms", "lz4_decode_ms", "qt_commit_ms", "refresh_commit_ms"
 };
 static_assert(std::size(fields) == S::FieldCount && std::size(timers) == S::TimerCount);
 static_assert(stats_body_size <= 8192);
 
-Tone timer_tone(unsigned index, double ms) noexcept {
-    if (index == S::Heartbeat) return ms >= 150.0 ? Tone::Red : ms >= 40.0 ? Tone::Yellow : Tone::Green;
-    if (index == S::Decode || index == S::Commit) return ms >= 15.0 ? Tone::Red : ms >= 2.0 ? Tone::Yellow : Tone::Green;
-    return Tone::Cyan;
+Timing summarize(Samples samples) {
+    Timing t;
+    t.n = std::min<std::uint64_t>(samples.total, samples.us.size());
+    if (!t.n) return t;
+    auto& a = samples.us;
+    t.last = a[(samples.total - 1) % a.size()] / 1000.;
+    std::sort(a.begin(), a.begin() + t.n);
+    t.mean = std::accumulate(a.begin(), a.begin() + t.n, 0.) / t.n / 1000.;
+    auto rank = [&](unsigned p) { return a[(p * t.n - 1) / 100] / 1000.; };
+    t.p50 = rank(50);
+    t.p95 = rank(95);
+    if (t.n >= 100) t.p99 = rank(99);
+    t.maximum = rank(100);
+    return t;
 }
 
-void summary(std::ostream& out, Samples samples, bool json, bool color, unsigned timer_index) {
-    const auto n = std::min<std::uint64_t>(samples.total, samples.us.size());
-    auto& data = samples.us;
-    if (json) out << "{\"total\":" << samples.total << ",\"n\":" << n;
-    else out << ansi(Tone::Dim, color) << " total=" << ansi(Tone::Reset, color) << samples.total
-             << ansi(Tone::Dim, color) << " n=" << ansi(Tone::Reset, color) << n;
-    const auto last = n ? data[(samples.total - 1) % data.size()] : 0;
-    std::sort(data.begin(), data.begin() + n);
-    const auto percentile = [&](unsigned p) {
-        return n ? data[(p * n - 1) / 100] : 0;
-    };
-    const auto value = [&](const char* name, double us, unsigned minimum = 1, bool highlight = false) {
-        if (json) out << ",\"" << name << "\":";
-        else out << ansi(Tone::Dim, color) << ' ' << name << '=' << ansi(Tone::Reset, color);
-        if (n >= minimum) {
-            const double ms = us / 1000.0;
-            if (!json && color && highlight) out << ansi(timer_tone(timer_index, ms), true) << ms << ansi(Tone::Reset, true);
-            else out << ms;
-        } else {
-            out << (json ? "null" : "n/a");
-        }
-    };
-    value("last", last);
-    value("avg", n ? std::accumulate(data.begin(), data.begin() + n, 0.0) / n : 0);
-    value("p50", percentile(50), 1, true);
-    value("p95", percentile(95), 1, true);
-    value("p99", percentile(99), 100, true);
-    value("max", percentile(100));
-    if (json) out << '}';
+Interval measure(const S& now, const S* previous) {
+    Interval m;
+    if (!previous) return m;
+    const auto& old = *previous;
+    for (auto f : {S::Uptime,S::Received,S::Sent,S::Full,S::Region,S::Raw,S::Encoded,
+                   S::Rejected,S::Canceled,S::Discarded,S::TransferTimeouts,S::HeartbeatTimeouts})
+        if (now[f] < old[f]) m.reset = true;
+    for (unsigned i=0; i<S::TimerCount; ++i) {
+        auto n = now.times[i].total, p = old.times[i].total;
+        if (n < p) m.reset = true;
+        else if (n-p > now.times[i].us.size()) m.lost_samples = true;
+    }
+    if (m.reset || now[S::Uptime] == old[S::Uptime]) return m;
+    const double dt = (now[S::Uptime]-old[S::Uptime])/1e6;
+    auto delta = [&](S::Field f) { return double(now[f]-old[f]); };
+    m.seconds = dt;
+    m.rx = delta(S::Received)/dt;
+    m.tx = delta(S::Sent)/dt;
+    m.updates = (delta(S::Full)+delta(S::Region))/dt;
+    m.raw = delta(S::Raw)/dt;
+    m.encoded = delta(S::Encoded)/dt;
+    if (delta(S::Encoded)) m.ratio = delta(S::Raw)/delta(S::Encoded);
+    if (delta(S::Raw)) m.reduction = 100*(1-delta(S::Encoded)/delta(S::Raw));
+    return m;
 }
-}  // namespace
 
 void Samples::add(Clock::duration elapsed) {
     if (elapsed < Clock::duration::zero()) return;
@@ -95,63 +99,64 @@ bool read_stats(const Message& message, const SessionId& id, SessionStats& stats
 }
 
 void print_stats(std::ostream& out, const SessionId& id, const S& stats, const S* previous, bool json, bool color) {
-    const bool c = !json && color;
     out << std::fixed << std::setprecision(3);
     const auto state = stats[S::Failure] ? "failed" : stats[S::Stopping] ? "stopping" : "running";
-    const Tone state_tone = stats[S::Failure] ? Tone::Red : stats[S::Stopping] ? Tone::Yellow : Tone::Green;
-    if (json) out << "{\"session\":\"" << id_text(id) << "\",\"state\":\"" << state << '"';
-    else out << '\n' << ansi(Tone::Bold, c) << "Client " << ansi(Tone::Reset, c) << id_text(id) << "  "
-             << ansi(Tone::Bold, c) << ansi(state_tone, c) << state << ansi(Tone::Reset, c) << "  "
-             << ansi(Tone::Cyan, c) << stats[S::Uptime] / 1e6 << " s" << ansi(Tone::Reset, c);
-    const auto field = [&](const char* name, bool newline = false) {
-        if (json) out << ",\"" << name << "\":";
-        else out << (newline ? "\n  " : "  ") << ansi(Tone::Dim, c) << name << '=' << ansi(Tone::Reset, c);
+    const auto m = measure(stats, previous);
+    const Number ratio = stats[S::Encoded] ? Number(double(stats[S::Raw])/stats[S::Encoded]) : Number{};
+    auto number = [&](Number n, double scale=1.) {
+        if (n) out << *n*scale;
+        else out << (json ? "null" : "N/A");
     };
-    for (unsigned i = 0; i < S::FieldCount; ++i) {
-        if (!json && i <= S::Stopping) continue;
-        field(fields[i], i == S::Failure || i == S::Full || i == S::Pending || i == S::Outstanding ||
-                         i == S::Rejected || i == S::Heartbeats || i == S::Refreshes || i == S::Warnings);
-        const bool bad = c && stats.values[i] > 0 &&
-            (i == S::Failure || i == S::TransferTimeouts || i == S::HeartbeatTimeouts || i == S::RemoteError);
-        if (bad) out << ansi(Tone::Red, true) << stats.values[i] << ansi(Tone::Reset, true);
-        else out << stats.values[i];
-    }
-    const auto unavailable = json ? "null" : "n/a";
-    const double seconds = previous && stats[S::Uptime] > (*previous)[S::Uptime]
-        ? (stats[S::Uptime] - (*previous)[S::Uptime]) / 1e6 : 0;
-    field("interval_s", true);
-    if (seconds) out << seconds;
-    else out << unavailable;
-    const auto rate = [&](const char* name, S::Field first, S::Field second = S::FieldCount) {
-        field(name);
-        auto count = [&](const S& s) { return s[first] + (second == S::FieldCount ? 0 : s[second]); };
-        if (seconds && count(stats) >= count(*previous)) out << (count(stats) - count(*previous)) / seconds;
-        else out << unavailable;
-    };
-    rate("rx_protocol_B_s", S::Received);
-    rate("tx_protocol_B_s", S::Sent);
-    rate("updates_s", S::Full, S::Region);
-    field("raw_over_encoded");
-    if (stats[S::Encoded]) out << double(stats[S::Raw]) / stats[S::Encoded];
-    else out << unavailable;
-    for (unsigned i = 0; i < S::TimerCount; ++i) {
-        if (json) field(timers[i]);
-        else out << "\n  " << ansi(Tone::Bold, c) << std::left << std::setw(18) << timers[i] << ansi(Tone::Reset, c);
-        summary(out, stats.times[i], json, c, i);
-    }
     if (json) {
-        for (auto name : {"network_rtt_ms", "input_commit_ms", "physical_display_ms", "server_capture_ms",
-                          "server_encode_ms", "server_queue_age_ms", "superseded"}) {
-            field(name);
-            out << "null";
+        out << "{\"session\":\"" << id_text(id) << "\",\"state\":\"" << state << '"';
+        for (unsigned i=0; i<S::FieldCount; ++i)
+            out << ",\"" << fields[i] << "\":" << stats.values[i];
+        auto field = [&](const char* key, Number n) { out << ",\"" << key << "\":"; number(n); };
+        field("interval_s",m.seconds);
+        field("rx_protocol_B_s",m.rx);
+        field("tx_protocol_B_s",m.tx);
+        field("updates_s",m.updates);
+        field("raw_over_encoded",ratio);
+        for (unsigned i=0;i<S::TimerCount;++i) {
+            const auto t=summarize(stats.times[i]);
+            out << ",\"" << timers[i] << "\":{\"total\":" << stats.times[i].total << ",\"n\":" << t.n;
+            field("last",t.last); field("avg",t.mean); field("p50",t.p50);
+            field("p95",t.p95); field("p99",t.p99); field("max",t.maximum);
+            out << '}';
         }
+        for (auto key : {"network_rtt_ms","input_commit_ms","physical_display_ms","server_capture_ms",
+                         "server_encode_ms","server_queue_age_ms","superseded"}) field(key,{});
         out << '}';
     } else {
-        out << '\n' << ansi(Tone::Dim, c)
-            << "  Unavailable: network-only RTT, input latency, physical display, server capture/encode/queue/supersession"
-            << ansi(Tone::Reset, c);
+        out << '\n' << ansi(Tone::Bold,color) << id_text(id) << "  " << state << ansi(Tone::Reset,color)
+            << "  uptime " << stats[S::Uptime]/1e6 << " s\n";
+        auto row = [&](const char* label, Number n, const char* unit, double scale=1.) {
+            out << std::left << std::setw(25) << label << std::right << std::setw(13);
+            number(n,scale); out << ' ' << unit << '\n';
+        };
+        out << "Interval\n";
+        row("Receive",m.rx,"Mbps",8e-6);
+        row("Transmit",m.tx,"Mbps",8e-6);
+        row("Accepted graphics",m.updates,"objects/s");
+        row("Raw / encoded",m.ratio,"x");
+        row("Reduction",m.reduction,"%");
+        out << "Session\n";
+        row("Raw",stats[S::Raw],"MB",1e-6);
+        row("Encoded",stats[S::Encoded],"MB",1e-6);
+        row("Raw / encoded",ratio,"x");
+        row("Pending age",stats[S::PendingAge],"ms",.001);
+        row("Reserved",stats[S::Reserved],"MiB",1./1048576);
+        out << "Transfer timeouts " << stats[S::TransferTimeouts] << "  Heartbeat timeouts "
+            << stats[S::HeartbeatTimeouts] << "  Failure code " << stats[S::Failure]
+            << "\nStage (ms)             Total       N        Mean         P95\n";
+        const char* labels[]={"Heartbeat RTT","Admission","Assembly","Decode","Qt commit","Refresh commit"};
+        for (unsigned i=0;i<S::TimerCount;++i) {
+            const auto t=summarize(stats.times[i]);
+            out << std::left << std::setw(16) << labels[i] << std::right << std::setw(12)
+                << stats.times[i].total << std::setw(8) << t.n << std::setw(12);
+            number(t.mean); out << std::setw(12); number(t.p95); out << '\n';
+        }
     }
     out << '\n' << std::flush;
 }
-
-}  // namespace xgshell::client
+} // namespace xgshell::client

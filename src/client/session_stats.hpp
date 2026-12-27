@@ -30,6 +30,19 @@ struct SessionStats {
 inline constexpr auto stats_body_size = 16 + 8 * (SessionStats::FieldCount +
     SessionStats::TimerCount * (1 + Samples{}.us.size()));
 
+using Number = std::optional<double>;
+struct Interval {
+    Number seconds, rx, tx, updates, raw, encoded, ratio, reduction;
+    bool reset = false, lost_samples = false;
+};
+struct Timing {
+    std::uint64_t n = 0;
+    Number last, mean, p50, p95, p99, maximum;
+};
+extern const char* const fields[SessionStats::FieldCount];
+extern const char* const timers[SessionStats::TimerCount];
+Timing summarize(Samples samples);
+Interval measure(const SessionStats& now, const SessionStats* previous);
 Message stats_reply(const SessionId& id, const SessionStats& stats);
 bool read_stats(const Message& message, const SessionId& id, SessionStats& stats);
 void print_stats(std::ostream& out, const SessionId& id, const SessionStats& stats,
