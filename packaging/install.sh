@@ -52,8 +52,8 @@ else
     if $yes; then opts=(--noconfirm); fi
     sudo pacman -S --needed "${opts[@]}" "${build[@]}" "${runtime[@]}"
 fi
-dest=$(mktemp -d /tmp/xgshell-install.XXXXXXXX)
-trap 'rm -r -- "$dest"' EXIT
+dest=$(mktemp -d "$HOME/xgshell-packages.XXXXXXXX")
+echo "Keeping the native package for rollback in $dest"
 "$root/packaging/build.sh" "$role" "$dest"
 files=("$dest"/"$name"*)
 [[ ${#files[@]} == 1 && -f ${files[0]} && ! -L ${files[0]} ]] || die "Missing or ambiguous package."
