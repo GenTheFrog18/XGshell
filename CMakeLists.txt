@@ -206,6 +206,7 @@ if(XGSHELL_CLIENT)
 
     add_library(xgshell_client_session
         src/client/session_stats.cpp
+        src/client/monitor.cpp
         src/client/local_ipc.cpp
         src/client/local_worker.cpp
         src/client/session_worker.cpp

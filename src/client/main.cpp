@@ -1,3 +1,4 @@
+#include "client/monitor.hpp"
 #include "client/local_worker.hpp"
 
 #include "common/child_process.hpp"
@@ -58,7 +59,7 @@ void usage(std::ostream& out, int fd) {
         << ansi(Tone::Bold, c) << "Usage" << ansi(Tone::Reset, c) << "\n"
         << "  xgshell [options] DEST -- PROGRAM [ARG ...]\n"
         << "  xgshell [options] --exec-path /abs/PATH DEST -- [ARG ...]\n"
-        << "  xgshell attach | status | stats SESSION_ID [--jsonl] [--once]\n\n"
+        << "  xgshell attach | status SESSION_ID\n  xgshell stats                 Open session monitor\n  xgshell stats SESSION_ID [--jsonl] [--once] [--no-color]\n\n"
         << ansi(Tone::Bold, c) << "Display and sound" << ansi(Tone::Reset, c) << "\n"
         << "  --resize=auto|stretch      Resize remote app or zoom window (default: auto, alias: --scale)\n"
         << "  --size=WxH                 Set remote display size (alias: --geometry)\n"
@@ -425,7 +426,7 @@ int main(int argc, char** argv) {
             std::cout << "goyslop experimental\n";
             return 0;
         }
-        if (argc >= 2 && std::string_view(argv[1]) == "stats") return monitor(argc, argv);
+        if (argc >= 2 && std::string_view(argv[1]) == "stats") return argc == 2 ? open_monitor(argc, argv) : monitor(argc, argv);
         if (argc >= 2 && (std::string_view(argv[1]) == "attach" || std::string_view(argv[1]) == "status")) {
             const auto id = argc == 3 ? parse_id(argv[2]) : std::nullopt;
             if (!id) return fail_msg("expected a 32-digit lowercase session ID", 2);
