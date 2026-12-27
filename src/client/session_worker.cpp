@@ -120,6 +120,7 @@ public:
         copy[M::Axis] = profile_.axis;
         copy[M::Credit] = profile_.credit;
         copy[M::Jobs] = jobs_.size();
+        copy[M::LastPlaybackCodec] = playback_codec_.load(std::memory_order_relaxed);
         return copy;
     }
 
@@ -849,8 +850,10 @@ private:
 
         case Opcode::AudioConfig: {
             if (const auto cfg = parse_audio_config(payload)) {
-                std::lock_guard<std::mutex> lock(audio_mutex_);
-                if (audio_) audio_->configure_playback(*cfg);
+                {
+                    std::lock_guard<std::mutex> lock(audio_mutex_);
+                    if (audio_) audio_->configure_playback(*cfg);
+                }
                 if (cfg->stream == 1) {
                     std::lock_guard<std::mutex> stats_lock(mutex_);
                     metrics_[M::AudioCodec] = cfg->mode;
@@ -863,6 +866,7 @@ private:
             if (const auto fr = parse_audio_frame(payload)) {
                 std::lock_guard<std::mutex> lock(audio_mutex_);
                 if (audio_) audio_->receive_playback(*fr);
+                if (fr->stream == 1) playback_codec_.store(fr->codec,std::memory_order_relaxed);
             }
             return WireError::None;
         }
@@ -1175,6 +1179,7 @@ private:
                         const bool want_mic = (enabled & audio_mic_capability) != 0;
                         {
                             std::lock_guard<std::mutex> lock(mutex_);
+                            playback_codec_ = 0;
                             metrics_[M::Playback] = want_pb;
                             metrics_[M::Mic] = want_mic;
                             metrics_[M::AudioCodec] = metrics_[M::Bitrate] = 0;
@@ -1190,7 +1195,11 @@ private:
                                 ParsedAudioConfig cfg{
                                     1, static_cast<std::uint8_t>(lossless ? 2 : 1),
                                     audio::default_sample_rate, 2, pb_samples, pb_bitrate};
-                                (void)peer->send_optional(Opcode::AudioConfig, payload_for(cfg));
+                                if (peer->send_optional(Opcode::AudioConfig, payload_for(cfg))) {
+                                    std::lock_guard<std::mutex> lock(mutex_);
+                                    metrics_[M::AudioCodec] = cfg.mode;
+                                    metrics_[M::Bitrate] = cfg.bitrate;
+                                }
                             }
                             auto eng = std::make_unique<audio::LocalAudioEngine>(
                                 want_pb, want_mic, lossless, [this] { io_wake_.notify(); });
@@ -1366,6 +1375,7 @@ private:
     std::atomic<bool> manual_reconnect_{false};
     SessionStats stats_;
     M metrics_;
+    std::atomic<unsigned> playback_codec_{0};
     bool damage_visible_ = launch_opts_.show_damage;
     std::deque<std::shared_ptr<DamageRequest>> damage_queue_;
     std::uint64_t refreshes_ = 0, refresh_pending_ = 0, timeouts_ = 0, warnings_ = 0;

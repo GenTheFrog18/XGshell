@@ -8,7 +8,7 @@ struct Reading {
     double elapsed = 0;
     MonitorStats stats;
     Interval interval;
-    bool valid = false, extended = false;
+    bool valid = false, extended = false, gap = false;
 };
 struct Measurement {
     std::string session, id;
@@ -16,5 +16,6 @@ struct Measurement {
     bool truncated = false;
     void add(Reading row);
 };
-int open_monitor(int argc, char** argv);
-}
+std::string export_csv(const Measurement &measurement);
+int open_monitor(int argc, char **argv);
+} // namespace xgshell::client
