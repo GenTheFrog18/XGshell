@@ -14,7 +14,7 @@ using S = SessionStats;
 using common::Tone;
 using common::ansi;
 
-const char* const fields[] = {
+const char* const stat_fields[] = {
     "uptime_us", "stopping", "failure_code", "rx_protocol_B", "tx_protocol_B",
     "full", "region", "raw_B", "encoded_B", "lz4_raw_B", "lz4_encoded_B",
     "pending", "pending_encoded_B", "pending_age_us", "credit_outstanding_B", "credit_available_B",
@@ -22,10 +22,10 @@ const char* const fields[] = {
     "heartbeat_attempts", "heartbeat_timeouts", "refresh_requests", "refresh_pending",
     "remote_warnings", "remote_error_code", "worker_first_commit_us"
 };
-const char* const timers[] = {
+const char* const stat_timers[] = {
     "heartbeat_rtt_ms", "admission_ms", "assembly_ms", "lz4_decode_ms", "qt_commit_ms", "refresh_commit_ms"
 };
-static_assert(std::size(fields) == S::FieldCount && std::size(timers) == S::TimerCount);
+static_assert(std::size(stat_fields) == S::FieldCount && std::size(stat_timers) == S::TimerCount);
 static_assert(stats_body_size <= 8192);
 
 Timing summarize(Samples samples) {
@@ -133,7 +133,7 @@ void print_stats(std::ostream& out, const SessionId& id, const S& stats, const S
     if (json) {
         out << "{\"session\":\"" << id_text(id) << "\",\"state\":\"" << state << '"';
         for (unsigned i=0; i<S::FieldCount; ++i)
-            out << ",\"" << fields[i] << "\":" << stats.values[i];
+            out << ",\"" << stat_fields[i] << "\":" << stats.values[i];
         auto field = [&](const char* key, Number n) { out << ",\"" << key << "\":"; number(n); };
         field("interval_s",m.seconds);
         field("rx_protocol_B_s",m.rx);
@@ -142,7 +142,7 @@ void print_stats(std::ostream& out, const SessionId& id, const S& stats, const S
         field("raw_over_encoded",ratio);
         for (unsigned i=0;i<S::TimerCount;++i) {
             const auto t=summarize(stats.times[i]);
-            out << ",\"" << timers[i] << "\":{\"total\":" << stats.times[i].total << ",\"n\":" << t.n;
+            out << ",\"" << stat_timers[i] << "\":{\"total\":" << stats.times[i].total << ",\"n\":" << t.n;
             field("last",t.last); field("avg",t.mean); field("p50",t.p50);
             field("p95",t.p95); field("p99",t.p99); field("max",t.maximum);
             out << '}';

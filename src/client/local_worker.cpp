@@ -89,6 +89,7 @@ struct Request {
     Connection connection;
     Deadline due;
     bool replied = false;
+    std::shared_ptr<DamageRequest> damage{};
 };
 
 struct Stop { unsigned reason; bool disconnected; };
@@ -219,6 +220,15 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
                 it = requests.erase(it);
                 continue;
             }
+            if (it->damage) {
+                auto result = it->damage->result.load();
+                if (result == DamageRequest::Pending) { ++it; continue; }
+                if (result == DamageRequest::Applied)
+                    it->connection.send({Kind::DamageV1, id_body(launch.id) + char(it->damage->visible)});
+                else it->connection.send(rejection(2, "overlay unavailable"));
+                it->damage.reset();
+                it->replied = true;
+            }
             if (!it->replied) {
                 Message message{};
                 const auto input = it->connection.receive(message);
@@ -231,10 +241,20 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
                         it->connection.send(rejection(1, "unknown session"));
                     } else if (it->connection.buffered() ||
                                (message.kind != Kind::StatusQuery && message.kind != Kind::StatsQuery &&
-                                message.kind != Kind::MonitorQueryV1 && message.kind != Kind::Attach)) {
+                                message.kind != Kind::SetDamageV1 && message.kind != Kind::MonitorQueryV1 && message.kind != Kind::Attach)) {
                         it->connection.send(rejection(5, "one initial request is required"));
                     } else if (!published) {
                         it->connection.send(rejection(2, "session startup is pending"));
+                    } else if (message.kind == Kind::SetDamageV1) {
+                        auto request = std::make_shared<DamageRequest>();
+                        request->visible = message.body.back() != 0;
+                        request->due = now + 500ms;
+                        if (!stop_requested && !state.stopping && backend.set_damage(request)) {
+                            it->damage = std::move(request);
+                            ++it;
+                            continue;
+                        }
+                        it->connection.send(rejection(2, "overlay unavailable"));
                     } else if (message.kind == Kind::MonitorQueryV1) {
                         if (auto stats = backend.monitor_stats()) it->connection.send(monitor_reply(launch.id,*stats));
                         else it->connection.send(rejection(5,"monitor extension unavailable"));
@@ -266,6 +286,7 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
         if (attached) watch.push_back({attached->fd(), static_cast<short>(POLLIN | (attached->pending() ? POLLOUT : 0)), 0});
         if (!state.ended && listener && requests.size() < 8) watch.push_back({listener.get(), POLLIN, 0});
         for (const auto& req : requests) {
+            if (req.damage) continue;
             watch.push_back({req.connection.fd(),
                              static_cast<short>(req.replied ? POLLOUT : POLLIN), 0});
         }

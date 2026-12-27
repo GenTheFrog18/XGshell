@@ -54,8 +54,8 @@ struct Timing {
     std::uint64_t n = 0;
     Number last, mean, p50, p95, p99, maximum;
 };
-extern const char* const fields[SessionStats::FieldCount];
-extern const char* const timers[SessionStats::TimerCount];
+extern const char* const stat_fields[SessionStats::FieldCount];
+extern const char* const stat_timers[SessionStats::TimerCount];
 Timing summarize(Samples samples);
 Interval measure(const SessionStats& now, const SessionStats* previous);
 Message stats_reply(const SessionId& id, const SessionStats& stats);

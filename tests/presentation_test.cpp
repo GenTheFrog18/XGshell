@@ -280,6 +280,10 @@ void verify_damage() {
         check(put(*client, region, bytes).status == PresentStatus::Accepted, "rapid commits");
     }
     check(painted(*window).pixelColor(65, 60) == tint, "latest marks survive bounded burst");
+    check(client->set_damage(false) && painted(*window).pixelColor(65, 60) == QColor(Qt::black),
+          "disable clears tint immediately");
+    for (int i=0;i<50;++i) check(client->set_damage(false) && client->set_damage(true), "rapid toggle");
+    check(painted(*window).pixelColor(65, 60) == QColor(Qt::black), "no historical highlight");
     full.generation = 2;
     full.capture = region.capture + 1;
     full.request = 17;

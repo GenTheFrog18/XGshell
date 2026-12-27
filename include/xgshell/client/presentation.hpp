@@ -141,6 +141,7 @@ public:
     void set_tray_status(TrayStatus status, std::string_view detail = {});
     void set_connection_banner(std::string_view banner);
     void set_scale_mode(ScaleMode mode);
+    bool set_damage(bool visible);
     void set_hud_visible(bool visible);
     [[nodiscard]] bool hud_visible() const;
     void update_hud(const HudMetrics& metrics);

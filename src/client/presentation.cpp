@@ -353,13 +353,7 @@ public:
                   protocol::Profile profile, std::function<void()> close)
         : QWidget(nullptr, flags(role)), hud_visible_(show_hud), scale_mode_(scale_mode), profile_(profile),
           close_(std::move(close)) {
-        if (show_damage) {
-            damage_ = std::make_unique<DamageHighlights>(*this, [this](const QRegion& dirty) {
-                if (gpu_active_ && gpu_) gpu_->update();
-                else if (dirty.isEmpty()) update();
-                else update(dirty);
-            });
-        }
+        set_damage(show_damage);
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_ShowWithoutActivating);
         if (!ordinary(role)) {
@@ -521,6 +515,20 @@ public:
         if (gpu_active_ && gpu_) gpu_->update();
         else update();
     }
+    void set_damage(bool show_damage) {
+        if (show_damage == bool(damage_)) return;
+        if (show_damage) {
+            damage_ = std::make_unique<DamageHighlights>(*this, [this](const QRegion& dirty) {
+                if (gpu_active_ && gpu_) gpu_->update();
+                else if (dirty.isEmpty()) update();
+                else update(dirty);
+            });
+        } else {
+            damage_->clear();
+            damage_.reset();
+        }
+    }
+
     void set_hud_visible(bool visible) {
         hud_visible_ = visible;
         if (hud_action_) {
@@ -1178,6 +1186,14 @@ void Presentation::set_scale_mode(ScaleMode mode) {
 
 bool Presentation::hud_visible() const {
     return state_ && state_->show_hud;
+}
+
+bool Presentation::set_damage(bool visible) {
+    if (!gui_owner() || !state_) return false;
+    for (auto& [_, entry] : state_->entries)
+        if (entry.widget) entry.widget->set_damage(visible);
+    state_->show_damage = visible;
+    return true;
 }
 
 void Presentation::set_hud_visible(bool visible) {

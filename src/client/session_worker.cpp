@@ -116,11 +116,21 @@ public:
         copy.base[S::Reserved] = pool_.used();
         copy.base[S::Peak] = pool_.peak();
         copy[M::Quality] = static_cast<unsigned>(launch_opts_.quality);
-        copy[M::Damage] = launch_opts_.show_damage;
+        copy[M::Damage] = damage_visible_;
         copy[M::Axis] = profile_.axis;
         copy[M::Credit] = profile_.credit;
         copy[M::Jobs] = jobs_.size();
         return copy;
+    }
+
+    bool set_damage(std::shared_ptr<DamageRequest> request) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (damage_queue_.size() >= 8 || state_.stopping) return false;
+            damage_queue_.push_back(std::move(request));
+        }
+        wake_gui();
+        return true;
     }
 
     WorkerState advance(Deadline) override {
@@ -134,6 +144,7 @@ public:
         if (gui_torn_down_) return;
         std::vector<std::shared_ptr<Job>> active_jobs;
         std::deque<Notice> notices;
+        std::deque<std::shared_ptr<DamageRequest>> damage;
         std::deque<std::shared_ptr<const FullPermit>> stale_permits;
         Profile profile{};
         bool reset_gui = false;
@@ -144,6 +155,7 @@ public:
             active_jobs.reserve(jobs_.size());
             for (const auto& [_, job] : jobs_) active_jobs.push_back(job);
             notices.swap(notices_);
+            damage.swap(damage_queue_);
             stale_permits.swap(stale_permits_);
             profile = profile_;
             reset_gui = std::exchange(reset_gui_requested_, false);
@@ -151,12 +163,23 @@ public:
             banner_update = std::exchange(pending_banner_update_, std::nullopt);
         }
         if (reset_gui) gui_.reset();
+        for (auto& request : damage) {
+            const bool ok = gui_ && !stop_reason_ && Clock::now() < request->due &&
+                            gui_->set_damage(request->visible);
+            if (ok) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (damage_visible_ != request->visible) ++metrics_[M::Changes];
+                damage_visible_ = request->visible;
+            }
+            request->result = ok ? DamageRequest::Applied : DamageRequest::Failed;
+            ipc_wake_.notify();
+        }
         if (gui_ && tray_update) gui_->set_tray_status(tray_update->first, tray_update->second);
         if (gui_ && banner_update) gui_->set_connection_banner(*banner_update);
         if (!gui_ && !notices.empty()) {
             PresentStatus status{};
             PresentationOptions opts;
-            opts.show_damage = launch_opts_.show_damage;
+            opts.show_damage = damage_visible_;
             opts.show_hud = launch_opts_.show_hud;
             opts.renderer = static_cast<RendererMode>(launch_opts_.renderer);
             opts.scale_mode = static_cast<ScaleMode>(launch_opts_.scale_mode);
@@ -1343,6 +1366,8 @@ private:
     std::atomic<bool> manual_reconnect_{false};
     SessionStats stats_;
     M metrics_;
+    bool damage_visible_ = launch_opts_.show_damage;
+    std::deque<std::shared_ptr<DamageRequest>> damage_queue_;
     std::uint64_t refreshes_ = 0, refresh_pending_ = 0, timeouts_ = 0, warnings_ = 0;
     std::mutex mutex_;
     std::map<std::uint64_t, std::shared_ptr<Job>> jobs_;

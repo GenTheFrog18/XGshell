@@ -2,7 +2,16 @@
 
 #include "client/session_stats.hpp"
 
+#include <atomic>
+
 namespace xgshell::client {
+
+struct DamageRequest {
+    bool visible;
+    Deadline due;
+    enum Result { Pending, Failed, Applied };
+    std::atomic<Result> result{Pending};
+};
 
 struct WorkerState {
     unsigned stage = 1;
@@ -23,6 +32,7 @@ public:
     virtual WorkerState advance(Deadline now) = 0;
     virtual SessionStats statistics() = 0;
     virtual std::optional<MonitorStats> monitor_stats() { return {}; }
+    virtual bool set_damage(std::shared_ptr<DamageRequest>) { return false; }
     virtual void stop(unsigned reason, Deadline now) = 0;
     virtual int wake_fd() const { return -1; }
     virtual void drain_wake() {}
