@@ -30,6 +30,21 @@ struct SessionStats {
 inline constexpr auto stats_body_size = 16 + 8 * (SessionStats::FieldCount +
     SessionStats::TimerCount * (1 + Samples{}.us.size()));
 
+struct MonitorStats {
+    SessionStats base;
+    enum Field { Damage, Changes, Quality, Axis, Credit, Width, Height, Pixels, Jobs,
+                 Playback, Mic, AudioCodec, Bitrate, Count };
+    std::array<std::uint64_t, Count> values{};
+    std::uint64_t& operator[](Field f) { return values[f]; }
+    std::uint64_t operator[](Field f) const { return values[f]; }
+    struct Codec { std::uint64_t objects=0, raw=0, encoded=0; };
+    std::array<Codec,5> codecs{};
+};
+inline constexpr auto monitor_body_size = stats_body_size + 8*(MonitorStats::Count + 3*MonitorStats{}.codecs.size());
+static_assert(monitor_body_size <= 8192);
+Message monitor_reply(const SessionId& id, const MonitorStats& stats);
+bool read_monitor(const Message& message, const SessionId& id, MonitorStats& stats);
+
 using Number = std::optional<double>;
 struct Interval {
     Number seconds, rx, tx, updates, raw, encoded, ratio, reduction;

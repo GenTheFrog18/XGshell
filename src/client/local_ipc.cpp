@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <dirent.h>
 #include <filesystem>
 #include <poll.h>
 #include <sys/random.h>
@@ -137,6 +138,14 @@ bool valid_message(const Message& message, bool from_worker) {
             reader.u8() > 1 || reader.u8() != 0) return false;
         break;
     }
+    case Kind::MonitorQueryV1:
+        return !from_worker && message.body.size() == 16;
+    case Kind::SetDamageV1:
+    case Kind::DamageV1:
+        return from_worker == (message.kind == Kind::DamageV1) && message.body.size() == 17 &&
+               static_cast<unsigned char>(message.body.back()) <= 1;
+    case Kind::MonitorV1:
+        return from_worker && message.body.size() == monitor_body_size;
     case Kind::Stats:
         return from_worker && message.body.size() == stats_body_size;
     case Kind::Diagnostic:
@@ -221,6 +230,24 @@ bool Directory::private_socket(const std::string& name) const {
     struct stat info{};
     return is_private_dir(directory_.get()) && ::fstatat(directory_.get(), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
            S_ISSOCK(info.st_mode) && mode_is(info, 0600);
+}
+
+std::vector<SessionId> Directory::candidates(bool& truncated) const {
+    std::vector<SessionId> ids;
+    truncated = false;
+    if (!is_private_dir(directory_.get())) return ids;
+    const int fd = ::openat(directory_.get(), ".", O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return ids;
+    auto close_dir = [](DIR* d) { ::closedir(d); };
+    std::unique_ptr<DIR, decltype(close_dir)> dir(::fdopendir(fd), close_dir);
+    if (!dir) { ::close(fd); return ids; }
+    unsigned scanned = 0;
+    while (auto* entry = ::readdir(dir.get())) {
+        if (++scanned > 256 || ids.size() >= 32) { truncated = true; break; }
+        const auto id = parse_id(entry->d_name);
+        if (id && id_text(*id) == entry->d_name && private_socket(entry->d_name)) ids.push_back(*id);
+    }
+    return ids;
 }
 
 Fd Directory::connect(const SessionId& id, Deadline until) const {

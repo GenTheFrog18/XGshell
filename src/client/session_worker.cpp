@@ -36,6 +36,7 @@ using common::EventFd;
 using common::local_media_mib;
 using common::make_exact_buffer;
 using S = SessionStats;
+using M = MonitorStats;
 using namespace std::chrono_literals;
 
 // Single atomic decides GUI commit versus protocol revocation at the final boundary.
@@ -105,6 +106,20 @@ public:
         }
         copy[S::Reserved] = pool_.used();
         copy[S::Peak] = pool_.peak();
+        return copy;
+    }
+
+    std::optional<M> monitor_stats() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto copy = metrics_;
+        copy.base = stats_;
+        copy.base[S::Reserved] = pool_.used();
+        copy.base[S::Peak] = pool_.peak();
+        copy[M::Quality] = static_cast<unsigned>(launch_opts_.quality);
+        copy[M::Damage] = launch_opts_.show_damage;
+        copy[M::Axis] = profile_.axis;
+        copy[M::Credit] = profile_.credit;
+        copy[M::Jobs] = jobs_.size();
         return copy;
     }
 
@@ -813,6 +828,11 @@ private:
             if (const auto cfg = parse_audio_config(payload)) {
                 std::lock_guard<std::mutex> lock(audio_mutex_);
                 if (audio_) audio_->configure_playback(*cfg);
+                if (cfg->stream == 1) {
+                    std::lock_guard<std::mutex> stats_lock(mutex_);
+                    metrics_[M::AudioCodec] = cfg->mode;
+                    metrics_[M::Bitrate] = cfg->bitrate;
+                }
             }
             return WireError::None;
         }
@@ -966,6 +986,15 @@ private:
             if (!accepted) {
                 ++stats_[unsuccessful];
             } else {
+                auto& codec = metrics_.codecs.at(static_cast<unsigned>(job.codec));
+                ++codec.objects;
+                codec.raw += job.decoded_length ? job.decoded_length : job.length;
+                codec.encoded += job.length;
+                metrics_[M::Width] = job.frame.width;
+                metrics_[M::Height] = job.frame.height;
+                if (!region) metrics_[M::Pixels] += std::uint64_t(job.frame.width)*job.frame.height;
+                for (const auto& rect : job.frame.regions)
+                    metrics_[M::Pixels] += std::uint64_t(rect.width)*rect.height;
                 ++stats_[region ? S::Region : S::Full];
                 stats_[S::Raw] += job.decoded_length ? job.decoded_length : job.length;
                 stats_[S::Encoded] += job.length;
@@ -1121,6 +1150,12 @@ private:
                         const auto enabled = peer->selection()->enabled;
                         const bool want_pb = (enabled & audio_playback_capability) != 0;
                         const bool want_mic = (enabled & audio_mic_capability) != 0;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            metrics_[M::Playback] = want_pb;
+                            metrics_[M::Mic] = want_mic;
+                            metrics_[M::AudioCodec] = metrics_[M::Bitrate] = 0;
+                        }
                         if (want_pb || want_mic) {
                             const bool lossless = launch.audio == AudioMode::Lossless;
                             if (want_pb) {
@@ -1307,6 +1342,7 @@ private:
     std::atomic<bool> mic_muted_{false};
     std::atomic<bool> manual_reconnect_{false};
     SessionStats stats_;
+    M metrics_;
     std::uint64_t refreshes_ = 0, refresh_pending_ = 0, timeouts_ = 0, warnings_ = 0;
     std::mutex mutex_;
     std::map<std::uint64_t, std::shared_ptr<Job>> jobs_;

@@ -22,6 +22,7 @@ public:
     virtual ~WorkerBackend() = default;
     virtual WorkerState advance(Deadline now) = 0;
     virtual SessionStats statistics() = 0;
+    virtual std::optional<MonitorStats> monitor_stats() { return {}; }
     virtual void stop(unsigned reason, Deadline now) = 0;
     virtual int wake_fd() const { return -1; }
     virtual void drain_wake() {}

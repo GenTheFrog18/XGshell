@@ -6,6 +6,7 @@
 #include <array>
 #include <sys/types.h>
 #include <utility>
+#include <vector>
 
 namespace xgshell::client {
 
@@ -17,7 +18,7 @@ using transport::SessionTiming;
 
 enum class Kind : std::uint16_t {
     Attach = 1, StatusQuery, Accept, Reject, StartupResult, Status, SessionEnded, Terminate, Diagnostic,
-    StatsQuery, Stats,
+    StatsQuery, Stats, MonitorQueryV1, MonitorV1, SetDamageV1, DamageV1,
 };
 enum class Progress { Ready, Wait, Closed, Invalid };
 
@@ -56,6 +57,7 @@ private:
 class Directory {
 public:
     bool open(bool create);
+    std::vector<SessionId> candidates(bool& truncated) const;
     Fd connect(const SessionId& id, Deadline until) const;
     Fd listen(const SessionId& id);
     Fd accept(int listener) const;

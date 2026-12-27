@@ -231,10 +231,13 @@ int serve_worker(Connection launcher, const LaunchOptions& launch, WorkerBackend
                         it->connection.send(rejection(1, "unknown session"));
                     } else if (it->connection.buffered() ||
                                (message.kind != Kind::StatusQuery && message.kind != Kind::StatsQuery &&
-                                message.kind != Kind::Attach)) {
+                                message.kind != Kind::MonitorQueryV1 && message.kind != Kind::Attach)) {
                         it->connection.send(rejection(5, "one initial request is required"));
                     } else if (!published) {
                         it->connection.send(rejection(2, "session startup is pending"));
+                    } else if (message.kind == Kind::MonitorQueryV1) {
+                        if (auto stats = backend.monitor_stats()) it->connection.send(monitor_reply(launch.id,*stats));
+                        else it->connection.send(rejection(5,"monitor extension unavailable"));
                     } else if (message.kind == Kind::StatsQuery) {
                         it->connection.send(stats_reply(launch.id, backend.statistics()));
                     } else if (message.kind == Kind::StatusQuery) {

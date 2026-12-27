@@ -98,6 +98,29 @@ bool read_stats(const Message& message, const SessionId& id, SessionStats& stats
     return reader.done() && stats[S::Stopping] <= 1 && stats[S::Pending] <= 1;
 }
 
+Message monitor_reply(const SessionId& id, const MonitorStats& stats) {
+    auto packet = stats_reply(id,stats.base);
+    packet.kind = Kind::MonitorV1;
+    for (auto v : stats.values) protocol::append(packet.body,v);
+    for (auto c : stats.codecs) {
+        protocol::append(packet.body,c.objects);
+        protocol::append(packet.body,c.raw);
+        protocol::append(packet.body,c.encoded);
+    }
+    return packet;
+}
+
+bool read_monitor(const Message& message, const SessionId& id, MonitorStats& stats) {
+    using M = MonitorStats;
+    if (message.kind != Kind::MonitorV1 || message.body.size()!=monitor_body_size ||
+        !read_stats({Kind::Stats,message.body.substr(0,stats_body_size)},id,stats.base)) return false;
+    protocol::Reader reader(std::string_view(message.body).substr(stats_body_size));
+    for (auto& v : stats.values) v = reader.u64();
+    for (auto& c : stats.codecs) c = {reader.u64(),reader.u64(),reader.u64()};
+    return reader.done() && stats[M::Damage]<=1 && stats[M::Quality]<=2 &&
+           stats[M::Playback]<=1 && stats[M::Mic]<=1 && stats[M::AudioCodec]<=2;
+}
+
 void print_stats(std::ostream& out, const SessionId& id, const S& stats, const S* previous, bool json, bool color) {
     out << std::fixed << std::setprecision(3);
     const auto state = stats[S::Failure] ? "failed" : stats[S::Stopping] ? "stopping" : "running";
