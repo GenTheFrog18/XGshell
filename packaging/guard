@@ -1,0 +1,20 @@
+#!/bin/sh
+# Installed only via a package. Check both roles, including detached and resume workers.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+block() { echo "XGshell: $* No processes were stopped." >&2; exit 1; }
+[ -r /proc/self/status ] && [ -d /proc/1 ] || block "Cannot inspect processes."
+case "$(cat /proc/mounts)" in *" /proc proc "*hidepid=*) block "Check all sessions from an unrestricted administrator namespace.";; esac
+for dir in /proc/[0-9]*; do
+    if ! read -r comm 2>/dev/null < "$dir/comm"; then
+        [ ! -d "$dir" ] || block "Cannot verify process state."
+        continue
+    fi
+    case "$comm" in
+        xgshell|xgshell-server) block "Close XGshell sessions and monitors for all users, then retry.";;
+        exe) if head -c 160 "$dir/cmdline" 2>/dev/null | tr '\000' '\n' | grep -qxE -- '--(worker|capture-first)-v1'; then
+                block "Close detached or retained sessions before retrying."
+             fi;;
+    esac
+done
