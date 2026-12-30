@@ -13,7 +13,7 @@ case "$1" in
         "$binary" stats && exit 1 || test $? = 1;;
     *) exit 2;;
 esac
-"$binary" --version | grep -F "XGshell $1 1.0.0-rc1+$2"
+"$binary" --version | grep -F "XGshell $1 1.0.0+$2"
 test ! -u "$binary" && test ! -g "$binary"
 ldd "$binary"
 if ldd "$binary" | grep 'not found'; then exit 1; fi

@@ -31,7 +31,7 @@ cmake -S "$root" -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PR
 cmake --build build --parallel "${XGSHELL_JOBS:-2}"
 DESTDIR="$work/stage" cmake --install build
 bin=stage$exe
-[[ $("$bin" --version) == "XGshell $role 1.0.0-rc1+$revision" ]] || die "Staged version mismatch."
+[[ $("$bin" --version) == "XGshell $role 1.0.0+$revision" ]] || die "Staged version mismatch."
 readelf -hW "$bin" | grep 'DYN'
 readelf -lW "$bin" | grep GNU_RELRO
 readelf -dW "$bin" | grep BIND_NOW
@@ -44,23 +44,23 @@ for lib in liblz4 libzstd libjpeg; do grep -q "$lib" deps || die "Missing codec 
 if [[ $role == server ]] && grep -E 'lib(Qt|GL|OpenGL)' deps; then die "Unexpected GUI dependency"; fi
 readelf --version-info "$bin"
 ninja -C build -t commands | tail -2
-ver="1.0.0rc1.r$stamp.g${revision:0:8}.$target"
+ver="1.0.0.r$stamp.g${revision:0:8}.$target"
 if [[ $family == deb ]]; then
     mkdir debian stage/DEBIAN
     printf 'Source: %s\n\nPackage: %s\nArchitecture: amd64\n' "$name" "$name" > debian/control
     shlibs=$(dpkg-shlibdeps -O "$bin")
     [[ $shlibs == shlibs:Depends=* ]] || die "Cannot resolve linked libraries"
-    pkgver="${ver/0rc1/0~rc1}-1"
+    pkgver="${ver}-1"
     cat > stage/DEBIAN/control <<META
 Package: $name
 Version: $pkgver
 Architecture: amd64
-Maintainer: XGshell internal builds <build@localhost.invalid>
+Maintainer: XGshell maintainers <GenTheFrog18@proton.me>
 Section: x11
 Priority: optional
 Depends: ${shlibs#*=}, $(IFS=,; echo "${runtime[*]}")
 Description: XGshell remote application $role
- Internal candidate built from $revision.
+ Release built from $revision.
 META
     for script in preinst prerm; do
         install -m755 "$root/packaging/guard" "stage/DEBIAN/$script"

@@ -1,7 +1,7 @@
 # Sourced by the unprivileged package builder and installers.
 die() { printf 'XGshell: %s\n' "$*" >&2; exit 1; }
 [[ $EUID != 0 ]] || die "Run this as an ordinary user, without sudo."
-[[ $(uname -m) == x86_64 ]] || die "Only x86-64 is supported by this candidate."
+[[ $(uname -m) == x86_64 ]] || die "Only x86-64 is supported by this release."
 os_value() { sed -n "s/^$1=//p" /etc/os-release | tr -d "\"'"; }
 os=$(os_value ID)
 version=$(os_value VERSION_ID)

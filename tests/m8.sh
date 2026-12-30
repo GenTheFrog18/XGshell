@@ -6,8 +6,8 @@ runtime=$(mktemp -d)
 trap 'rmdir "$runtime"' EXIT
 export XDG_RUNTIME_DIR=$runtime
 unset DISPLAY WAYLAND_DISPLAY
-"$client" --version | grep '^XGshell client 1.0.0-rc1+'
-"$server" --version | grep '^XGshell server 1.0.0-rc1+'
+"$client" --version | grep '^XGshell client 1.0.0+'
+"$server" --version | grep '^XGshell server 1.0.0+'
 "$client" --help | grep 'default: lossless'
 "$client" list | grep 'No responding sessions'
 "$client" check '-bad' && exit 1 || test $? = 2

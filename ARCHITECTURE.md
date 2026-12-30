@@ -16,4 +16,4 @@ The codebase uses a flat domain layout with zero numbered folders (`include/xgsh
 | `audio/` | Async `libpulse` capture/playback and Opus/lossless codecs |
 | `server/` | Private Xvfb/Openbox supervisor, damage planner, SIMD pixel diff, capture |
 
-See the historical [branch report](docs/GOYSHELL-REPORT.md), [security report](docs/security/SECURITY-REPORT.md) and [security policy](SECURITY.md). This summary describes the experimental branch and leaves the original architecture record intact.
+See the historical [branch report](docs/GOYSHELL-REPORT.md), [security report](docs/security/SECURITY-REPORT.md) and [security policy](SECURITY.md). This summary describes `main` as built and leaves historical architecture records intact.

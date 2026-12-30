@@ -2,7 +2,7 @@
 
 XGshell runs an X11 application on a remote Linux computer and displays its windows on your Linux desktop over SSH.
 
-**M8 release candidate for internal testing.** Physical deployment and independent onboarding are pending. See [installation and target support](INSTALL.md) and [release notes](RELEASE-NOTES.md). Use the package index supplied in the release ZIP for exact filenames. No public package repository is required.
+**XGshell 1.0.0 (`main`).** Download the release ZIP or target packages from GitHub Releases. See [installation and target support](INSTALL.md) and [release notes](RELEASE-NOTES.md). Use the package index supplied in the release ZIP for exact filenames. No public package repository is required.
 
 ## First launch
 

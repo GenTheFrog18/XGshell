@@ -1,7 +1,5 @@
 # Security policy
 
-> I maintain `goyshell` (`constantines`) as my experimental branch with `GenTheFrog`.
-
 Found a security bug? Email `GenTheFrog` or me privately first so we can fix it before it goes public.
 
 ## Report a bug
@@ -10,7 +8,7 @@ Email `GenTheFrog18@proton.me` (`GenTheFrog`) or me at `bubzkey@protonmail.com` 
 
 Include four short details.
 
-- Branch or commit (`main` or `goyshell`)
+- Branch or commit (`main`)
 - What broke
 - How to trigger it
 - What an attacker can actually do

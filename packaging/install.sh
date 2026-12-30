@@ -66,7 +66,7 @@ else
     sudo pacman -U "${opts[@]}" "$pkg"
 fi
 if [[ -f $root/REVISION ]]; then rev=$(cat "$root/REVISION"); else rev=$(git -C "$root" rev-parse HEAD); fi
-[[ $("$exe" --version) == "XGshell $role 1.0.0-rc1+$rev" ]] || die "Installed revision mismatch."
+[[ $("$exe" --version) == "XGshell $role 1.0.0+$rev" ]] || die "Installed revision mismatch."
 if [[ $role == client ]]; then
     "$exe" --help >/dev/null
     echo 'Next: xgshell check DEST from your desktop.'

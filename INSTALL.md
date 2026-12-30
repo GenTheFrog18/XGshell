@@ -2,17 +2,17 @@
 
 ## Choose the matching build
 
-Use the M8 internal release ZIP on x86-64. Extract to a new folder and run `sha256sum -c SHA256SUMS` there before installing. Obtain the ZIP and checksum from the owner through a trusted channel. Checksums alone do not authenticate the author. Use the exact package from the included index. Do not mix target builds.
+Use the XGshell 1.0.0 release ZIP on x86-64. Extract to a new folder and run `sha256sum -c SHA256SUMS` there before installing. Checksums verify integrity against the release manifest. Use the exact package from the included index. Do not mix target builds.
 
-| System | Release folder | Format | Qualification boundary |
+| System | Release folder | Format | Target notes |
 | --- | --- | --- | --- |
-| Mint 22.x | mint22 | deb | 22.3 userland target, physical 22.3 pending. Other minors unverified |
+| Mint 22.x | mint22 | deb | 22.3 userland target. Other minors unverified |
 | Ubuntu 24.04 | ubuntu2404 | deb | Noble userland |
 | Debian 13 | debian13 | deb | Trixie userland |
 | Arch Linux | arch | pkg.tar.zst | Rolling snapshot only |
-| CachyOS | cachyos | pkg.tar.zst | Rolling snapshot only, physical client pending |
+| CachyOS | cachyos | pkg.tar.zst | Rolling snapshot only |
 
-See the accompanying test report for actual results. None of these entries guarantees a desktop, audio device or network configuration. Check `cat /etc/os-release` and `uname -m`. Other distributions and architectures are outside this candidate.
+None of these entries guarantees a desktop, audio device or network configuration. Check `cat /etc/os-release` and `uname -m`. Other distributions and architectures are outside this release.
 
 ## Native installation
 

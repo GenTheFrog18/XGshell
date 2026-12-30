@@ -25,7 +25,7 @@ endif()
 if(NOT XGSHELL_REVISION MATCHES "^[0-9a-f]+$")
     set(XGSHELL_REVISION unknown)
 endif()
-add_compile_definitions(XGSHELL_BUILD="${PROJECT_VERSION}-rc1+${XGSHELL_REVISION}")
+add_compile_definitions(XGSHELL_BUILD="${PROJECT_VERSION}+${XGSHELL_REVISION}")
 option(XGSHELL_PACKAGE "Require all release codecs" OFF)
 
 macro(xgshell_option new_name legacy_name doc default_val)
