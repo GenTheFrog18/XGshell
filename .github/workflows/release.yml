@@ -1,0 +1,352 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: 'Optional existing or new Git tag to publish as a GitHub Release (leave empty for build-only dry run)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare clean source archive
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.meta.outputs.revision }}
+      short_rev: ${{ steps.meta.outputs.short_rev }}
+      serial: ${{ steps.meta.outputs.serial }}
+      tag: ${{ steps.meta.outputs.tag }}
+      source_name: ${{ steps.meta.outputs.source_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release metadata and build clean source tarball
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(git rev-parse HEAD)"
+          short="${rev:0:8}"
+          serial="$(date -u +%Y%m%d%H%M%S)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${{ inputs.publish_tag }}"
+          fi
+          ver_label="${tag#v}"
+          if [[ -z "${ver_label}" ]]; then
+            ver_label="1.0.0-rc1"
+          fi
+          prefix="xgshell-${ver_label}+${short}"
+          source_name="${prefix}.tar.gz"
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git archive --format=tar --prefix="${prefix}/" HEAD | tar -xf - -C "$tmp"
+          printf '%s\n' "$rev" > "${tmp}/${prefix}/REVISION"
+          epoch="$(git show -s --format=%ct HEAD)"
+          mkdir -p source-out
+          tar --sort=name --mtime="@${epoch}" --owner=0 --group=0 --numeric-owner \
+            -C "$tmp" -czf "source-out/${source_name}" "${prefix}"
+          sha256sum "source-out/${source_name}"
+
+          {
+            echo "revision=${rev}"
+            echo "short_rev=${short}"
+            echo "serial=${serial}"
+            echo "tag=${tag}"
+            echo "source_name=${source_name}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload clean source archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-archive
+          path: source-out/*.tar.gz
+          if-no-files-found: error
+
+  build:
+    name: Build packages (${{ matrix.target }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: mint22
+            family: deb
+            image: linuxmintd/mint22.3-amd64:latest
+          - target: ubuntu2404
+            family: deb
+            image: ubuntu:24.04
+          - target: debian13
+            family: deb
+            image: debian:13
+          - target: arch
+            family: arch
+            image: archlinux:base-devel
+          - target: cachyos
+            family: arch
+            image: cachyos/cachyos:latest
+    steps:
+      - name: Download clean source archive
+        uses: actions/download-artifact@v4
+        with:
+          name: source-archive
+          path: source-in
+
+      - name: Build client and server native packages inside target container
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          FAMILY: ${{ matrix.family }}
+          IMAGE: ${{ matrix.image }}
+          SERIAL: ${{ needs.prepare.outputs.serial }}
+          SOURCE_NAME: ${{ needs.prepare.outputs.source_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "pkg-out/${TARGET}"
+          docker pull "${IMAGE}"
+          docker run --rm \
+            -v "${PWD}/source-in:/src-in:ro" \
+            -v "${PWD}/pkg-out/${TARGET}:/out" \
+            -e TARGET="${TARGET}" \
+            -e FAMILY="${FAMILY}" \
+            -e XGSHELL_SERIAL="${SERIAL}" \
+            -e SOURCE_NAME="${SOURCE_NAME}" \
+            "${IMAGE}" bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
+              if [[ "${FAMILY}" == "deb" ]]; then
+                apt-get update
+                if [[ "${TARGET}" == "mint22" ]]; then
+                  mint_bf="$(apt-cache madison base-files | awk "/packages\.linuxmint\.com/{print \$3; exit}")"
+                  if [[ -n "${mint_bf}" ]]; then
+                    apt-get install -y --no-install-recommends --allow-downgrades \
+                      "base-files=${mint_bf}" mint-info-cinnamon
+                  fi
+                fi
+                jpeg=libjpeg-turbo8-dev
+                [[ "${TARGET}" != "debian13" ]] || jpeg=libjpeg62-turbo-dev
+                apt-get install -y --no-install-recommends \
+                  build-essential cmake ninja-build \
+                  liblz4-dev libzstd-dev "${jpeg}" \
+                  qt6-base-dev libqt6opengl6-dev \
+                  libpulse0 libopus0 openssh-client \
+                  qt6-qpa-plugins qt6-wayland libgl1-mesa-dri libxcb-cursor0 \
+                  libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev \
+                  libxrender-dev libxext-dev libxtst-dev \
+                  xvfb openbox xauth ca-certificates
+              else
+                pac_opts=(--noconfirm)
+                if [[ "${TARGET}" == "cachyos" ]] && pacman -S --help 2>&1 | grep -q -- "--disable-sandbox-network"; then
+                  pac_opts+=(--disable-sandbox-network)
+                fi
+                pacman -Syu "${pac_opts[@]}"
+                pacman -S --needed "${pac_opts[@]}" \
+                  base-devel cmake ninja glibc gcc-libs \
+                  libpulse opus lz4 zstd libjpeg-turbo \
+                  qt6-base qt6-wayland mesa libglvnd openssh \
+                  libx11 libxcomposite libxdamage libxfixes libxrender libxext libxtst \
+                  xorg-server-xvfb openbox xorg-xauth
+              fi
+
+              cat /etc/os-release
+              id build >/dev/null 2>&1 || useradd -m build
+              su -s /bin/bash - build -c "
+                set -euo pipefail
+                export XGSHELL_SERIAL=\"${XGSHELL_SERIAL}\"
+                export XGSHELL_JOBS=\"$(nproc)\"
+                mkdir -p ~/src ~/out
+                tar -xzf \"/src-in/${SOURCE_NAME}\" -C ~/src --strip-components=1
+                ~/src/packaging/build.sh client ~/out
+                ~/src/packaging/build.sh server ~/out
+                ls -la ~/out
+              "
+              cp -p /home/build/out/* /out/
+              chmod a+r /out/*
+            '
+          ls -la "pkg-out/${TARGET}"
+
+      - name: Upload target packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.target }}
+          path: pkg-out/${{ matrix.target }}/*
+          if-no-files-found: error
+
+  release:
+    name: Assemble release bundle and publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (for docs)
+        uses: actions/checkout@v4
+
+      - name: Download source archive and all target packages
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded
+
+      - name: Assemble release bundle, index, checksums, and ZIP
+        id: bundle
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REV: ${{ needs.prepare.outputs.revision }}
+          SHORT_REV: ${{ needs.prepare.outputs.short_rev }}
+          SERIAL: ${{ needs.prepare.outputs.serial }}
+          SOURCE_NAME: ${{ needs.prepare.outputs.source_name }}
+        run: |
+          set -euo pipefail
+          rm -rf release-stage flat-assets
+          mkdir -p release-stage/{mint22,ubuntu2404,debian13,arch,cachyos,source,docs/docs,docs/docs/security} flat-assets
+
+          for t in mint22 ubuntu2404 debian13 arch cachyos; do
+            cp -p downloaded/packages-"${t}"/* "release-stage/${t}/"
+            cp -p downloaded/packages-"${t}"/* flat-assets/
+          done
+          cp -p "downloaded/source-archive/${SOURCE_NAME}" release-stage/source/
+          cp -p "downloaded/source-archive/${SOURCE_NAME}" flat-assets/
+
+          for f in README.md INSTALL.md USAGE.md TROUBLESHOOTING.md DEVELOPMENT.md ARCHITECTURE.md BENCHMARKS.md RELEASE-NOTES.md SECURITY.md; do
+            [[ -f "$f" ]] && cp -p "$f" "release-stage/docs/$f"
+          done
+          for f in docs/performance.md docs/GOYSHELL-REPORT.md docs/BENCHMARK-WALKTHROUGH.md docs/monitor-verification.md; do
+            [[ -f "$f" ]] && cp -p "$f" "release-stage/docs/$f"
+          done
+          [[ -f docs/security/SECURITY-REPORT.md ]] && cp -p docs/security/SECURITY-REPORT.md release-stage/docs/docs/security/
+
+          label="${TAG:-1.0.0-rc1}"
+          zip_name="XGshell-${label}-release.zip"
+
+          cat > release-stage/README.md <<EOF
+          # XGshell ${label} — Release Package Index
+
+          - **Source commit:** \`${REV}\`
+          - **Build serial:** \`${SERIAL}\`
+          - **Architecture:** \`x86_64\` / \`amd64\` Linux only
+
+          ## Verify checksums
+
+          \`\`\`sh
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          ## Native packages
+
+          Install only the role needed on each host (close active XGshell sessions before upgrading):
+
+          | Target | Role | Package | SHA-256 |
+          | --- | --- | --- | --- |
+          EOF
+
+          for t in mint22 ubuntu2404 debian13 arch cachyos; do
+            for role in client server; do
+              f="$(cd release-stage && ls "${t}/xgshell-${role}"*)"
+              h="$(sha256sum "release-stage/${f}" | awk '{print $1}')"
+              printf '| `%s` | %s | `%s` | `%s` |\n' "$t" "$role" "$f" "$h" >> release-stage/README.md
+            done
+          done
+
+          src_hash="$(sha256sum "release-stage/source/${SOURCE_NAME}" | awk '{print $1}')"
+          cat >> release-stage/README.md <<EOF
+          | \`source\` | client / server | \`source/${SOURCE_NAME}\` | \`${src_hash}\` |
+
+          ## Quick install
+
+          - **Mint 22.3 / Ubuntu 24.04 / Debian 13:**
+            \`\`\`sh
+            sudo apt install --no-install-recommends ./<target>/xgshell-server_*.deb
+            sudo apt install --no-install-recommends ./<target>/xgshell-client_*.deb
+            \`\`\`
+          - **Arch Linux / CachyOS** (on an up-to-date system):
+            \`\`\`sh
+            sudo pacman -U ./<target>/xgshell-server-*.pkg.tar.zst
+            sudo pacman -U ./<target>/xgshell-client-*.pkg.tar.zst
+            \`\`\`
+          - **Automated source fallback (no Git required):**
+            \`\`\`sh
+            mkdir xgshell-build
+            tar -xzf source/${SOURCE_NAME} -C xgshell-build --strip-components=1
+            cd xgshell-build
+            ./install-client.sh   # or ./install-server.sh
+            \`\`\`
+
+          See \`docs/README.md\`, \`docs/INSTALL.md\`, \`docs/USAGE.md\`, \`docs/TROUBLESHOOTING.md\`, and \`docs/RELEASE-NOTES.md\`.
+          EOF
+
+          (cd release-stage && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
+          (cd release-stage && sha256sum -c SHA256SUMS)
+
+          python3 - "$zip_name" << 'PY'
+          import os, sys, zipfile
+          zip_path = os.path.join("flat-assets", sys.argv[1])
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for root, dirs, files in os.walk("release-stage"):
+                  dirs.sort()
+                  for fname in sorted(files):
+                      full = os.path.join(root, fname)
+                      zf.write(full, os.path.relpath(full, "release-stage"))
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              assert zf.testzip() is None
+          print(f"Verified {zip_path} ({os.path.getsize(zip_path)} bytes)")
+          PY
+
+          (cd flat-assets && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt)
+          (cd flat-assets && sha256sum -c SHA256SUMS.txt)
+          cp -p release-stage/README.md release-notes.md
+          echo "zip_name=${zip_name}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload assembled release bundle as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            flat-assets/*
+            release-notes.md
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          extra_flags=()
+          if [[ "${TAG}" == *-* ]]; then
+            extra_flags+=(--prerelease)
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" flat-assets/* --clobber
+            gh release edit "${TAG}" --title "XGshell ${TAG}" --notes-file release-notes.md ${extra_flags[@]+"${extra_flags[@]}"}
+          else
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              gh release create "${TAG}" flat-assets/* \
+                --title "XGshell ${TAG}" \
+                --notes-file release-notes.md \
+                --verify-tag \
+                ${extra_flags[@]+"${extra_flags[@]}"}
+            else
+              gh release create "${TAG}" flat-assets/* \
+                --title "XGshell ${TAG}" \
+                --notes-file release-notes.md \
+                --target "${GITHUB_SHA}" \
+                ${extra_flags[@]+"${extra_flags[@]}"}
+            fi
+          fi
