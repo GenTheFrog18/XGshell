@@ -76,19 +76,104 @@ cd xgshell-build
 
 Each script displays the dependency plan, asks for confirmation, installs build/runtime dependencies, checks C++23, builds in a private directory and installs a native package. `--yes` explicitly approves those steps without a script prompt. Sudo authentication can still be required. This never grants SSH service approval. On Arch install OpenSSH separately first for the client. Use an already fully updated system. No installer enables SSH. If a step fails, review the last error, correct it and rerun. Dependency packages already installed remain installed. The script prints a private xgshell-packages directory under your home directory. Keep the resulting package for rollback. See [build instructions](DEVELOPMENT.md) for producing reusable artifacts.
 
-## Update, rollback and removal
+## Update and rollback
 
-1. Keep the working package pair and verify its hashes. Record versions with `xgshell --version` and `/usr/libexec/xgshell-server --version`. Use `type -a xgshell` and inspect /usr/local/bin and /usr/local/libexec for older copies. Check package ownership with `dpkg-query -S PATH` or `pacman -Qo PATH`. Back up unmanaged files and have their administrator move only confirmed manual copies out of the way. Never force an overwrite.
+1. Keep the working package pair and verify its hashes. Record versions with `xgshell --version` and `/usr/libexec/xgshell-server --version`. Use `type -a xgshell` and inspect `/usr/local/bin` and `/usr/local/libexec` for older copies. Check package ownership with `dpkg-query -S PATH` or `pacman -Qo PATH`. Back up unmanaged files and have their administrator move only confirmed manual copies out of the way. Never force an overwrite.
 2. Arrange downtime for both hosts. All users must save work, close remote apps, quit monitors and end attached, detached and reconnecting sessions. Use `xgshell list` as each user and `ps -eo user,pid,comm` on both hosts. Wait for retained server sessions to expire. Prevent new launches during changes. Package guards are a best-effort process check on the local host. They cannot prove quiescence across namespaces, racing launches or hidden processes. If uncertain, postpone the change.
 3. Install the new pair with the same commands. Prefer matched releases. Recheck versions, `xgshell check DEST`, first launch and sound. For rollback stop all activity again and install the saved matching pair. Use `sudo apt install --allow-downgrades ./EXACT-OLD-FILE.deb` or `sudo pacman -U ./EXACT-OLD-FILE.pkg.tar.zst` after reviewing dependency compatibility. Restore a matching system snapshot if the old ABI is no longer available. An installer version serial reflects build time, so use saved packages for rollback.
-4. To remove either installation method after quiescing, use the matching command. Remove only the role you intend to uninstall.
+
+## Uninstall
+
+Both native packages and the automated source installers (`./install-client.sh`, `./install-server.sh`) register XGshell with your distribution's package manager, so both use the same uninstall commands below. Remove only the role you want to uninstall; if both roles are installed on the same machine, removing one leaves the other intact.
+
+### Uninstall the client
+
+1. **Close all active XGshell sessions and monitors first.** The package removal guard refuses to uninstall while any `xgshell` session, detached worker, or `xgshell stats` monitor is running:
 
 ```sh
+xgshell list
+ps -eo user,pid,comm | grep -E 'xgshell|exe'
+```
+
+Make sure `xgshell list` prints `No responding sessions.` and close any open `xgshell stats` window.
+
+2. **Remove the client package:**
+
+```sh
+# Linux Mint 22.3, Ubuntu 24.04, Debian 13
 sudo apt remove xgshell-client
-sudo apt remove xgshell-server
-# Arch or CachyOS
+
+# Arch Linux, CachyOS
 sudo pacman -R xgshell-client
+```
+
+3. **Verify removal and clear your shell's path cache:**
+
+```sh
+hash -r
+test ! -e /usr/bin/xgshell && echo "Client removed"
+type -a xgshell
+```
+
+### Uninstall the server
+
+1. **Stop all remote XGshell sessions first.** Have all users close remote applications and wait for any retained `--reconnect` server sessions to expire, then verify no server processes remain:
+
+```sh
+ps -eo user,pid,comm | grep -E 'xgshell-server|exe'
+```
+
+2. **Remove the server package:**
+
+```sh
+# Linux Mint 22.3, Ubuntu 24.04, Debian 13
+sudo apt remove xgshell-server
+
+# Arch Linux, CachyOS
 sudo pacman -R xgshell-server
 ```
 
-Check the role binary is gone and the other role still works if installed. SSH credentials, shared dependencies, applications and exported measurements should remain. Avoid blanket cleanup or autoremove. Review package-manager changes independently, including any SSH service installed separately.
+3. **Verify removal:**
+
+```sh
+test ! -e /usr/libexec/xgshell-server && echo "Server removed"
+```
+
+### Optional cleanup after source-installer builds
+
+If you installed via `./install-client.sh` or `./install-server.sh` and no longer need the saved rollback packages or extracted source directory, remove them from your home directory:
+
+```sh
+rm -rf ~/xgshell-packages.* ~/xgshell-build
+```
+
+### Removing an older manual installation (outside `apt` / `pacman`)
+
+If you previously copied binaries manually (for example pre-1.0 builds), check all candidate paths and verify whether the package manager owns them before deleting anything:
+
+```sh
+# Client paths
+type -a xgshell
+ls -la /usr/bin/xgshell /usr/local/bin/xgshell ~/.local/bin/xgshell 2>&1
+# Server paths
+ls -la /usr/libexec/xgshell-server /usr/local/libexec/xgshell-server 2>&1
+# Check package ownership (Debian/Ubuntu/Mint)
+dpkg-query -S /usr/bin/xgshell /usr/local/bin/xgshell /usr/libexec/xgshell-server /usr/local/libexec/xgshell-server 2>&1
+# Check package ownership (Arch/CachyOS)
+pacman -Qo /usr/bin/xgshell /usr/local/bin/xgshell /usr/libexec/xgshell-server /usr/local/libexec/xgshell-server 2>&1
+```
+
+Remove **only** confirmed unmanaged manual copies (paths not owned by `xgshell-client` or `xgshell-server`), then run `hash -r`:
+
+```sh
+# Example: remove only whichever unmanaged paths appeared above
+sudo rm -f /usr/local/bin/xgshell /usr/local/libexec/xgshell-server
+# Only if unmanaged (not owned by apt/pacman):
+sudo rm -f /usr/bin/xgshell /usr/libexec/xgshell-server
+rm -f ~/.local/bin/xgshell
+hash -r
+```
+
+### What stays intact
+
+Uninstalling XGshell removes only XGshell-owned files. Your SSH keys and `~/.ssh/config`, separately installed SSH server service, host PulseAudio/PipeWire configuration, remote applications, exported CSV/JSONL measurements, and shared system libraries remain untouched. Avoid running blanket `apt autoremove` or orphan cleanup without reviewing what would be removed.
